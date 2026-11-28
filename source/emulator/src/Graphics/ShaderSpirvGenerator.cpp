@@ -2510,8 +2510,8 @@ void Spirv::WriteLocalVariables()
 		{
 			for (int i = 0; i < m_bind->storage_buffers.buffers_num; ++i)
 			{
-				if (!m_bind->storage_buffers.extended[i] && m_bind->storage_buffers.start_register[i] >= 0 &&
-				    reg >= m_bind->storage_buffers.start_register[i] &&
+				if (!m_bind->storage_buffers.extended[i] && !m_bind->storage_buffers.dynamic_sload[i] &&
+				    m_bind->storage_buffers.start_register[i] >= 0 && reg >= m_bind->storage_buffers.start_register[i] &&
 				    reg < m_bind->storage_buffers.start_register[i] + 4)
 				{
 					return true;
@@ -2519,7 +2519,8 @@ void Spirv::WriteLocalVariables()
 			}
 			for (int i = 0; i < m_bind->textures2D.textures_num; ++i)
 			{
-				if (!m_bind->textures2D.desc[i].extended && reg >= m_bind->textures2D.desc[i].start_register &&
+				if (!m_bind->textures2D.desc[i].extended && !m_bind->textures2D.desc[i].dynamic_sload &&
+				    m_bind->textures2D.desc[i].start_register >= 0 && reg >= m_bind->textures2D.desc[i].start_register &&
 				    reg < m_bind->textures2D.desc[i].start_register + 8)
 				{
 					return true;
@@ -2527,7 +2528,8 @@ void Spirv::WriteLocalVariables()
 			}
 			for (int i = 0; i < m_bind->samplers.samplers_num; ++i)
 			{
-				if (!m_bind->samplers.extended[i] && !m_bind->samplers.dynamic_sload[i] && reg >= m_bind->samplers.start_register[i] &&
+				if (!m_bind->samplers.extended[i] && !m_bind->samplers.dynamic_sload[i] &&
+				    m_bind->samplers.start_register[i] >= 0 && reg >= m_bind->samplers.start_register[i] &&
 				    reg < m_bind->samplers.start_register[i] + 4)
 				{
 					return true;

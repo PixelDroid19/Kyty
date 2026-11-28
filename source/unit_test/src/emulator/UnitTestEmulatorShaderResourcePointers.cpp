@@ -1002,4 +1002,77 @@ TEST(EmulatorShaderResourcePointers, HeapReadsBindATexturePerRecordAndOneSharedS
 	Config::SetNextGen(prev_next_gen);
 }
 
+// A dynamic S_LOAD writes its destination SGPRs during shader execution, not at
+// entry. Direct user SGPRs that share those register numbers must still load
+// their entry values from push constants.
+TEST(EmulatorShaderResourcePointers, DirectSgprsOverlappingDynamicSLoadDescriptorsAreInitialized)
+{
+	if (!Config::IsInitialized()) { Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance()); }
+	const bool prev_next_gen = Config::IsNextGen();
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	ShaderInstruction load_ptr {};
+	load_ptr.pc          = 0;
+	load_ptr.type        = ShaderInstructionType::SLoadDwordx2;
+	load_ptr.format      = ShaderInstructionFormat::Sdst2Ssrc02Ssrc1;
+	load_ptr.dst         = {.type = ShaderOperandType::Sgpr, .register_id = 12, .size = 2};
+	load_ptr.src[0]      = {.type = ShaderOperandType::Sgpr, .register_id = 2, .size = 2};
+	load_ptr.src[1].type = ShaderOperandType::IntegerInlineConstant;
+	load_ptr.src[1].constant.u = 32;
+	load_ptr.src_num     = 2;
+
+	ShaderInstruction end {};
+	end.pc     = 8;
+	end.type   = ShaderInstructionType::SEndpgm;
+	end.format = ShaderInstructionFormat::Empty;
+
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+	code.GetInstructions().Add(load_ptr);
+	code.GetInstructions().Add(end);
+
+	for (const bool texture_overlap: {false, true})
+	{
+		ShaderComputeInputInfo input {};
+		input.threads_num[0]             = 64;
+		input.threads_num[1]             = 1;
+		input.threads_num[2]             = 1;
+		input.bind.device_address_used   = true;
+		input.bind.direct_sgprs.sgprs_num = 2;
+		input.bind.direct_sgprs.start_register[0] = 2;
+		input.bind.direct_sgprs.start_register[1] = 3;
+		if (texture_overlap)
+		{
+			input.bind.textures2D.textures_num              = 1;
+			input.bind.textures2D.desc[0].start_register    = 0;
+			input.bind.textures2D.desc[0].extended          = false;
+			input.bind.textures2D.desc[0].dynamic_sload     = true;
+			input.bind.textures2D.desc[0].usage             = ShaderTextureUsage::ReadOnly;
+			input.bind.textures2D.desc[0].texture.fields[1] = 20u << 20u;
+			input.bind.textures2D.desc[0].texture.fields[3] = 9u << 28u;
+		} else
+		{
+			input.bind.storage_buffers.buffers_num       = 1;
+			input.bind.storage_buffers.start_register[0] = 0;
+			input.bind.storage_buffers.extended[0]       = false;
+			input.bind.storage_buffers.dynamic_sload[0]  = true;
+			input.bind.storage_buffers.usages[0]         = ShaderStorageUsage::ReadWrite;
+		}
+		ShaderCalcBindingIndices(&input.bind);
+
+		const auto source   = SpirvGenerateSource(code, nullptr, nullptr, &input);
+		const auto ptr_load = source.FindIndex("%sg_0_blo = OpLoad %uint %s2");
+		ASSERT_NE(ptr_load, Core::STRING8_INVALID_INDEX) << texture_overlap;
+		for (int reg = 2; reg <= 3; ++reg)
+		{
+			const auto init = source.FindIndex(String8::FromPrintf("OpStore %%s%d %%vsharp_value_s%d_", reg, reg));
+			EXPECT_NE(init, Core::STRING8_INVALID_INDEX) << "reg=" << reg << " texture=" << texture_overlap;
+			EXPECT_LT(init, ptr_load) << "reg=" << reg << " texture=" << texture_overlap;
+		}
+	}
+
+	Config::SetNextGen(prev_next_gen);
+}
+
 UT_END();
