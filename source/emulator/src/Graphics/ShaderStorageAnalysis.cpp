@@ -280,6 +280,7 @@ bool ShaderInstructionWritesStorage(ShaderInstructionType type)
 		case ShaderInstructionType::BufferAtomicSmin:
 		case ShaderInstructionType::BufferAtomicSub:
 		case ShaderInstructionType::BufferAtomicSwap:
+		case ShaderInstructionType::BufferAtomicCmpswap:
 		case ShaderInstructionType::BufferAtomicUmax:
 		case ShaderInstructionType::BufferAtomicUmin:
 		case ShaderInstructionType::BufferAtomicXor: return true;
@@ -1488,7 +1489,16 @@ ShaderStorageUseEvidence AnalyzeShaderStorageUse(const ShaderCode& code, int sta
 			case ShaderInstructionType::BufferStoreDwordx3:
 			case ShaderInstructionType::BufferStoreDwordx4:
 			case ShaderInstructionType::BufferAtomicAdd:
+			case ShaderInstructionType::BufferAtomicAnd:
+			case ShaderInstructionType::BufferAtomicCmpswap:
+			case ShaderInstructionType::BufferAtomicOr:
+			case ShaderInstructionType::BufferAtomicSmax:
+			case ShaderInstructionType::BufferAtomicSmin:
+			case ShaderInstructionType::BufferAtomicSub:
+			case ShaderInstructionType::BufferAtomicSwap:
 			case ShaderInstructionType::BufferAtomicUmax:
+			case ShaderInstructionType::BufferAtomicUmin:
+			case ShaderInstructionType::BufferAtomicXor:
 				candidate_raw      = true;
 				candidate_raw_vmem = true;
 				break;

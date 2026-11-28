@@ -1338,6 +1338,85 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen)
 	return true;
 }
 
+// Gen5 32-bit MUBUF atomic compare-and-swap (opcode 0x31).
+// RDNA2/GCN ABI: vdata[0] holds src (value to write on match) and receives the
+// prior memory value when glc=1; vdata[1] holds cmp (comparator).
+KYTY_RECOMPILER_FUNC(Recompile_BufferAtomicCmpswap_Vdata2VaddrSvSoffsIdxen)
+{
+	const auto& inst = code.GetInstructions().At(index);
+	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	const auto* bind_info = spirv->GetBindInfo();
+	if (!Config::IsNextGen() || bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0)
+	{
+		return false;
+	}
+
+	const auto src_val = operand_variable_to_str(inst.dst, 0);
+	const auto cmp_val = operand_variable_to_str(inst.dst, 1);
+	if (src_val.type != SpirvType::Float || cmp_val.type != SpirvType::Float)
+	{
+		return false;
+	}
+
+	BufferAddressSetup address_setup;
+	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 4u, BufferAddressRangeCheck::RawZeroRecord,
+	                               &address_setup) ||
+	    address_setup.access_enabled.IsEmpty())
+	{
+		return false;
+	}
+
+	const auto tag       = String8::FromPrintf("%u_0", index);
+	const auto scope     = spirv->GetConstantUint(SPIRV_SCOPE_DEVICE);
+	const auto semantics = spirv->GetConstantUint(SPIRV_DEVICE_MEMORY_ACQ_REL);
+	if (scope == "unknown_uint_constant" || semantics == "unknown_uint_constant")
+	{
+		return false;
+	}
+
+	String8 return_value;
+	if (inst.buffer_return_old_value)
+	{
+		return_value = String8(R"(
+        %gen5_atomic_prior_f_<tag> = OpBitcast %float %gen5_atomic_prior_<tag>
+               OpStore %<src_val> %gen5_atomic_prior_f_<tag>
+)")
+		                   .ReplaceStr("<tag>", tag)
+		                   .ReplaceStr("<src_val>", src_val.value);
+	}
+
+	*dst_source += String8(R"(
+<address_setup>
+        %gen5_atomic_exec_<tag> = OpLoad %uint %exec_lo
+        %gen5_atomic_active_<tag> = OpINotEqual %bool %gen5_atomic_exec_<tag> %uint_0
+        %gen5_atomic_enabled_<tag> = OpLogicalAnd %bool %gen5_atomic_active_<tag> <access_enabled>
+               OpSelectionMerge %gen5_atomic_merge_<tag> None
+               OpBranchConditional %gen5_atomic_enabled_<tag> %gen5_atomic_then_<tag> %gen5_atomic_merge_<tag>
+        %gen5_atomic_then_<tag> = OpLabel
+		%gen5_atomic_word_<tag> = OpShiftRightLogical %uint <byte_offset> %uint_2
+		%gen5_atomic_ptr_<tag> = OpAccessChain %_ptr_StorageBuffer_uint %buf_uint <buffer_index> %int_0 %gen5_atomic_word_<tag>
+        %gen5_atomic_src_f_<tag> = OpLoad %float %<src_val>
+        %gen5_atomic_src_<tag> = OpBitcast %uint %gen5_atomic_src_f_<tag>
+        %gen5_atomic_cmp_f_<tag> = OpLoad %float %<cmp_val>
+        %gen5_atomic_cmp_<tag> = OpBitcast %uint %gen5_atomic_cmp_f_<tag>
+        %gen5_atomic_prior_<tag> = OpAtomicCompareExchange %uint %gen5_atomic_ptr_<tag> %<scope> %uint_0 %uint_0 %gen5_atomic_src_<tag> %gen5_atomic_cmp_<tag>
+               OpMemoryBarrier %<scope> %<semantics>
+<return_value>               OpBranch %gen5_atomic_merge_<tag>
+        %gen5_atomic_merge_<tag> = OpLabel
+)")
+	                   .ReplaceStr("<address_setup>", address_setup.source)
+	                   .ReplaceStr("<access_enabled>", address_setup.access_enabled)
+	                   .ReplaceStr("<buffer_index>", address_setup.buffer_index)
+	                   .ReplaceStr("<byte_offset>", address_setup.byte_offset)
+	                   .ReplaceStr("<tag>", tag)
+	                   .ReplaceStr("<scope>", scope)
+	                   .ReplaceStr("<semantics>", semantics)
+	                   .ReplaceStr("<src_val>", src_val.value)
+	                   .ReplaceStr("<cmp_val>", cmp_val.value)
+	                   .ReplaceStr("<return_value>", return_value);
+	return true;
+}
+
 static bool emit_gen5_tbuffer_load(Spirv* spirv, const ShaderInstruction& inst, int instruction_index,
 	                                  const char* function_name, int format, uint32_t components, String8* dst_source)
 {

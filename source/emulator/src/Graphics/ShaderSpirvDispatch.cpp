@@ -190,6 +190,7 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicOr,      ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicOr"}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicXor,     ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicXor"}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicSwap,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicExchange"}},
+    {Recompile_BufferAtomicCmpswap_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicCmpswap, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferLoadFormatX_Vdata1VaddrSvSoffsIdxen,   ShaderInstructionType::BufferLoadFormatX,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferLoadFormatXy_Vdata2VaddrSvSoffsIdxen,  ShaderInstructionType::BufferLoadFormatXy,   ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferLoadFormatXyz_Vdata3VaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadFormatXyz,  ShaderInstructionFormat::Vdata3VaddrSvSoffsIdxen,        {""}},

@@ -648,7 +648,7 @@ static bool spirv_uses_buffer_atomics(const ShaderCode& code)
 	        code.HasAnyOf({ShaderInstructionType::BufferAtomicAdd, ShaderInstructionType::BufferAtomicSub, ShaderInstructionType::BufferAtomicSmin,
 	                       ShaderInstructionType::BufferAtomicUmin, ShaderInstructionType::BufferAtomicSmax, ShaderInstructionType::BufferAtomicUmax,
 	                       ShaderInstructionType::BufferAtomicAnd, ShaderInstructionType::BufferAtomicOr, ShaderInstructionType::BufferAtomicXor,
-	                       ShaderInstructionType::BufferAtomicSwap})) ||
+	                       ShaderInstructionType::BufferAtomicSwap, ShaderInstructionType::BufferAtomicCmpswap})) ||
 	       SpirvUsesGen5BufferFormatStores(code);
 }
 

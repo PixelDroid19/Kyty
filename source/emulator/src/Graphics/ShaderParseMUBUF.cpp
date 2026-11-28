@@ -186,7 +186,12 @@ KYTY_SHADER_PARSER(shader_parse_mubuf)
 			inst.format      = ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen;
 			inst.src[1].size = 4;
 			break;
-		case 0x31: KYTY_NI("buffer_atomic_cmpswap"); break;
+		case 0x31:
+			inst.type        = ShaderInstructionType::BufferAtomicCmpswap;
+			inst.format      = ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen;
+			inst.src[1].size = 4;
+			inst.dst.size    = 2;
+			break;
 		case 0x32:
 			inst.type        = ShaderInstructionType::BufferAtomicAdd;
 			inst.format      = ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen;

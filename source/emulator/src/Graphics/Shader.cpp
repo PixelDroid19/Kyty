@@ -3018,7 +3018,16 @@ ShaderStorageUsage ShaderGetDirectStorageUsage(const ShaderCode& code, int start
 		case ShaderInstructionType::BufferStoreFormatXy:
 		case ShaderInstructionType::BufferStoreFormatXyzw:
 		case ShaderInstructionType::BufferAtomicAdd:
-		case ShaderInstructionType::BufferAtomicUmax: is_store = true; break;
+		case ShaderInstructionType::BufferAtomicAnd:
+		case ShaderInstructionType::BufferAtomicCmpswap:
+		case ShaderInstructionType::BufferAtomicOr:
+		case ShaderInstructionType::BufferAtomicSmax:
+		case ShaderInstructionType::BufferAtomicSmin:
+		case ShaderInstructionType::BufferAtomicSub:
+		case ShaderInstructionType::BufferAtomicSwap:
+		case ShaderInstructionType::BufferAtomicUmax:
+		case ShaderInstructionType::BufferAtomicUmin:
+		case ShaderInstructionType::BufferAtomicXor: is_store = true; break;
 			default: break;
 		}
 
@@ -3074,6 +3083,7 @@ bool ShaderPreventsNoopPixelElision(const ShaderCode& code)
 	                      ShaderInstructionType::BufferAtomicSmin, ShaderInstructionType::BufferAtomicSub,
 	                      ShaderInstructionType::BufferAtomicUmax, ShaderInstructionType::BufferAtomicUmin,
 	                      ShaderInstructionType::BufferAtomicXor, ShaderInstructionType::BufferAtomicSwap,
+	                      ShaderInstructionType::BufferAtomicCmpswap,
 	                      ShaderInstructionType::BufferStoreDword,
 	                      ShaderInstructionType::BufferStoreDwordx2, ShaderInstructionType::BufferStoreDwordx3,
 	                      ShaderInstructionType::BufferStoreDwordx4, ShaderInstructionType::BufferStoreFormatX,

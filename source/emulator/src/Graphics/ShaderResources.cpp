@@ -1215,7 +1215,8 @@ static bool ShaderInstructionWritesVectorBufferDescriptor(ShaderInstructionType 
 		case ShaderInstructionType::BufferAtomicUmax:
 		case ShaderInstructionType::BufferAtomicUmin:
 		case ShaderInstructionType::BufferAtomicXor:
-		case ShaderInstructionType::BufferAtomicSwap: return true;
+		case ShaderInstructionType::BufferAtomicSwap:
+		case ShaderInstructionType::BufferAtomicCmpswap: return true;
 		default: return false;
 	}
 }

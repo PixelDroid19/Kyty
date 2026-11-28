@@ -711,6 +711,8 @@ enum class ShaderInstructionType : uint32_t
 	VCmpxClassF64,
 	// Gen5 VOP2/VOP3B V_SUB_CO_CI_U32: src0 - src1 - borrow-in.
 	VSubCoCiU32,
+	// MUBUF 32-bit atomic compare-and-swap: vdata[0] = src (and returned old value when glc=1), vdata[1] = cmp.
+	BufferAtomicCmpswap,
 
 	ZMax
 };

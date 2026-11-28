@@ -7792,6 +7792,60 @@ TEST(EmulatorGraphicsPackets, Gen5BufferAtomicsDeclareTheUintStorageView)
 	}
 }
 
+// Gen5 MUBUF buffer_atomic_cmpswap (opcode 0x31): vdata[0] is src (and receives
+// the prior memory dword when glc=1), vdata[1] is comparator.
+TEST(EmulatorGraphicsPackets, Gen5BufferAtomicCmpswapParsesAndValidatesSpirv)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	for (const bool glc: {false, true})
+	{
+		// MUBUF enc=0x38 (bits 31:26), op=0x31 (bits 25:18), glc (bit 14), idxen=1 (bit 13)
+		// word1: soffset=0x80 (0), srsrc=0 (s[0:3]), vdata=2 (v[2:3]), vaddr=1 (v1)
+		const uint32_t word0    = (0x38u << 26u) | (0x31u << 18u) | (glc ? (1u << 14u) : 0u) | (1u << 13u);
+		const uint32_t word1    = (0x80u << 24u) | (0u << 16u) | (2u << 8u) | 1u;
+		const uint32_t shader[] = {word0, word1, 0xbf810000u};
+
+		ShaderCode code;
+		code.SetType(ShaderType::Compute);
+		ShaderParse(shader, &code);
+		ASSERT_GE(code.GetInstructions().Size(), 2u);
+		const auto& inst = code.GetInstructions().At(0);
+		EXPECT_EQ(inst.type, ShaderInstructionType::BufferAtomicCmpswap);
+		EXPECT_EQ(inst.format, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen);
+		EXPECT_EQ(inst.dst.register_id, 2);
+		EXPECT_EQ(inst.dst.size, 2);
+		EXPECT_EQ(inst.buffer_return_old_value, glc);
+
+		ShaderComputeInputInfo cs {};
+		cs.threads_num[0]                          = 64u;
+		cs.threads_num[1]                          = 1u;
+		cs.threads_num[2]                          = 1u;
+		cs.bind.storage_buffers.buffers_num        = 1;
+		cs.bind.storage_buffers.start_register[0]  = 0;
+		cs.bind.storage_buffers.usages[0]          = ShaderStorageUsage::ReadWrite;
+		cs.bind.push_constant_size                 = 16;
+		ShaderCalcBindingIndices(&cs.bind);
+
+		const auto source = SpirvGenerateSource(code, nullptr, nullptr, &cs);
+		EXPECT_NE(source.FindIndex("OpAtomicCompareExchange %uint %gen5_atomic_ptr_0_0"), Core::STRING8_INVALID_INDEX);
+		EXPECT_NE(source.FindIndex("OpLoad %float %v2"), Core::STRING8_INVALID_INDEX);
+		EXPECT_NE(source.FindIndex("OpLoad %float %v3"), Core::STRING8_INVALID_INDEX);
+		const bool stores_prior = source.FindIndex("OpStore %v2 %gen5_atomic_prior_f_0_0") != Core::STRING8_INVALID_INDEX;
+		EXPECT_EQ(stores_prior, glc);
+
+		Vector<uint32_t> binary;
+		String8          error;
+		EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
+		EXPECT_GT(binary.Size(), 0u);
+	}
+}
+
 // Gen5 SMEM: s_buffer_load_dwordx8 s[32:39], s[8:11], 0; s_nop; s_endpgm
 // Encoding matches the SMRD opcode table (0x0B); recompiler already supports Sdst8SvSoffset.
 TEST(EmulatorGraphicsPackets, ParsesGen5SBufferLoadDwordx8)
