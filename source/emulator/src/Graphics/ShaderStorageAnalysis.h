@@ -268,6 +268,30 @@ struct ShaderPointerTableLoadEntry
 	bool                               has_sampler     = false;
 };
 
+// One scalar-load slice contributing contiguous fields to a split T#.
+struct ShaderSplitPointerTexturePiece
+{
+	uint32_t          load_index   = 0;
+	ShaderInstruction block;
+	int               offset_dw    = 0;
+	int               field_offset = 0;
+	bool              partial_load = false;
+};
+
+// An image consumer whose 8-dword T# comes, on every CFG path, from scalar
+// loads (optionally via scalar moves) of eight consecutive dwords through one
+// 64-bit pointer pair, split across loads or slicing a wider load.
+struct ShaderSplitPointerTexture
+{
+	uint32_t                                    consumer         = 0;
+	uint32_t                                    first_consumer_pc = 0;
+	uint32_t                                    last_consumer_pc = 0;
+	int                                         offset_dw        = 0;
+	bool                                        writes           = false;
+	std::vector<ShaderSplitPointerTexturePiece> pieces;
+};
+[[nodiscard]] std::vector<ShaderSplitPointerTexture> ShaderFindSplitPointerTextures(const ShaderCode& code);
+
 // Code-only eligibility hints for storage-image tile-coverage proofs, computed once per compute program.
 struct ShaderComputeTileCoverageHints
 {
@@ -317,6 +341,7 @@ public:
 	[[nodiscard]] const std::vector<ShaderTableSamplerRead>&    TableSamplerReads(const ShaderCode& code) const;
 	[[nodiscard]] const std::vector<ShaderHeapDescriptorRead>&  HeapDescriptorReads(const ShaderCode& code) const;
 	[[nodiscard]] const std::vector<ShaderPointerTableLoadEntry>& PointerTableLoads(const ShaderCode& code) const;
+	[[nodiscard]] const std::vector<ShaderSplitPointerTexture>&   SplitPointerTextures(const ShaderCode& code) const;
 	// Descriptor blocks of the pointer-table load at index; empty when a part
 	// of it has no consumer it alone defines.
 	[[nodiscard]] const std::vector<ShaderDescriptorBlock>& TableLoadBlocks(const ShaderCode& code, uint32_t index) const;
@@ -351,6 +376,8 @@ private:
 	mutable std::vector<ShaderHeapDescriptorRead>                   m_heap_descriptor_reads;
 	mutable std::once_flag                                          m_pointer_table_loads_once;
 	mutable std::vector<ShaderPointerTableLoadEntry>                m_pointer_table_loads;
+	mutable std::once_flag                                          m_split_pointer_textures_once;
+	mutable std::vector<ShaderSplitPointerTexture>                  m_split_pointer_textures;
 	mutable std::shared_ptr<const ShaderControlFlowGraph>           m_cfg;
 	mutable std::map<uint32_t, std::vector<ShaderDescriptorBlock>>  m_table_load_blocks;
 	mutable std::map<std::pair<uint32_t, int>, bool>                m_written_on_every_path;

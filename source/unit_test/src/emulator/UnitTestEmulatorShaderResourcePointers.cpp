@@ -1075,4 +1075,166 @@ TEST(EmulatorShaderResourcePointers, DirectSgprsOverlappingDynamicSLoadDescripto
 	Config::SetNextGen(prev_next_gen);
 }
 
+TEST(EmulatorShaderResourcePointers, SplitSrtAndEudTextureAcrossBranchAndLoopMaterializesCleanly)
+{
+	if (!Config::IsInitialized()) { Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance()); }
+	const bool prev_next_gen = Config::IsNextGen();
+	Config::SetNextGen(true);
+
+	// SRT/EUD layout: dwords 0..3 = V# (blur weights), dwords 4..11 = 2D T# (format 71 = R16G16B16A16_FLOAT, type 9).
+	// Loaded by S_LOAD_DWORDX8 s[4:11], s[2:3], 0 and S_LOAD_DWORDX4 s[12:15], s[2:3], 32,
+	// then consumed by two IMAGE_SAMPLE_L instructions inside a loop after a conditional branch.
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+	auto add = [&](ShaderInstruction inst)
+	{
+		inst.pc = static_cast<uint32_t>(code.GetInstructions().Size() * 4u);
+		code.GetInstructions().Add(inst);
+	};
+	{
+		ShaderInstruction load8 {};
+		load8.type    = ShaderInstructionType::SLoadDwordx8;
+		load8.format  = ShaderInstructionFormat::Sdst8SbaseSoffset;
+		load8.dst     = {.type = ShaderOperandType::Sgpr, .register_id = 4, .size = 8};
+		load8.src_num = 2;
+		load8.src[0]  = {.type = ShaderOperandType::Sgpr, .register_id = 2, .size = 2};
+		load8.src[1]  = {.type = ShaderOperandType::IntegerInlineConstant, .size = 1};
+		load8.src[1].constant.u = 0u;
+		add(load8);
+	}
+	{
+		ShaderInstruction load4 {};
+		load4.type    = ShaderInstructionType::SLoadDwordx4;
+		load4.format  = ShaderInstructionFormat::Sdst4SbaseSoffset;
+		load4.dst     = {.type = ShaderOperandType::Sgpr, .register_id = 12, .size = 4};
+		load4.src_num = 2;
+		load4.src[0]  = {.type = ShaderOperandType::Sgpr, .register_id = 2, .size = 2};
+		load4.src[1]  = {.type = ShaderOperandType::IntegerInlineConstant, .size = 1};
+		load4.src[1].constant.u = 32u;
+		add(load4);
+	}
+	{
+		ShaderInstruction branch {};
+		branch.type    = ShaderInstructionType::SCbranchScc0;
+		branch.format  = ShaderInstructionFormat::Label;
+		branch.src_num = 1;
+		branch.src[0]  = {.type = ShaderOperandType::LiteralConstant, .size = 1};
+		branch.src[0].constant.i = 12; // pc=8 -> 8 + 4 + 12 = 24 (S_ENDPGM)
+		add(branch);
+	}
+	for (int sample_num = 0; sample_num < 2; ++sample_num)
+	{
+		ShaderInstruction sample {};
+		sample.type           = ShaderInstructionType::ImageSampleL;
+		sample.format         = ShaderInstructionFormat::VdataVaddr3StSsMimgDmask;
+		sample.dst            = {.type = ShaderOperandType::Vgpr, .register_id = 10 + sample_num * 4, .size = 4};
+		sample.src_num        = 3;
+		sample.src[0]         = {.type = ShaderOperandType::Vgpr, .register_id = 0, .size = 3};
+		sample.src[1]         = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+		sample.src[2]         = {.type = ShaderOperandType::Sgpr, .register_id = 20, .size = 4};
+		sample.mimg_dimension = 1u;
+		sample.mimg_dmask     = 0xfu;
+		add(sample);
+	}
+	{
+		ShaderInstruction loop_back {};
+		loop_back.type    = ShaderInstructionType::SCbranchScc1;
+		loop_back.format  = ShaderInstructionFormat::Label;
+		loop_back.src_num = 1;
+		loop_back.src[0]  = {.type = ShaderOperandType::LiteralConstant, .size = 1};
+		loop_back.src[0].constant.i = -12; // pc=20 -> 20 + 4 - 12 = 12 (first sample)
+		add(loop_back);
+	}
+	{
+		ShaderInstruction end {};
+		end.type   = ShaderInstructionType::SEndpgm;
+		end.format = ShaderInstructionFormat::Empty;
+		add(end);
+	}
+	code.GetLabels().Add(ShaderLabel(code.GetInstructions().At(2)));
+	code.GetLabels().Add(ShaderLabel(code.GetInstructions().At(5)));
+
+	std::array<uint32_t, 12> table {};
+	table[0] = 0x1000u;
+	table[2] = 0x40u;
+	table[4] = 0x2000u;      // T# word 0
+	table[5] = 71u << 20u;   // format 71 (float)
+	table[7] = 9u << 28u;    // type 9 (2D)
+
+	constexpr uint64_t kTableBase = 0x40000000ull;
+	struct TableReader final : ShaderGuestDescriptorReader
+	{
+		const std::array<uint32_t, 12>* words = nullptr;
+		uint64_t                        base  = 0u;
+		bool Read(uint64_t addr, uint32_t dwords, uint32_t* out) override
+		{
+			if (addr < base || addr + dwords * 4ull > base + words->size() * 4ull) { return false; }
+			const size_t first = static_cast<size_t>((addr - base) / 4ull);
+			std::copy_n(words->begin() + static_cast<std::ptrdiff_t>(first), dwords, out);
+			return true;
+		}
+	};
+	TableReader reader;
+	reader.words = &table;
+	reader.base  = kTableBase;
+	ScopedShaderGuestDescriptorReader scope(&reader);
+
+	const auto flow = ShaderScalarFlowOf(code);
+	ASSERT_NE(flow, nullptr);
+
+	// 1. Direct SRT pointer path.
+	{
+		HW::UserSgprInfo user_sgpr {};
+		user_sgpr.value[2] = static_cast<uint32_t>(kTableBase);
+		user_sgpr.value[3] = static_cast<uint32_t>(kTableBase >> 32u);
+		ShaderComputeInputInfo cs {};
+		cs.threads_num[0] = cs.threads_num[1] = cs.threads_num[2] = 1;
+		ShaderParsedUsage info {};
+		ShaderCollectPointerTableResources(code, &cs.bind, user_sgpr, &info, 4, 0, *flow, nullptr);
+		ASSERT_EQ(cs.bind.textures2D.textures_num, 1);
+		EXPECT_EQ(cs.bind.textures2D.textures2d_sampled_num, 1);
+		ASSERT_EQ(cs.bind.dynamic_sloads.records.Size(), 2u);
+		EXPECT_TRUE(cs.bind.dynamic_sloads.records[0].guest_load);
+		EXPECT_EQ(cs.bind.dynamic_sloads.records[0].destination_register, 8);
+		EXPECT_EQ(cs.bind.dynamic_sloads.records[0].dword_count, 4);
+		EXPECT_EQ(cs.bind.dynamic_sloads.records[0].resource_field_offset, 0);
+		EXPECT_EQ(cs.bind.dynamic_sloads.records[0].last_consumer_pc, 16u);
+		EXPECT_TRUE(cs.bind.dynamic_sloads.records[1].guest_load);
+		EXPECT_EQ(cs.bind.dynamic_sloads.records[1].destination_register, 12);
+		EXPECT_EQ(cs.bind.dynamic_sloads.records[1].dword_count, 4);
+		EXPECT_EQ(cs.bind.dynamic_sloads.records[1].resource_field_offset, 4);
+		EXPECT_EQ(ShaderFindImageSampledTextureDescriptor(code.GetInstructions().At(3), cs.bind, 0), 0);
+		EXPECT_EQ(ShaderFindImageSampledTextureDescriptor(code.GetInstructions().At(4), cs.bind, 0), 0);
+
+		cs.bind.samplers.samplers_num      = 1;
+		cs.bind.samplers.start_register[0] = 20;
+		cs.bind.device_address_used        = true;
+		ShaderCalcBindingIndices(&cs.bind);
+		const auto source = SpirvGenerateSource(code, nullptr, nullptr, &cs);
+		EXPECT_TRUE(source.ContainsStr("%sg_0_d0")) << "unbound low half of x8 loads from guest memory";
+		EXPECT_TRUE(source.ContainsStr("OpStore %s8 %sg_0_bound_8_0")) << "bound high half of x8 loads T# metadata";
+		EXPECT_FALSE(source.ContainsStr("%sg_1_d0")) << "fully bound x4 skips guest load";
+		EXPECT_TRUE(source.ContainsStr("%sample_l_value_3 = OpImageSampleExplicitLod"));
+		EXPECT_TRUE(source.ContainsStr("%sample_l_value_4 = OpImageSampleExplicitLod"));
+	}
+
+	// 2. EUD pointer path with partial x8 + x4 across the same branch/loop.
+	{
+		HW::UserSgprInfo    user_sgpr {};
+		ShaderBindResources bind {};
+		ShaderParsedUsage   info {};
+		bind.extended.used           = true;
+		bind.extended.start_register = 2;
+		bind.extended.eud_size_dw    = 12;
+		ShaderCollectDynamicScalarResources(code, &bind, user_sgpr, &info, table.data(), 12, 0, *flow, nullptr);
+		ASSERT_EQ(bind.textures2D.textures_num, 1);
+		EXPECT_TRUE(bind.extended.read_at_runtime);
+		ASSERT_EQ(bind.dynamic_sloads.records.Size(), 2u);
+		EXPECT_TRUE(bind.dynamic_sloads.records[0].guest_load);
+		EXPECT_FALSE(bind.dynamic_sloads.records[1].guest_load);
+	}
+
+	Config::SetNextGen(prev_next_gen);
+}
+
 UT_END();

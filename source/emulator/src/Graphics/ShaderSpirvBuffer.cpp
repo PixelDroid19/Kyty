@@ -4985,9 +4985,22 @@ static bool recompile_sload_guest(uint32_t index, const ShaderInstruction& inst,
 	int         mapped_offset = 0;
 	// The 64-bit base is an SGPR pair or VCC (a pointer an earlier load placed there).
 	const bool pair_base = inst.src[0].type == ShaderOperandType::Sgpr || inst.src[0].type == ShaderOperandType::VccLo;
+	bool       has_guest_load_record = false;
+	if (bind != nullptr)
+	{
+		for (const auto& record: bind->dynamic_sloads.records)
+		{
+			if (record.instruction_pc == inst.pc && record.guest_load)
+			{
+				has_guest_load_record = true;
+				break;
+			}
+		}
+	}
 	if (!spirv->UsesGuestDeviceAddress() || bind == nullptr || !pair_base ||
 	    (bind->extended.used && inst.src[0].type == ShaderOperandType::Sgpr &&
-	     inst.src[0].register_id == bind->extended.start_register && !ShaderEudDescriptorLoadIsUnmapped(*bind, inst)) ||
+	     inst.src[0].register_id == bind->extended.start_register && !ShaderEudDescriptorLoadIsUnmapped(*bind, inst) &&
+	     !has_guest_load_record) ||
 	    spirv->GetDynamicSLoadOffset(inst.pc, &mapped_offset))
 	{
 		return false;
@@ -5078,7 +5091,9 @@ static bool recompile_sload_guest(uint32_t index, const ShaderInstruction& inst,
 			int row   = 0;
 			int field = 0;
 			spirv->GetDynamicSLoadRecordField(record, word, &row, &field);
-			const auto dst = operand_variable_to_str(inst.dst, record.destination_register - inst.dst.register_id + word);
+			const auto dst = dword_count == 1
+			                     ? operand_variable_to_str(inst.dst)
+			                     : operand_variable_to_str(inst.dst, record.destination_register - inst.dst.register_id + word);
 			const auto id  = String8::FromPrintf("%s_bound_%d_%d", i.c_str(), record.destination_register, word);
 			source += spirv->EmitMetadataLoad(row, field, id);
 			source += String8::FromPrintf("               OpStore %%%s %%%s\n", dst.value.c_str(), id.c_str());

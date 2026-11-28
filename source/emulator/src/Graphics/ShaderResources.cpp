@@ -1067,6 +1067,126 @@ static void ShaderCollectSplitTextureResources(const ShaderCode& code, ShaderBin
 	}
 }
 
+static bool ShaderDynamicSLoadOverlapsPiece(const ShaderDynamicSLoadMappings& mappings, const ShaderSplitPointerTexturePiece& piece)
+{
+	for (const auto& existing: mappings.records)
+	{
+		if (existing.instruction_pc != piece.block.pc)
+		{
+			continue;
+		}
+		const bool disjoint = piece.offset_dw + piece.block.dst.size <= existing.offset_dw ||
+		                      existing.offset_dw + existing.dword_count <= piece.offset_dw;
+		if (!disjoint)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static void ShaderBindSplitPointerTexture(const ShaderCode& code, const ShaderSplitPointerTexture& split, const uint32_t* table,
+                                          bool force_guest_load, ShaderBindResources* bind, ShaderParsedUsage* info,
+                                          bool* used_guest_load = nullptr)
+{
+	const auto& consumer = code.GetInstructions().At(split.consumer);
+	const bool  writes   = split.writes;
+	const bool  reads    = !writes && ShaderInstructionReadsImageResource(consumer.type);
+	ShaderTextureResource resource {};
+	for (int field = 0; field < 8; ++field)
+	{
+		resource.fields[field] = table[split.offset_dw + field];
+	}
+	const bool all_zero = std::all_of(std::begin(resource.fields), std::end(resource.fields), [](uint32_t word) { return word == 0u; });
+	if ((reads && !ShaderGen5TextureTypeIsImage(resource.Type())) || (writes && all_zero))
+	{
+		const uint32_t first_pc = split.first_consumer_pc > 0u ? split.first_consumer_pc - 1u : 0u;
+		ShaderAddLoadedZeroImageResource(&bind->zero_image_resources, consumer.src[1].register_id, first_pc, split.last_consumer_pc);
+		return;
+	}
+	const auto usage     = writes ? ShaderTextureUsage::ReadWrite : ShaderTextureUsage::ReadOnly;
+	const auto operation = ShaderInstructionUsesImageSampler(consumer.type) ? ShaderInstructionSamplerOperation(consumer.type)
+	                                                                        : State::ImageSampleOperation::Regular;
+	ShaderGen5SampledTextureShape shape {};
+	const bool shape_known = reads && ShaderGen5SampledTextureShapeForMimgDimension(consumer.mimg_dimension, &shape) &&
+	                         ShaderGen5InstructionShapeAppliesToType(resource.Type(), shape);
+	bool       added_resource = false;
+	const int  resource_index = ShaderAddSplitTextureResource(bind, resource, consumer.src[1].register_id, split.offset_dw, usage,
+	                                                          operation, shape, shape_known, &added_resource);
+	bool       mapped         = resource_index >= 0;
+	for (const auto& piece: split.pieces)
+	{
+		const uint32_t first_record = bind->dynamic_sloads.records.Size();
+		mapped = mapped && ShaderAddDynamicSLoadMapping(&bind->dynamic_sloads, ShaderDynamicSLoadResourceKind::Texture, resource_index,
+		                                                piece.block, piece.offset_dw, piece.block.dst.size, piece.field_offset,
+		                                                split.last_consumer_pc, false, code.GetInstructions().Size());
+		if (force_guest_load || piece.partial_load)
+		{
+			if (used_guest_load != nullptr)
+			{
+				*used_guest_load = true;
+			}
+			for (uint32_t mapping = first_record; mapping < bind->dynamic_sloads.records.Size(); ++mapping)
+			{
+				bind->dynamic_sloads.records[mapping].guest_load = true;
+			}
+		}
+	}
+	if (!mapped)
+	{
+		EXIT("unable to materialize split pointer image descriptor: pc=0x%08" PRIx32 " dst=%d offset_dw=%d textures=%d\n", consumer.pc,
+		     consumer.src[1].register_id, split.offset_dw, bind->textures2D.textures_num);
+	}
+	if (added_resource)
+	{
+		(usage == ShaderTextureUsage::ReadWrite ? info->textures2D_readwrite : info->textures2D_readonly)++;
+	}
+}
+
+static void ShaderCollectSplitEudTextures(const ShaderCode& code, ShaderBindResources* bind, ShaderParsedUsage* info,
+                                          const uint32_t* extended_buffer, uint16_t eud_size_dw, int user_data_register_base,
+                                          const std::vector<std::bitset<kShaderScalarLivenessSgprs>>& entry_values,
+                                          const ShaderCodeResourceMemo* memo)
+{
+	const auto  direct = memo == nullptr ? ShaderFindSplitPointerTextures(code) : std::vector<ShaderSplitPointerTexture> {};
+	const auto& splits = memo != nullptr ? memo->SplitPointerTextures(code) : direct;
+	for (const auto& split: splits)
+	{
+		if (split.pieces.empty() || split.offset_dw < 0 || static_cast<uint32_t>(split.offset_dw) > SHADER_GEN5_EUD_MAX_DWORDS - 8u ||
+		    !ShaderGen5EudSpanAllowed(16 + split.offset_dw, 8, eud_size_dw))
+		{
+			continue;
+		}
+		bool all_eud         = true;
+		bool already_covered = false;
+		for (const auto& piece: split.pieces)
+		{
+			if (piece.load_index >= entry_values.size() ||
+			    !ShaderMatchesEudPointer(code.GetInstructions().At(piece.load_index).src[0], bind->extended.start_register,
+			                             user_data_register_base, entry_values[piece.load_index]))
+			{
+				all_eud = false;
+				break;
+			}
+			if (ShaderDynamicSLoadOverlapsPiece(bind->dynamic_sloads, piece))
+			{
+				already_covered = true;
+				break;
+			}
+		}
+		if (!all_eud || already_covered)
+		{
+			continue;
+		}
+		bool used_guest_load = false;
+		ShaderBindSplitPointerTexture(code, split, extended_buffer, false, bind, info, &used_guest_load);
+		if (used_guest_load)
+		{
+			bind->extended.read_at_runtime = true;
+		}
+	}
+}
+
 static bool ShaderInstructionWritesVectorBufferDescriptor(ShaderInstructionType type)
 {
 	switch (type)
@@ -1841,6 +1961,7 @@ void ShaderCollectDynamicScalarResources(const ShaderCode& code, ShaderBindResou
 	const auto& entry_values = scalar_flow.holding_entry_value;
 	ShaderCollectSplitTextureResources(code, bind, info, extended_buffer, eud_size_dw, user_data_register_base, entry_values,
 	                                   loads.split_textures);
+	ShaderCollectSplitEudTextures(code, bind, info, extended_buffer, eud_size_dw, user_data_register_base, entry_values, memo);
 
 	for (const auto pass: {ShaderDescriptorLoadPass::NonSampler, ShaderDescriptorLoadPass::Sampler})
 	for (const auto& candidate: loads.sloads)
@@ -2216,6 +2337,48 @@ void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResour
 	const auto&    nested            = memo != nullptr ? memo->NestedTableLoads(code) : direct_nested;
 	const auto     nested_tables =
 	    ShaderSnapshotNestedTables(code, nested, user_sgpr, srt_size_dw, user_data_register_base, scalar_flow, *bind, false);
+
+	const auto  direct_splits = memo == nullptr ? ShaderFindSplitPointerTextures(code) : std::vector<ShaderSplitPointerTexture> {};
+	const auto& split_textures = memo != nullptr ? memo->SplitPointerTextures(code) : direct_splits;
+	for (const auto& split: split_textures)
+	{
+		if (split.pieces.empty())
+		{
+			continue;
+		}
+		bool all_srt         = true;
+		bool already_covered = false;
+		for (const auto& piece: split.pieces)
+		{
+			if (piece.load_index >= entry_values.size() ||
+			    !ShaderLoadsThroughSrtPointer(code.GetInstructions().At(piece.load_index), entry_values[piece.load_index], srt_size_dw,
+			                                  user_data_register_base, *bind))
+			{
+				all_srt = false;
+				break;
+			}
+			if (ShaderDynamicSLoadOverlapsPiece(bind->dynamic_sloads, piece))
+			{
+				already_covered = true;
+				break;
+			}
+		}
+		if (!all_srt || already_covered)
+		{
+			continue;
+		}
+		const auto&    first_load   = code.GetInstructions().At(split.pieces.front().load_index);
+		const int      pointer      = first_load.src[0].register_id - user_data_register_base;
+		const uint64_t address      = ((static_cast<uint64_t>(user_sgpr.value[pointer + 1]) & 0xffffu) << 32u) | user_sgpr.value[pointer];
+		const uint32_t table_dwords = static_cast<uint32_t>(split.offset_dw) + 8u;
+		std::vector<uint32_t> table(table_dwords);
+		if (!ShaderSnapshotGuestDescriptorTable(address, table_dwords, table.data()))
+		{
+			EXIT("unreadable descriptor table behind an SRT pointer: pc=0x%08" PRIx32 " sgpr=%d address=0x%016" PRIx64 " dwords=%u\n",
+			     first_load.pc, pointer, address, table_dwords);
+		}
+		ShaderBindSplitPointerTexture(code, split, table.data(), true, bind, info);
+	}
 
 	if (memo != nullptr)
 	{
@@ -3031,6 +3194,184 @@ static uint32_t ShaderUniqueReachingRangeWrite(const ShaderCode& code, const Sha
 		writer = write;
 	}
 	return writer;
+}
+
+static bool ShaderFindSplitPointerTexture(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t consumer_index,
+                                          ShaderSplitPointerTexture* out)
+{
+	const auto& instructions = code.GetInstructions();
+	const auto& consumer     = instructions.At(consumer_index);
+	if (consumer.src_num < 2 || consumer.src[1].type != ShaderOperandType::Sgpr || consumer.src[1].size != 8)
+	{
+		return false;
+	}
+	std::array<uint32_t, 8> load {};
+	std::array<int, 8>      load_reg {};
+	std::array<int, 8>      table_dw {};
+	std::array<int, 8>      base_reg {};
+	bool                    copied = false;
+	for (int word = 0; word < 8; ++word)
+	{
+		uint32_t cur_index = consumer_index;
+		int      cur_reg   = consumer.src[1].register_id + word;
+		uint32_t found     = UINT32_MAX;
+		for (int hop = 0; hop < 8; ++hop)
+		{
+			const uint32_t write = ShaderUniqueReachingSgprWrite(code, cfg, cur_index, cur_reg);
+			if (write == UINT32_MAX)
+			{
+				return false;
+			}
+			const auto& inst = instructions.At(write);
+			if (ShaderTraceScalarMove(inst, &cur_reg))
+			{
+				cur_index = write;
+				copied    = true;
+				continue;
+			}
+			found = write;
+			break;
+		}
+		if (found == UINT32_MAX)
+		{
+			return false;
+		}
+		const auto& inst      = instructions.At(found);
+		const int   dwords    = ShaderScalarLoadDwords(inst.type);
+		int         offset_dw = 0;
+		if (dwords == 0 || inst.dst.type != ShaderOperandType::Sgpr || inst.dst.size != dwords || inst.src_num < 2 ||
+		    inst.src[0].type != ShaderOperandType::Sgpr || inst.src[0].size != 2 ||
+		    !ShaderGetSmemConstantDwordOffset(inst, &offset_dw) || offset_dw < 0 ||
+		    static_cast<uint32_t>(offset_dw) > kMaxSrtPointerTableDwords - static_cast<uint32_t>(dwords))
+		{
+			return false;
+		}
+		const int word_in_load = cur_reg - inst.dst.register_id;
+		if (word_in_load < 0 || word_in_load >= dwords)
+		{
+			return false;
+		}
+		load[word]     = found;
+		load_reg[word] = cur_reg;
+		table_dw[word] = offset_dw + word_in_load;
+		base_reg[word] = inst.src[0].register_id;
+	}
+	for (int word = 1; word < 8; ++word)
+	{
+		if (table_dw[word] != table_dw[0] + word || base_reg[word] != base_reg[0])
+		{
+			return false;
+		}
+	}
+	const bool all_same_load = std::all_of(load.begin(), load.end(), [&](uint32_t idx) { return idx == load[0]; });
+	if (!copied && all_same_load && instructions.At(load[0]).dst.size == 8)
+	{
+		return false;
+	}
+	*out                  = {};
+	out->consumer         = consumer_index;
+	out->first_consumer_pc = consumer.pc;
+	out->last_consumer_pc = consumer.pc;
+	out->offset_dw        = table_dw[0];
+	out->writes           = ShaderInstructionWritesImageResource(consumer.type);
+	for (int word = 0; word < 8; ++word)
+	{
+		if (word > 0 && load[word] == load[word - 1] && load_reg[word] == load_reg[word - 1] + 1)
+		{
+			out->pieces.back().block.dst.size++;
+			out->pieces.back().partial_load = out->pieces.back().block.dst.size != instructions.At(load[word]).dst.size;
+			continue;
+		}
+		ShaderSplitPointerTexturePiece piece {};
+		piece.load_index            = load[word];
+		piece.block                 = instructions.At(load[word]);
+		piece.block.dst.register_id = load_reg[word];
+		piece.block.dst.size        = 1;
+		piece.offset_dw             = table_dw[word];
+		piece.field_offset          = word;
+		piece.partial_load          = instructions.At(load[word]).dst.size != 1;
+		out->pieces.push_back(piece);
+	}
+	return true;
+}
+
+std::vector<ShaderSplitPointerTexture> ShaderFindSplitPointerTextures(const ShaderCode& code)
+{
+	std::vector<ShaderSplitPointerTexture> result;
+	const auto&                            instructions = code.GetInstructions();
+	bool                                   has_image    = false;
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto type = instructions.At(index).type;
+		if (ShaderInstructionReadsImageResource(type) || ShaderInstructionWritesImageResource(type))
+		{
+			has_image = true;
+			break;
+		}
+	}
+	if (!has_image)
+	{
+		return result;
+	}
+	const auto cfg = ShaderBuildControlFlowGraph(code);
+	if (!cfg.Structurable())
+	{
+		return result;
+	}
+	auto same_pieces = [](const ShaderSplitPointerTexture& a, const ShaderSplitPointerTexture& b)
+	{
+		if (a.offset_dw != b.offset_dw || a.pieces.size() != b.pieces.size())
+		{
+			return false;
+		}
+		for (size_t i = 0; i < a.pieces.size(); ++i)
+		{
+			if (a.pieces[i].load_index != b.pieces[i].load_index ||
+			    a.pieces[i].block.dst.register_id != b.pieces[i].block.dst.register_id ||
+			    a.pieces[i].block.dst.size != b.pieces[i].block.dst.size || a.pieces[i].offset_dw != b.pieces[i].offset_dw ||
+			    a.pieces[i].field_offset != b.pieces[i].field_offset)
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto type = instructions.At(index).type;
+		if (!ShaderInstructionReadsImageResource(type) && !ShaderInstructionWritesImageResource(type))
+		{
+			continue;
+		}
+		ShaderSplitPointerTexture candidate {};
+		if (!ShaderFindSplitPointerTexture(code, cfg, index, &candidate))
+		{
+			continue;
+		}
+		bool merged = false;
+		for (auto& existing: result)
+		{
+			if (same_pieces(existing, candidate))
+			{
+				existing.first_consumer_pc = std::min(existing.first_consumer_pc, candidate.first_consumer_pc);
+				existing.last_consumer_pc  = std::max(existing.last_consumer_pc, candidate.last_consumer_pc);
+				existing.writes            = existing.writes || candidate.writes;
+				merged                     = true;
+				break;
+			}
+		}
+		if (!merged)
+		{
+			result.push_back(std::move(candidate));
+		}
+	}
+	return result;
+}
+
+const std::vector<ShaderSplitPointerTexture>& ShaderCodeResourceMemo::SplitPointerTextures(const ShaderCode& code) const
+{
+	std::call_once(m_split_pointer_textures_once, [&] { m_split_pointer_textures = ShaderFindSplitPointerTextures(code); });
+	return m_split_pointer_textures;
 }
 
 static bool ShaderIsScalarOffsetRegister(const ShaderOperand& operand)

@@ -4593,6 +4593,13 @@ static bool ShaderScalarLoadNeedsGuestAddress(const ShaderInstruction& inst, con
 	{
 		return false;
 	}
+	for (const auto& record: bind.dynamic_sloads.records)
+	{
+		if (record.instruction_pc == inst.pc && record.guest_load)
+		{
+			return true;
+		}
+	}
 	if (inst.src[0].type == ShaderOperandType::Sgpr && bind.extended.used && inst.src[0].register_id == bind.extended.start_register &&
 	    !ShaderEudDescriptorLoadIsUnmapped(bind, inst))
 	{
