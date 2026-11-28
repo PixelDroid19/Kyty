@@ -2751,4 +2751,76 @@ TEST(EmulatorShaderMimg, EmitsAndValidatesStorageImageResinfoAcrossShapesAndLeve
 	    ::testing::ExitedWithCode(0), "");
 }
 
+TEST(EmulatorShaderMimg, EmitsAndValidatesExplicitLodImageGather4)
+{
+	ASSERT_EXIT(
+	    ([] {
+		    InitMimgParser();
+		    EnableMimgModuleValidation();
+		    struct Case
+		    {
+			    uint32_t opcode;
+			    uint32_t dim;
+			    uint32_t type;
+			    uint32_t format;
+			    uint32_t dmask;
+			    uint32_t clamp_x;
+			    uint32_t clamp_y;
+			    uint32_t mip_filter;
+			    uint32_t border_type;
+			    bool     expect_border;
+		    };
+		    const Case cases[] = {
+		        {0x44u, 1u, 9u, 22u, 0x1u, 2u, 2u, 1u, 0u, false}, // 2D ClampToEdge, mip point
+		        {0x54u, 1u, 9u, 22u, 0x4u, 0u, 6u, 2u, 1u, true},  // 2D offset, Repeat + ClampToBorder opaque black
+		        {0x44u, 5u, 13u, 20u, 0x8u, 1u, 3u, 1u, 0u, false}, // 2D array uint, MirroredRepeat + MirrorOnceLastTexel
+		        {0x44u, 1u, 9u, 22u, 0x2u, 2u, 2u, 0u, 0u, false},  // 2D MipFilter=NONE forces base level
+		    };
+		    for (const auto& entry: cases)
+		    {
+			    const auto code = ParseMimgTailInstruction(entry.opcode, 5u, 0u, entry.dmask, ShaderType::Compute, 0u, entry.dim);
+			    ShaderComputeInputInfo compute {};
+			    compute.threads_num[0] = compute.threads_num[1] = compute.threads_num[2] = 1;
+			    auto& bind   = compute.bind;
+			    const bool array = entry.type == 13u;
+			    bind.explicit_lod_gather_used                = true;
+			    bind.textures2D.textures_num                 = 1;
+			    bind.textures2D.textures2d_sampled_num       = array ? 0 : 1;
+			    bind.textures2D.textures2d_array_sampled_num = array ? 1 : 0;
+			    auto& desc = bind.textures2D.desc[0];
+			    desc.start_register    = 32;
+			    desc.usage             = ShaderTextureUsage::ReadOnly;
+			    desc.sampled_shape     = ShaderGen5SampledTextureShapeForType(static_cast<uint8_t>(entry.type));
+			    desc.texture.fields[0] = 0x100u;
+			    desc.texture.fields[1] = entry.format << 20u;
+			    desc.texture.fields[3] = (entry.type << 28u) | 4u | (5u << 3u) | (6u << 6u) | (7u << 9u);
+			    bind.samplers.samplers_num      = 1;
+			    bind.samplers.start_register[0] = 20;
+			    bind.samplers.samplers[0].fields[0] = entry.clamp_x | (entry.clamp_y << 3u);
+			    bind.samplers.samplers[0].fields[1] = (1u << 8u) | ((8u << 8u) << 12u); // min_lod=1.0, max_lod=8.0
+			    bind.samplers.samplers[0].fields[2] = entry.mip_filter << 26u;
+			    bind.samplers.samplers[0].fields[3] = entry.border_type << 30u;
+			    ShaderCalcBindingIndices(&bind);
+			    const auto source = SpirvGenerateSource(code, nullptr, nullptr, &compute);
+			    Vector<uint32_t> binary;
+			    Core::String8    error;
+			    RequireMimgTail(ShaderToolchain::Run(source, &binary, &error), error.c_str());
+			    RequireMimgTail(source.ContainsStr("OpImageFetch") && source.ContainsStr("OpImageQueryLevels"),
+			                    "explicit-LOD gather4 fetches four texels at the clamped explicit level");
+			    RequireMimgTail(source.ContainsStr("_oob = OpLogicalOr") == entry.expect_border,
+			                    "border select appears only for ClampToBorder axes");
+			    if (entry.opcode == 0x54u)
+			    {
+				    RequireMimgTail(source.ContainsStr("_off_x = OpBitFieldSExtract"), "offset variant shifts texel coordinates");
+			    }
+			    if (entry.mip_filter == 0u)
+			    {
+				    RequireMimgTail(source.ContainsStr("_lod_i = OpCopyObject %int %int_0"), "MipFilter=0 selects level 0");
+			    }
+		    }
+		    std::_Exit(0);
+	    }()),
+	    ::testing::ExitedWithCode(0), "");
+}
+
 UT_END();

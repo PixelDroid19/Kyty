@@ -511,4 +511,29 @@ TEST(EmulatorComputeModes, StorageTextureIdentityKeysASingleLevelViewNotWhichLev
 	EXPECT_NE(view(0u, 5u, 11u), four_levels);
 }
 
+TEST(EmulatorComputeModes, ExplicitLodGatherKeysSamplerAddressAndLodFieldsOnlyWhenUsed)
+{
+	const ComputeMetadata metadata;
+	const auto            regs  = metadata.Registers();
+	auto                  input = InputFromRegisters(regs);
+	const ScopedGeneration generation(true);
+	input.bind.samplers.samplers_num = 1;
+	const auto key = [&](bool gather_l, uint32_t clamp_x, uint32_t max_lod, uint32_t mip_filter, uint32_t border_type)
+	{
+		input.bind.explicit_lod_gather_used      = gather_l;
+		input.bind.samplers.samplers[0].fields[0] = clamp_x;
+		input.bind.samplers.samplers[0].fields[1] = max_lod << 12u;
+		input.bind.samplers.samplers[0].fields[2] = mip_filter << 26u;
+		input.bind.samplers.samplers[0].fields[3] = border_type << 30u;
+		return ShaderGetIdCS(&regs, &input);
+	};
+	const auto base_off = key(false, 0u, 256u, 1u, 0u);
+	EXPECT_EQ(key(false, 2u, 512u, 2u, 1u), base_off);
+	const auto base_on = key(true, 0u, 256u, 1u, 0u);
+	EXPECT_NE(key(true, 2u, 256u, 1u, 0u), base_on);
+	EXPECT_NE(key(true, 0u, 512u, 1u, 0u), base_on);
+	EXPECT_NE(key(true, 0u, 256u, 2u, 0u), base_on);
+	EXPECT_NE(key(true, 0u, 256u, 1u, 2u), base_on);
+}
+
 UT_END();

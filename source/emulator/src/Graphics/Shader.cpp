@@ -3863,6 +3863,17 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 		ShaderCollectDynamicScalarResources(*eud_code, bind, user_sgpr, info, extended_buffer, user_data->eud_size_dw,
 		                                    user_data_register_base, *eud_flow, eud_memo);
 	}
+	if (code != nullptr)
+	{
+		for (const auto& inst: code->GetInstructions())
+		{
+			if (inst.type == ShaderInstructionType::ImageGather4 && inst.mimg_explicit_lod)
+			{
+				bind->explicit_lod_gather_used = true;
+				break;
+			}
+		}
+	}
 	if (code != nullptr && !vertex_resource_types)
 	{
 		ShaderCollectPointerTableResources(*code, bind, user_sgpr, info, user_data->srt_size_dw, user_data_register_base, *code_flow,
@@ -6410,6 +6421,14 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 		ids->Add(r.FilterMode());
 		ids->Add(r.XyMagFilter());
 		ids->Add(r.XyMinFilter());
+		if (bind.explicit_lod_gather_used)
+		{
+			ids->Add(r.ClampX());
+			ids->Add(r.ClampY());
+			ids->Add(r.MipFilter());
+			ids->Add(r.MaxLod());
+			ids->Add(r.BorderColorType());
+		}
 		ids->Add(bind.samplers.slots[i]);
 		ids->Add(bind.samplers.start_register[i]);
 		ids->Add(static_cast<uint32_t>(bind.samplers.extended[i]));

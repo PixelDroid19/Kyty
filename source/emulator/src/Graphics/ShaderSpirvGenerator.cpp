@@ -15,6 +15,7 @@
 
 #include "Emulator/Config.h"
 #include "Emulator/Graphics/GdsRange.h"
+#include "Emulator/Graphics/GraphicsState.h"
 #include "Emulator/Graphics/Objects/GpuWritebackPageCache.h"
 #include "Emulator/Graphics/Objects/VulkanImageFormat.h"
 #include "Emulator/Graphics/ShaderMetadataResourceIndex.h"
@@ -3815,6 +3816,25 @@ void Spirv::FindConstants()
 		for (int i = 33; i < m_bind->textures2D.textures2d_storage_num; ++i)
 		{
 			AddConstantUint(static_cast<uint32_t>(i));
+		}
+		bool has_explicit_lod_gather = false;
+		for (const auto& inst: m_code.GetInstructions())
+		{
+			if (inst.type == ShaderInstructionType::ImageGather4 && inst.mimg_explicit_lod)
+			{
+				has_explicit_lod_gather = true;
+				break;
+			}
+		}
+		if (has_explicit_lod_gather)
+		{
+			for (int i = 0; i < m_bind->samplers.samplers_num; ++i)
+			{
+				const auto& s         = m_bind->samplers.samplers[i];
+				const auto  lod_range = State::ResolveSamplerLodRange(s.MinLod(), s.MaxLod(), s.LodBias(), s.MipFilter());
+				AddConstantFloat(lod_range.min_lod);
+				AddConstantFloat(lod_range.max_lod);
+			}
 		}
 	}
 	if (UsesGuestDeviceAddress() && m_bind != nullptr && m_bind->program_base_used)

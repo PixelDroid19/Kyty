@@ -2346,6 +2346,8 @@ struct ShaderBindResources
 	uint32_t device_address_offset_dw = 0;
 	// Some storage buffer is read by address (storage_buffers.by_address).
 	bool storage_address_used = false;
+	// Explicit-LOD gather4 specializes sampler address/LOD controls into SPIR-V.
+	bool explicit_lod_gather_used = false;
 	// The scalar flow resolved, so redefined_descriptor_consumers and
 	// storage_buffers.row_redefined are complete.
 	bool descriptor_flow_proven = false;

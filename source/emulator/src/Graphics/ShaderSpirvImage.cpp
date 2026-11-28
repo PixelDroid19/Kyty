@@ -3836,6 +3836,392 @@ static String8 EmitImageGather(uint32_t index, SampledImageShape shape, const St
 	    .ReplaceStr("<component>", component_id);
 }
 
+static bool ExplicitLodGatherAddressModeSupported(State::SamplerAddressMode mode)
+{
+	return mode == State::SamplerAddressMode::Repeat || mode == State::SamplerAddressMode::MirroredRepeat ||
+	       mode == State::SamplerAddressMode::ClampToEdge || mode == State::SamplerAddressMode::MirrorOnceLastTexel ||
+	       mode == State::SamplerAddressMode::ClampToBorder;
+}
+
+static String8 EmitExplicitLodGatherAddressAxis(const String8& prefix, const char* tag, const String8& raw, const String8& extent,
+                                                const String8& extent_m1, State::SamplerAddressMode mode, String8* out_idx,
+                                                String8* out_oob)
+{
+	const auto name = String8::FromPrintf("%%%s_%s", prefix.c_str(), tag);
+	*out_idx        = name + "_idx";
+	out_oob->Clear();
+	switch (mode)
+	{
+		case State::SamplerAddressMode::Repeat:
+			return String8::FromPrintf("%s = OpSMod %%int %s %s\n", out_idx->c_str(), raw.c_str(), extent.c_str());
+		case State::SamplerAddressMode::MirroredRepeat:
+			return String8::FromPrintf(
+			    "%s_2n = OpIMul %%int %s %%int_2\n"
+			    "%s_2n_m1 = OpISub %%int %s_2n %%int_1\n"
+			    "%s_mod = OpSMod %%int %s %s_2n\n"
+			    "%s_mir = OpISub %%int %s_2n_m1 %s_mod\n"
+			    "%s_lt = OpSLessThan %%bool %s_mod %s\n"
+			    "%s = OpSelect %%int %s_lt %s_mod %s_mir\n",
+			    name.c_str(), extent.c_str(), name.c_str(), name.c_str(), name.c_str(), raw.c_str(), name.c_str(), name.c_str(),
+			    name.c_str(), name.c_str(), name.c_str(), name.c_str(), extent.c_str(), out_idx->c_str(), name.c_str(), name.c_str(),
+			    name.c_str());
+		case State::SamplerAddressMode::ClampToEdge:
+			return String8::FromPrintf("%s = OpExtInst %%int %%GLSL_std_450 SClamp %s %%int_0 %s\n", out_idx->c_str(), raw.c_str(),
+			                           extent_m1.c_str());
+		case State::SamplerAddressMode::MirrorOnceLastTexel:
+			return String8::FromPrintf(
+			    "%s_neg = OpSLessThan %%bool %s %%int_0\n"
+			    "%s_inv = OpNot %%int %s\n"
+			    "%s_abs = OpSelect %%int %s_neg %s_inv %s\n"
+			    "%s = OpExtInst %%int %%GLSL_std_450 SClamp %s_abs %%int_0 %s\n",
+			    name.c_str(), raw.c_str(), name.c_str(), raw.c_str(), name.c_str(), name.c_str(), name.c_str(), raw.c_str(),
+			    out_idx->c_str(), name.c_str(), extent_m1.c_str());
+		case State::SamplerAddressMode::ClampToBorder:
+			*out_oob = name + "_oob";
+			return String8::FromPrintf(
+			    "%s_lt0 = OpSLessThan %%bool %s %%int_0\n"
+			    "%s_ge = OpSGreaterThanEqual %%bool %s %s\n"
+			    "%s = OpLogicalOr %%bool %s_lt0 %s_ge\n"
+			    "%s = OpExtInst %%int %%GLSL_std_450 SClamp %s %%int_0 %s\n",
+			    name.c_str(), raw.c_str(), name.c_str(), raw.c_str(), extent.c_str(), out_oob->c_str(), name.c_str(), name.c_str(),
+			    out_idx->c_str(), raw.c_str(), extent_m1.c_str());
+		default: EXIT("unsupported explicit-LOD gather address mode\n"); return {};
+	}
+}
+
+static bool EmitImageGatherExplicitLod(uint32_t index, SampledImageShape shape, const String8& descriptor_index, const String8& x,
+                                       const String8& y, const String8& layer, const String8& lod, const String8& offset,
+                                       uint32_t component, bool is_uint, bool shared_uint_type, const ShaderSamplerResource& sampler,
+                                       const Spirv* spirv, String8* out_source, String8* out_result)
+{
+	const auto mode_x = State::ResolveSamplerAddressMode(sampler.ClampX());
+	const auto mode_y = State::ResolveSamplerAddressMode(sampler.ClampY());
+	const bool border = mode_x == State::SamplerAddressMode::ClampToBorder || mode_y == State::SamplerAddressMode::ClampToBorder;
+	if (!ExplicitLodGatherAddressModeSupported(mode_x) || !ExplicitLodGatherAddressModeSupported(mode_y) ||
+	    (border && sampler.BorderColorType() == 3u))
+	{
+		return false;
+	}
+	const auto lod_range   = State::ResolveSamplerLodRange(sampler.MinLod(), sampler.MaxLod(), sampler.LodBias(), sampler.MipFilter());
+	const auto min_lod_str = spirv->GetConstantFloat(lod_range.min_lod);
+	const auto max_lod_str = spirv->GetConstantFloat(lod_range.max_lod);
+	if (min_lod_str.StartsWith("unknown_") || max_lod_str.StartsWith("unknown_"))
+	{
+		return false;
+	}
+	const bool unnorm         = sampler.ForceUnormCoords() && shape == SampledImageShape::Flat2d;
+	const bool force_base_mip = unnorm || sampler.MipFilter() == 0u;
+	const auto type_info      = GetSampledImageTypeInfo(shape, is_uint, shared_uint_type);
+	const auto prefix         = String8::FromPrintf("image_gather_l_%s_%u", GetSampledImageTypeInfo(shape).suffix, index);
+	const auto image_vector   = is_uint ? "v4uint" : "v4float";
+	const auto image_scalar   = is_uint ? "uint" : "float";
+	const auto coord_type     = shape == SampledImageShape::Array2d ? "v3int" : "v2int";
+
+	String8 source;
+	source += String8::FromPrintf(
+	    "%%%s_ptr = OpAccessChain %%%s %%%s %s\n"
+	    "%%%s_image = OpLoad %%%s %%%s_ptr\n"
+	    "%%%s_levels = OpImageQueryLevels %%int %%%s_image\n"
+	    "%%%s_max_lvl = OpISub %%int %%%s_levels %%int_1\n",
+	    prefix.c_str(), type_info.pointer_type, type_info.variable, descriptor_index.c_str(), prefix.c_str(), type_info.image_type,
+	    prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str());
+	if (force_base_mip)
+	{
+		source += String8::FromPrintf("%%%s_lod_i = OpCopyObject %%int %%int_0\n", prefix.c_str());
+	} else
+	{
+		source += String8::FromPrintf(
+		    "%%%s_lod_clamped = OpExtInst %%float %%GLSL_std_450 NClamp %s %%%s %%%s\n"
+		    "%%%s_lod_half = OpFAdd %%float %%%s_lod_clamped %%float_0_500000\n"
+		    "%%%s_lod_floor = OpExtInst %%float %%GLSL_std_450 Floor %%%s_lod_half\n"
+		    "%%%s_lod_raw = OpConvertFToS %%int %%%s_lod_floor\n"
+		    "%%%s_lod_i = OpExtInst %%int %%GLSL_std_450 SClamp %%%s_lod_raw %%int_0 %%%s_max_lvl\n",
+		    prefix.c_str(), lod.c_str(), min_lod_str.c_str(), max_lod_str.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(),
+		    prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str());
+	}
+	source += String8::FromPrintf(
+	    "%%%s_size = OpImageQuerySizeLod %%%s %%%s_image %%%s_lod_i\n"
+	    "%%%s_w = OpCompositeExtract %%int %%%s_size 0\n"
+	    "%%%s_h = OpCompositeExtract %%int %%%s_size 1\n"
+	    "%%%s_w_m1 = OpISub %%int %%%s_w %%int_1\n"
+	    "%%%s_h_m1 = OpISub %%int %%%s_h %%int_1\n",
+	    prefix.c_str(), type_info.size_type, prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(),
+	    prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str());
+	if (shape == SampledImageShape::Array2d)
+	{
+		source += String8::FromPrintf(
+		    "%%%s_layers = OpCompositeExtract %%int %%%s_size 2\n"
+		    "%%%s_layers_m1 = OpISub %%int %%%s_layers %%int_1\n"
+		    "%%%s_layer_half = OpFAdd %%float %s %%float_0_500000\n"
+		    "%%%s_layer_floor = OpExtInst %%float %%GLSL_std_450 Floor %%%s_layer_half\n"
+		    "%%%s_layer_raw = OpConvertFToS %%int %%%s_layer_floor\n"
+		    "%%%s_layer_i = OpExtInst %%int %%GLSL_std_450 SClamp %%%s_layer_raw %%int_0 %%%s_layers_m1\n",
+		    prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), layer.c_str(), prefix.c_str(),
+		    prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str());
+	}
+	String8 u_id = x;
+	String8 v_id = y;
+	if (!unnorm)
+	{
+		source += String8::FromPrintf(
+		    "%%%s_wf = OpConvertSToF %%float %%%s_w\n"
+		    "%%%s_hf = OpConvertSToF %%float %%%s_h\n"
+		    "%%%s_u = OpFMul %%float %s %%%s_wf\n"
+		    "%%%s_v = OpFMul %%float %s %%%s_hf\n",
+		    prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), x.c_str(), prefix.c_str(), prefix.c_str(),
+		    y.c_str(), prefix.c_str());
+		u_id = String8::FromPrintf("%%%s_u", prefix.c_str());
+		v_id = String8::FromPrintf("%%%s_v", prefix.c_str());
+	}
+	source += String8::FromPrintf(
+	    "%%%s_uc = OpFSub %%float %s %%float_0_500000\n"
+	    "%%%s_vc = OpFSub %%float %s %%float_0_500000\n"
+	    "%%%s_uf = OpExtInst %%float %%GLSL_std_450 Floor %%%s_uc\n"
+	    "%%%s_vf = OpExtInst %%float %%GLSL_std_450 Floor %%%s_vc\n"
+	    "%%%s_i0_base = OpConvertFToS %%int %%%s_uf\n"
+	    "%%%s_j0_base = OpConvertFToS %%int %%%s_vf\n",
+	    prefix.c_str(), u_id.c_str(), prefix.c_str(), v_id.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str(),
+	    prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str());
+	String8 i0_raw = String8::FromPrintf("%%%s_i0_base", prefix.c_str());
+	String8 j0_raw = String8::FromPrintf("%%%s_j0_base", prefix.c_str());
+	if (!offset.IsEmpty())
+	{
+		source += String8::FromPrintf(
+		    "%%%s_off_x = OpBitFieldSExtract %%int %s %%int_0 %%int_6\n"
+		    "%%%s_off_y = OpBitFieldSExtract %%int %s %%int_8 %%int_6\n"
+		    "%%%s_i0_off = OpIAdd %%int %s %%%s_off_x\n"
+		    "%%%s_j0_off = OpIAdd %%int %s %%%s_off_y\n",
+		    prefix.c_str(), offset.c_str(), prefix.c_str(), offset.c_str(), prefix.c_str(), i0_raw.c_str(), prefix.c_str(),
+		    prefix.c_str(), j0_raw.c_str(), prefix.c_str());
+		i0_raw = String8::FromPrintf("%%%s_i0_off", prefix.c_str());
+		j0_raw = String8::FromPrintf("%%%s_j0_off", prefix.c_str());
+	}
+	const auto i1_raw = String8::FromPrintf("%%%s_i1_raw", prefix.c_str());
+	const auto j1_raw = String8::FromPrintf("%%%s_j1_raw", prefix.c_str());
+	source += String8::FromPrintf("%s = OpIAdd %%int %s %%int_1\n%s = OpIAdd %%int %s %%int_1\n", i1_raw.c_str(), i0_raw.c_str(),
+	                              j1_raw.c_str(), j0_raw.c_str());
+
+	const auto w_id    = String8::FromPrintf("%%%s_w", prefix.c_str());
+	const auto h_id    = String8::FromPrintf("%%%s_h", prefix.c_str());
+	const auto w_m1_id = String8::FromPrintf("%%%s_w_m1", prefix.c_str());
+	const auto h_m1_id = String8::FromPrintf("%%%s_h_m1", prefix.c_str());
+	String8    i_idx[2], i_oob[2], j_idx[2], j_oob[2];
+	source += EmitExplicitLodGatherAddressAxis(prefix, "i0", i0_raw, w_id, w_m1_id, mode_x, &i_idx[0], &i_oob[0]);
+	source += EmitExplicitLodGatherAddressAxis(prefix, "i1", i1_raw, w_id, w_m1_id, mode_x, &i_idx[1], &i_oob[1]);
+	source += EmitExplicitLodGatherAddressAxis(prefix, "j0", j0_raw, h_id, h_m1_id, mode_y, &j_idx[0], &j_oob[0]);
+	source += EmitExplicitLodGatherAddressAxis(prefix, "j1", j1_raw, h_id, h_m1_id, mode_y, &j_idx[1], &j_oob[1]);
+
+	const bool  border_one   = sampler.BorderColorType() == 2u || (sampler.BorderColorType() == 1u && component == 3u);
+	const char* border_const = is_uint ? (border_one ? "%uint_1" : "%uint_0") : (border_one ? "%float_1_000000" : "%float_0_000000");
+	const auto  layer_tail = shape == SampledImageShape::Array2d ? String8::FromPrintf(" %%%s_layer_i", prefix.c_str()) : String8("");
+
+	// Vulkan / RDNA2 gather4 order: x=(i0,j1), y=(i1,j1), z=(i1,j0), w=(i0,j0).
+	static constexpr int kTapIx[4] = {0, 1, 1, 0};
+	static constexpr int kTapJy[4] = {1, 1, 0, 0};
+	String8              taps[4];
+	for (uint32_t tap = 0; tap < 4u; ++tap)
+	{
+		const int ix = kTapIx[tap];
+		const int jy = kTapJy[tap];
+		source += String8::FromPrintf(
+		    "%%%s_coord_%u = OpCompositeConstruct %%%s %s %s%s\n"
+		    "%%%s_texel_%u = OpImageFetch %%%s %%%s_image %%%s_coord_%u Lod %%%s_lod_i\n"
+		    "%%%s_raw_%u = OpCompositeExtract %%%s %%%s_texel_%u %u\n",
+		    prefix.c_str(), tap, coord_type, i_idx[ix].c_str(), j_idx[jy].c_str(), layer_tail.c_str(), prefix.c_str(), tap, image_vector,
+		    prefix.c_str(), prefix.c_str(), tap, prefix.c_str(), prefix.c_str(), tap, image_scalar, prefix.c_str(), tap, component);
+		const bool has_oob_x = !i_oob[ix].IsEmpty();
+		const bool has_oob_y = !j_oob[jy].IsEmpty();
+		if (has_oob_x || has_oob_y)
+		{
+			String8 oob_id = has_oob_x ? i_oob[ix] : j_oob[jy];
+			if (has_oob_x && has_oob_y)
+			{
+				oob_id = String8::FromPrintf("%%%s_oob_%u", prefix.c_str(), tap);
+				source += String8::FromPrintf("%s = OpLogicalOr %%bool %s %s\n", oob_id.c_str(), i_oob[ix].c_str(), j_oob[jy].c_str());
+			}
+			taps[tap] = String8::FromPrintf("%%%s_tap_%u", prefix.c_str(), tap);
+			source += String8::FromPrintf("%s = OpSelect %%%s %s %s %%%s_raw_%u\n", taps[tap].c_str(), image_scalar, oob_id.c_str(),
+			                              border_const, prefix.c_str(), tap);
+		} else
+		{
+			taps[tap] = String8::FromPrintf("%%%s_raw_%u", prefix.c_str(), tap);
+		}
+	}
+	*out_result = String8::FromPrintf("%%%s_result", prefix.c_str());
+	source += String8::FromPrintf("%s = OpCompositeConstruct %%%s %s %s %s %s\n", out_result->c_str(), image_vector, taps[0].c_str(),
+	                              taps[1].c_str(), taps[2].c_str(), taps[3].c_str());
+	*out_source = source;
+	return true;
+}
+
+static bool RecompileExplicitLodImageGather(uint32_t index, const ShaderCode& code, String8* dst_source, Spirv* spirv)
+{
+	const auto& inst      = code.GetInstructions().At(index);
+	const auto* bind_info = spirv->GetBindInfo();
+	const bool  array_dim = inst.mimg_dimension == 5u;
+	if (bind_info == nullptr || inst.type != ShaderInstructionType::ImageGather4 || !inst.mimg_explicit_lod ||
+	    (inst.mimg_dimension != 1u && !array_dim) || inst.mimg_dmask == 0u || inst.dst.size != 4 || bind_info->samplers.samplers_num <= 0)
+	{
+		return false;
+	}
+	const auto* vs_info                 = spirv->GetVsInputInfo();
+	const int   user_data_register_base = vs_info != nullptr && vs_info->gs_prolog ? 8 : 0;
+	const int   sampler_index           = ShaderFindImageSamplerDescriptor(inst, *bind_info, user_data_register_base);
+	if (sampler_index < 0)
+	{
+		return false;
+	}
+	const auto& sampler          = bind_info->samplers.samplers[sampler_index];
+	const int   descriptor_index = ShaderFindImageSampledTextureDescriptor(inst, *bind_info, user_data_register_base);
+	const bool  has_flat         = bind_info->textures2D.textures2d_sampled_num > 0;
+	const bool  has_array        = bind_info->textures2D.textures2d_array_sampled_num > 0;
+	if (!has_flat && !has_array)
+	{
+		return false;
+	}
+
+	const int  first      = inst.mimg_offset ? 1 : 0;
+	const auto x          = mimg_address_to_str(inst, first);
+	const auto y          = mimg_address_to_str(inst, first + 1);
+	const auto layer      = array_dim ? mimg_address_to_str(inst, first + 2) : y;
+	const auto lod        = mimg_address_to_str(inst, first + (array_dim ? 3 : 2));
+	const auto descriptor = operand_variable_to_str(inst.src[1], 0);
+	if (x.type != SpirvType::Float || y.type != SpirvType::Float || layer.type != SpirvType::Float || lod.type != SpirvType::Float ||
+	    descriptor.type != SpirvType::Uint)
+	{
+		return false;
+	}
+
+	const auto index_string = String8::FromPrintf("%u", index);
+	String8    preamble     = String8::FromPrintf(
+        "%%image_gather_descriptor_raw_%u = OpLoad %%uint %%%s\n"
+        "%%image_gather_descriptor_%u = OpBitwiseAnd %%uint %%image_gather_descriptor_raw_%u %%uint_0x1fffffff\n"
+        "%%image_gather_x_%u = OpLoad %%float %%%s\n"
+        "%%image_gather_y_%u = OpLoad %%float %%%s\n"
+        "%%image_gather_lod_%u = OpLoad %%float %%%s\n",
+        index, descriptor.value.c_str(), index, index, index, x.value.c_str(), index, y.value.c_str(), index, lod.value.c_str());
+	String8 layer_value;
+	if (array_dim)
+	{
+		preamble += String8::FromPrintf("%%image_gather_z_%u = OpLoad %%float %%%s\n", index, layer.value.c_str());
+		layer_value = String8::FromPrintf("%%image_gather_z_%u", index);
+	}
+	String8 offset_value;
+	if (inst.mimg_offset)
+	{
+		const auto offset = mimg_address_to_str(inst, 0);
+		if (offset.type != SpirvType::Float)
+		{
+			return false;
+		}
+		preamble += String8::FromPrintf(
+		    "%%image_gather_offset_f_%u = OpLoad %%float %%%s\n"
+		    "%%image_gather_offset_%u = OpBitcast %%int %%image_gather_offset_f_%u\n",
+		    index, offset.value.c_str(), index, index);
+		offset_value = String8::FromPrintf("%%image_gather_offset_%u", index);
+	}
+
+	const auto descriptor_id    = String8::FromPrintf("%%image_gather_descriptor_%u", index);
+	const auto x_value          = String8::FromPrintf("%%image_gather_x_%u", index);
+	const auto y_value          = String8::FromPrintf("%%image_gather_y_%u", index);
+	const auto lod_value        = String8::FromPrintf("%%image_gather_lod_%u", index);
+	const auto component        = ImageGatherComponent(inst.mimg_dmask);
+	const bool homogeneous_uint = UsesUnsignedIntegerImages(bind_info);
+	bool       result_uint      = homogeneous_uint;
+	String8    body;
+	String8    result;
+
+	if (descriptor_index >= 0)
+	{
+		const auto& desc       = bind_info->textures2D.desc[descriptor_index];
+		const auto  desc_shape = ShaderResolvedSampledTextureShape(desc);
+		if (desc_shape == ShaderGen5SampledTextureShape::ThreeDimensional)
+		{
+			return false;
+		}
+		const auto shape = desc_shape == ShaderGen5SampledTextureShape::TwoDimensionalArray ? SampledImageShape::Array2d
+		                                                                                    : SampledImageShape::Flat2d;
+		if ((shape == SampledImageShape::Flat2d && !has_flat) || (shape == SampledImageShape::Array2d && (!has_array || !array_dim)))
+		{
+			return false;
+		}
+		result_uint = VulkanGen5ImageNumericType(desc.texture.Format()) == GuestImageNumericType::UnsignedInteger;
+		if (!EmitImageGatherExplicitLod(index, shape, descriptor_id, x_value, y_value, layer_value, lod_value, offset_value, component,
+		                                result_uint, homogeneous_uint, sampler, spirv, &body, &result))
+		{
+			return false;
+		}
+	} else
+	{
+		if (UsesMixedSampledImageNumericTypes(bind_info) || (!array_dim && !has_flat))
+		{
+			return false;
+		}
+		const bool allow_flat  = has_flat;
+		const bool allow_array = has_array && array_dim;
+		if (allow_flat && !allow_array)
+		{
+			if (!EmitImageGatherExplicitLod(index, SampledImageShape::Flat2d, descriptor_id, x_value, y_value, layer_value, lod_value,
+			                                offset_value, component, homogeneous_uint, homogeneous_uint, sampler, spirv, &body, &result))
+			{
+				return false;
+			}
+		} else if (!allow_flat && allow_array)
+		{
+			if (!EmitImageGatherExplicitLod(index, SampledImageShape::Array2d, descriptor_id, x_value, y_value, layer_value, lod_value,
+			                                offset_value, component, homogeneous_uint, homogeneous_uint, sampler, spirv, &body, &result))
+			{
+				return false;
+			}
+		} else
+		{
+			String8 flat_body, flat_result, array_body, array_result;
+			if (!EmitImageGatherExplicitLod(index, SampledImageShape::Flat2d, descriptor_id, x_value, y_value, layer_value, lod_value,
+			                                offset_value, component, homogeneous_uint, homogeneous_uint, sampler, spirv, &flat_body,
+			                                &flat_result) ||
+			    !EmitImageGatherExplicitLod(index, SampledImageShape::Array2d, descriptor_id, x_value, y_value, layer_value, lod_value,
+			                                offset_value, component, homogeneous_uint, homogeneous_uint, sampler, spirv, &array_body,
+			                                &array_result))
+			{
+				return false;
+			}
+			body = String8::FromPrintf(
+			    "%%image_gather_array_tag_%u = OpBitwiseAnd %%uint %%image_gather_descriptor_raw_%u %%uint_0x40000000\n"
+			    "%%image_gather_is_array_%u = OpINotEqual %%bool %%image_gather_array_tag_%u %%uint_0\n"
+			    "OpSelectionMerge %%image_gather_merge_%u None\n"
+			    "OpBranchConditional %%image_gather_is_array_%u %%image_gather_array_%u %%image_gather_flat_%u\n"
+			    "%%image_gather_flat_%u = OpLabel\n"
+			    "%sOpBranch %%image_gather_merge_%u\n"
+			    "%%image_gather_array_%u = OpLabel\n"
+			    "%sOpBranch %%image_gather_merge_%u\n"
+			    "%%image_gather_merge_%u = OpLabel\n"
+			    "%%image_gather_result_%u = OpPhi %%%s %s %%image_gather_flat_%u %s %%image_gather_array_%u\n",
+			    index, index, index, index, index, index, index, index, index, flat_body.c_str(), index, index, array_body.c_str(), index,
+			    index, index, result_uint ? "v4uint" : "v4float", flat_result.c_str(), index, array_result.c_str(), index);
+			result = String8::FromPrintf("%%image_gather_result_%u", index);
+		}
+	}
+
+	*dst_source += preamble + body;
+	const auto image_scalar    = result_uint ? "uint" : "float";
+	const auto scalar_to_float = result_uint ? "OpBitcast" : "OpCopyObject";
+	for (uint32_t component_index = 0; component_index < 4u; ++component_index)
+	{
+		const auto dst = operand_variable_to_str(inst.dst, static_cast<int>(component_index));
+		if (dst.type != SpirvType::Float)
+		{
+			return false;
+		}
+		*dst_source += String8::FromPrintf(
+		    "%%image_gather_component_%u_%u = OpCompositeExtract %%%s %s %u\n"
+		    "%%image_gather_component_f_%u_%u = %s %%float %%image_gather_component_%u_%u\n"
+		    "OpStore %%%s %%image_gather_component_f_%u_%u\n",
+		    index, component_index, image_scalar, result.c_str(), component_index, index, component_index, scalar_to_float, index,
+		    component_index, dst.value.c_str(), index, component_index);
+	}
+	return true;
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_ImageGather4_Vdata4Vaddr3StSsMimgDmask)
 {
 	// RDNA2 ISA table 43 lists gather4 for 2D, 2D interlaced, 2D array and cube only: neither a
@@ -3846,10 +4232,13 @@ KYTY_RECOMPILER_FUNC(Recompile_ImageGather4_Vdata4Vaddr3StSsMimgDmask)
 	}
 	const auto& inst      = code.GetInstructions().At(index);
 	const auto* bind_info = spirv->GetBindInfo();
-	// IMAGE_GATHER4_L reads a user LOD level, and a Vulkan gather reads only the base level.
-	if (bind_info == nullptr || inst.mimg_explicit_lod)
+	if (bind_info == nullptr)
 	{
 		return false;
+	}
+	if (inst.mimg_explicit_lod)
+	{
+		return RecompileExplicitLodImageGather(index, code, dst_source, spirv);
 	}
 
 	const bool has_flat  = bind_info->textures2D.textures2d_sampled_num > 0;
