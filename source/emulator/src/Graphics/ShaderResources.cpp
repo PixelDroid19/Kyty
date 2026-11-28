@@ -1496,13 +1496,21 @@ const std::vector<ShaderDynamicSLoadUse>& ShaderCodeResourceMemo::DescriptorSLoa
 	return m_descriptor_sload_uses;
 }
 
+static int ShaderScalarLoadDwords(ShaderInstructionType type);
+
 bool ShaderEudDescriptorLoadIsUnmapped(const ShaderBindResources& bind, const ShaderInstruction& sload)
 {
-	int offset_dw = 0;
-	if (!bind.extended.used || ShaderDescriptorSLoadDwords(sload) == 0 || sload.src[0].register_id != bind.extended.start_register ||
-	    !ShaderGetSmemConstantDwordOffset(sload, &offset_dw) || offset_dw < 0)
+	const int dwords = ShaderScalarLoadDwords(sload.type);
+	if (!bind.extended.used || dwords == 0 || sload.dst.type != ShaderOperandType::Sgpr || sload.dst.size != dwords ||
+	    sload.src_num < 2 || sload.src[0].type != ShaderOperandType::Sgpr || sload.src[0].size != 2 ||
+	    sload.src[0].register_id != bind.extended.start_register)
 	{
 		return false;
+	}
+	int offset_dw = 0;
+	if (!ShaderGetSmemConstantDwordOffset(sload, &offset_dw) || offset_dw < 0)
+	{
+		return true;
 	}
 	const int words = sload.dst.size;
 	if (words <= 0)
@@ -2017,6 +2025,22 @@ void ShaderCollectDynamicScalarResources(const ShaderCode& code, ShaderBindResou
 	if (pass == ShaderDescriptorLoadPass::NonSampler)
 	{
 		ShaderCollectSplitEudTextures(code, bind, info, extended_buffer, eud_size_dw, user_data_register_base, entry_values, memo);
+		// Non-descriptor-width EUD loads (x1, x2, x16) and dynamic-offset EUD loads
+		// that static metadata does not cover read the EUD table at run time.
+		for (uint32_t index = 0; index < instruction_count && index < entry_values.size(); ++index)
+		{
+			const auto& sload = code.GetInstructions().At(index);
+			if (ShaderScalarLoadDwords(sload.type) == 0 || ShaderDescriptorSLoadDwords(sload) != 0 ||
+			    !ShaderMatchesEudPointer(sload.src[0], bind->extended.start_register, user_data_register_base, entry_values[index]))
+			{
+				continue;
+			}
+			if (ShaderEudDescriptorLoadIsUnmapped(*bind, sload))
+			{
+				bind->extended.read_at_runtime = true;
+				break;
+			}
+		}
 	}
 	}
 }

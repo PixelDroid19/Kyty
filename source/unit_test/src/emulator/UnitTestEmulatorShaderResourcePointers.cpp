@@ -1303,6 +1303,45 @@ TEST(EmulatorShaderResourcePointers, SplitSrtAndEudTextureAcrossBranchAndLoopMat
 		EXPECT_EQ(bind.dynamic_sloads.records.Size(), 2u);
 	}
 
+	// 4. Unmapped EUD S_LOAD_DWORDX16 (e.g. a 4x4 matrix constant in EUD) marks
+	//    extended.read_at_runtime so guest-address lowering reads all 16 dwords.
+	{
+		ShaderCode eud16_code;
+		eud16_code.SetType(ShaderType::Compute);
+		ShaderInstruction load16 {};
+		load16.pc      = 0u;
+		load16.type    = ShaderInstructionType::SLoadDwordx16;
+		load16.format  = ShaderInstructionFormat::Sdst16SbaseSoffset;
+		load16.dst     = {.type = ShaderOperandType::Sgpr, .register_id = 48, .size = 16};
+		load16.src_num = 2;
+		load16.src[0]  = {.type = ShaderOperandType::Sgpr, .register_id = 4, .size = 2};
+		load16.src[1]  = {.type = ShaderOperandType::IntegerInlineConstant, .size = 1};
+		load16.src[1].constant.u = 48u;
+		eud16_code.GetInstructions().Add(load16);
+		ShaderInstruction end {};
+		end.pc     = 8u;
+		end.type   = ShaderInstructionType::SEndpgm;
+		end.format = ShaderInstructionFormat::Empty;
+		eud16_code.GetInstructions().Add(end);
+
+		std::array<uint32_t, 32> eud_words {};
+		HW::UserSgprInfo         user_sgpr {};
+		ShaderComputeInputInfo   cs {};
+		cs.threads_num[0] = cs.threads_num[1] = cs.threads_num[2] = 1;
+		cs.bind.extended.used           = true;
+		cs.bind.extended.start_register = 4;
+		cs.bind.extended.eud_size_dw    = 32;
+		ShaderParsedUsage info {};
+		ShaderCollectDynamicScalarResources(eud16_code, &cs.bind, user_sgpr, &info, eud_words.data(), 32, 0,
+		                                    *ShaderScalarFlowOf(eud16_code), nullptr);
+		EXPECT_TRUE(cs.bind.extended.read_at_runtime);
+		EXPECT_TRUE(ShaderEudDescriptorLoadIsUnmapped(cs.bind, load16));
+		cs.bind.device_address_used = true;
+		ShaderCalcBindingIndices(&cs.bind);
+		const auto source = SpirvGenerateSource(eud16_code, nullptr, nullptr, &cs);
+		EXPECT_TRUE(source.ContainsStr("%sg_0_d15")) << "guest load emits all 16 dwords from EUD";
+	}
+
 	Config::SetNextGen(prev_next_gen);
 }
 
