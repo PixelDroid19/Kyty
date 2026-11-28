@@ -791,7 +791,7 @@ static VulkanPipeline* CreatePipelineInternal(VkRenderPass render_pass, const Sh
 		color_blending.blendConstants[3] = dynamic_params->blend_color_alpha;
 	}
 
-	VkDescriptorSetLayout set_layouts[3]  = {};
+	VkDescriptorSetLayout set_layouts[4]  = {};
 	uint32_t              set_layouts_num = 0;
 
 	VkPushConstantRange push_constant_info[3];
@@ -833,6 +833,15 @@ static VulkanPipeline* CreatePipelineInternal(VkRenderPass render_pass, const Sh
 		auto* vertex_clip_probe = g_render_ctx->GetVertexClipProbeRenderer();
 		EXIT_IF(vertex_clip_probe == nullptr || vertex_clip_probe->GetDescriptorSetLayout() == VK_NULL_HANDLE);
 		set_layouts[set_layouts_num++] = vertex_clip_probe->GetDescriptorSetLayout();
+	}
+	if (vs_input_info->bind.bindless_heap.used || (!host_pixel_shader && ps_input_info->bind.bindless_heap.used))
+	{
+		while (set_layouts_num < 3u)
+		{
+			set_layouts[set_layouts_num++] = EmptyDescriptorSetLayout(gctx->device);
+		}
+		EXIT_IF(set_layouts_num != 3u);
+		set_layouts[set_layouts_num++] = g_render_ctx->GetBindlessHeapCache()->GetDescriptorSetLayout();
 	}
 
 	VkPipelineLayoutCreateInfo pipeline_layout_info {};
@@ -1087,9 +1096,11 @@ static ComputePipelineRecipe BuildComputePipelineRecipe(const ShaderComputeInput
 		recipe.push_constant_offset = bind.push_constant_offset;
 		recipe.push_constant_size   = bind.push_constant_size;
 	}
-	recipe.has_set_layout = ShaderBindRequiresDescriptorSet(bind);
+	recipe.has_set_layout   = ShaderBindRequiresDescriptorSet(bind);
+	recipe.has_bindless_set = bind.bindless_heap.used;
 	EXIT_IF(recipe.has_set_layout && bind.push_constant_size == 0);
 	EXIT_IF(recipe.has_set_layout && bind.descriptor_set_slot != 0);
+	EXIT_IF(recipe.has_bindless_set && bind.bindless_heap.descriptor_set_slot != 1u);
 	EXIT_IF(recipe.has_set_layout && !ShaderBuildDescriptorLayoutPlan(bind, &recipe.plan));
 	recipe.spirv.assign(cs_shader.GetDataConst(), cs_shader.GetDataConst() + cs_shader.Size());
 	return recipe;
@@ -1126,22 +1137,35 @@ static VkResult CreateComputePipelineFromRecipe(GraphicContext* gctx, const Comp
 		comp_shader_stage_info.pNext                = &required_subgroup_size;
 	}
 
-	VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+	VkDescriptorSetLayout set_layouts[2]   = {};
+	uint32_t              set_layout_count = 0u;
 	if (recipe.has_set_layout)
 	{
-		set_layout = g_render_ctx->GetDescriptorCache()->GetDescriptorSetLayout(DescriptorCache::Stage::Compute, recipe.plan);
+		set_layouts[0] = g_render_ctx->GetDescriptorCache()->GetDescriptorSetLayout(DescriptorCache::Stage::Compute, recipe.plan);
+		set_layout_count = 1u;
+	}
+	if (recipe.has_bindless_set)
+	{
+		if (set_layout_count == 0u)
+		{
+			set_layouts[0] = EmptyDescriptorSetLayout(gctx->device);
+		}
+		set_layouts[1]   = g_render_ctx->GetBindlessHeapCache()->GetDescriptorSetLayout();
+		set_layout_count = 2u;
 	}
 	const VkPushConstantRange push_constant_info {VK_SHADER_STAGE_COMPUTE_BIT, recipe.push_constant_offset, recipe.push_constant_size};
 
 	VkPipelineLayoutCreateInfo pipeline_layout_info {};
 	pipeline_layout_info.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	pipeline_layout_info.setLayoutCount         = recipe.has_set_layout ? 1u : 0u;
-	pipeline_layout_info.pSetLayouts            = recipe.has_set_layout ? &set_layout : nullptr;
+	pipeline_layout_info.setLayoutCount         = set_layout_count;
+	pipeline_layout_info.pSetLayouts            = set_layout_count > 0u ? set_layouts : nullptr;
 	pipeline_layout_info.pushConstantRangeCount = recipe.push_constant_size != 0u ? 1u : 0u;
 	pipeline_layout_info.pPushConstantRanges    = recipe.push_constant_size != 0u ? &push_constant_info : nullptr;
 
-	result = recipe.has_set_layout && set_layout == VK_NULL_HANDLE ? VK_ERROR_INITIALIZATION_FAILED
-	                                                               : vkCreatePipelineLayout(gctx->device, &pipeline_layout_info, nullptr, layout);
+	const bool layout_missing = (recipe.has_set_layout && set_layouts[0] == VK_NULL_HANDLE) ||
+	                            (recipe.has_bindless_set && (set_layouts[0] == VK_NULL_HANDLE || set_layouts[1] == VK_NULL_HANDLE));
+	result = layout_missing ? VK_ERROR_INITIALIZATION_FAILED
+	                        : vkCreatePipelineLayout(gctx->device, &pipeline_layout_info, nullptr, layout);
 	if (result == VK_SUCCESS)
 	{
 		VkPipelineCreationFeedback           feedback {};

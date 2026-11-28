@@ -884,6 +884,108 @@ uint64_t GpuMemoryObjectGraphGeneration()
 	return g_gpu_memory->ObjectGraphGeneration();
 }
 
+void GpuMemory::ListLiveImageRanges(std::vector<GpuMemoryLiveImageRange>* out)
+{
+	EXIT_IF(out == nullptr);
+	out->clear();
+	Core::LockGuard lock(m_mutex);
+	for (const auto& heap: m_heaps)
+	{
+		for (const auto& obj: heap.objects)
+		{
+			if (obj.free || obj.block.vaddr_num <= 0)
+			{
+				continue;
+			}
+			const auto type = obj.info.object.type;
+			if (type != GpuMemoryObjectType::RenderTexture && type != GpuMemoryObjectType::DepthStencilBuffer &&
+			    type != GpuMemoryObjectType::StorageTexture && type != GpuMemoryObjectType::VideoOutBuffer &&
+			    type != GpuMemoryObjectType::Texture)
+			{
+				continue;
+			}
+			for (int b = 0; b < obj.block.vaddr_num; ++b)
+			{
+				if (obj.block.vaddr[b] != 0u && obj.block.size[b] != 0u)
+				{
+					out->push_back({obj.block.vaddr[b], obj.block.size[b], type});
+				}
+			}
+		}
+	}
+}
+
+void GpuMemoryListLiveImageRanges(std::vector<GpuMemoryLiveImageRange>* out)
+{
+	EXIT_IF(g_gpu_memory == nullptr);
+	g_gpu_memory->ListLiveImageRanges(out);
+}
+
+void GpuMemory::RecordImageUsesForSubmission(const SubmissionId& submission, const uint64_t* sorted_unique_ids, size_t count,
+                                             std::vector<uint64_t>* missing_ids)
+{
+	if (missing_ids != nullptr)
+	{
+		missing_ids->clear();
+	}
+	if (sorted_unique_ids == nullptr || count == 0u)
+	{
+		return;
+	}
+	std::vector<bool> found(count, false);
+	{
+		Core::LockGuard lock(m_mutex);
+		for (auto& heap: m_heaps)
+		{
+			for (auto& obj: heap.objects)
+			{
+				if (obj.free || obj.info.object.obj == nullptr)
+				{
+					continue;
+				}
+				const auto type = obj.info.object.type;
+				if (type != GpuMemoryObjectType::RenderTexture && type != GpuMemoryObjectType::DepthStencilBuffer &&
+				    type != GpuMemoryObjectType::StorageTexture && type != GpuMemoryObjectType::VideoOutBuffer &&
+				    type != GpuMemoryObjectType::Texture)
+				{
+					continue;
+				}
+				const auto* img = static_cast<const VulkanImage*>(obj.info.object.obj);
+				const auto* it  = std::lower_bound(sorted_unique_ids, sorted_unique_ids + count, img->memory.unique_id);
+				if (it != sorted_unique_ids + count && *it == img->memory.unique_id)
+				{
+					RecordUse(&obj.info, submission);
+					obj.info.use_last_frame = GpuMemoryAliasLookupUseFrame(m_current_frame, obj.info.use_last_frame);
+					found[static_cast<size_t>(it - sorted_unique_ids)] = true;
+				}
+			}
+		}
+	}
+	if (missing_ids != nullptr)
+	{
+		for (size_t i = 0; i < count; ++i)
+		{
+			if (!found[i])
+			{
+				missing_ids->push_back(sorted_unique_ids[i]);
+			}
+		}
+	}
+}
+
+void GpuMemoryRecordImageUsesForSubmission(CommandBuffer* buffer, const uint64_t* sorted_unique_ids, size_t count,
+                                           std::vector<uint64_t>* missing_ids)
+{
+	EXIT_IF(g_gpu_memory == nullptr);
+	EXIT_IF(buffer == nullptr);
+	SubmissionId submission {};
+	if (!buffer->GetSubmissionId(&submission))
+	{
+		return;
+	}
+	g_gpu_memory->RecordImageUsesForSubmission(submission, sorted_unique_ids, count, missing_ids);
+}
+
 uint64_t GpuMemoryCurrentFrame()
 {
 	EXIT_IF(g_gpu_memory == nullptr);

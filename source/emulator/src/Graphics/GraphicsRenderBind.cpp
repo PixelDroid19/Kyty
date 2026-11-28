@@ -5932,6 +5932,9 @@ void BindDescriptors(uint64_t submit_id, CommandBuffer* buffer, VkPipelineBindPo
 		TraceRenderTargetLifetimeArm(*material_trace, trace_session.ordinal);
 	}
 
+	VulkanImage* bindless_storage_images[DescriptorCache::TEXTURES_STORAGE_MAX] = {};
+	int          bindless_storage_images_num                                    = 0;
+
 	if (bind.push_constant_size > 0)
 	{
 		const bool record_draw_timing = pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -6274,7 +6277,17 @@ void BindDescriptors(uint64_t submit_id, CommandBuffer* buffer, VkPipelineBindPo
 		{
 			commands->PushConstants(layout, vk_stage, bind.push_constant_offset, bind.push_constant_size, sgprs);
 		}
+		if (bind.bindless_heap.used && bind.textures2D.textures2d_storage_num > 0)
+		{
+			bindless_storage_images_num = std::min(bind.textures2D.textures2d_storage_num, DescriptorCache::TEXTURES_STORAGE_MAX);
+			std::copy(textures2d_storage, textures2d_storage + bindless_storage_images_num, bindless_storage_images);
+		}
 		if (record_draw_timing) { DebugStatsRecordDrawDescriptorFinalize(BindingStageElapsedNs(finalize_start)); }
+	}
+	if (bind.bindless_heap.used)
+	{
+		g_render_ctx->GetBindlessHeapCache()->PrepareAndBind(submit_id, buffer, pipeline_bind_point, layout, bind, stencil_attached_depth,
+		                                                     pass_color, bindless_storage_images, bindless_storage_images_num);
 	}
 	EmitDrawMaterialTrace(submit_id, trace_session, &bind);
 }

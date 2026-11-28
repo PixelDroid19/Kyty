@@ -33,7 +33,7 @@ namespace Kyty::Libs::Graphics {
 namespace {
 
 constexpr uint32_t kRecipeMagic   = 0x5250434bu; // "KCPR"
-constexpr uint32_t kRecipeVersion = 1;
+constexpr uint32_t kRecipeVersion = 2;
 // magic, version, total words, vendor, device, stage flags, subgroup size,
 // push-constant offset and size, set-layout flag, binding count.
 constexpr size_t   kHeaderWords   = 11;
@@ -227,9 +227,10 @@ std::vector<uint32_t> ComputePipelineRecipeEncode(const ComputePipelineRecipe& r
 
 	std::vector<uint32_t> words;
 	words.reserve(total);
+	const uint32_t layout_flags = (recipe.has_set_layout ? 1u : 0u) | (recipe.has_bindless_set ? 2u : 0u);
 	words.insert(words.end(), {kRecipeMagic, kRecipeVersion, static_cast<uint32_t>(total), recipe.vendor_id, recipe.device_id,
 	                           recipe.stage_flags, recipe.required_subgroup_size, recipe.push_constant_offset, recipe.push_constant_size,
-	                           recipe.has_set_layout ? 1u : 0u, static_cast<uint32_t>(bindings)});
+	                           layout_flags, static_cast<uint32_t>(bindings)});
 	for (size_t i = 0; i < bindings; ++i)
 	{
 		const auto& binding = recipe.plan.bindings[i];
@@ -243,12 +244,13 @@ std::vector<uint32_t> ComputePipelineRecipeEncode(const ComputePipelineRecipe& r
 bool ComputePipelineRecipeDecode(const uint32_t* words, size_t count, ComputePipelineRecipe* recipe)
 {
 	if (words == nullptr || recipe == nullptr || count < kHeaderWords + 1u || words[0] != kRecipeMagic ||
-	    words[1] != kRecipeVersion || words[2] != count || words[9] > 1u)
+	    words[1] != kRecipeVersion || words[2] != count || words[9] > 3u)
 	{
 		return false;
 	}
-	const bool   has_set_layout = words[9] != 0u;
-	const size_t bindings       = words[10];
+	const bool   has_set_layout   = (words[9] & 1u) != 0u;
+	const bool   has_bindless_set = (words[9] & 2u) != 0u;
+	const size_t bindings         = words[10];
 	if (bindings > ShaderDescriptorLayoutPlan::MAX_BINDINGS || (!has_set_layout && bindings != 0u) ||
 	    count < kHeaderWords + bindings * 3u + 1u)
 	{
@@ -262,6 +264,7 @@ bool ComputePipelineRecipeDecode(const uint32_t* words, size_t count, ComputePip
 	out.push_constant_offset   = words[7];
 	out.push_constant_size     = words[8];
 	out.has_set_layout         = has_set_layout;
+	out.has_bindless_set       = has_bindless_set;
 	out.plan.binding_count     = bindings;
 	const uint32_t* cursor     = words + kHeaderWords;
 	for (size_t i = 0; i < bindings; ++i, cursor += 3)

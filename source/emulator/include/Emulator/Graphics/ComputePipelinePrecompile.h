@@ -27,6 +27,7 @@ struct ComputePipelineRecipe
 	// 0 when the layout has no push-constant range.
 	uint32_t                   push_constant_size     = 0;
 	bool                       has_set_layout         = false;
+	bool                       has_bindless_set       = false;
 	ShaderDescriptorLayoutPlan plan;
 	std::vector<uint32_t>      spirv;
 };

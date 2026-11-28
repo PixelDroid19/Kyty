@@ -1345,4 +1345,298 @@ TEST(EmulatorShaderResourcePointers, SplitSrtAndEudTextureAcrossBranchAndLoopMat
 	Config::SetNextGen(prev_next_gen);
 }
 
+TEST(EmulatorShaderResourcePointers, BindlessHeapComputeAndMixedPixelValidateSpirv)
+{
+	const bool prev_next_gen = Config::IsNextGen();
+	Config::SetNextGen(true);
+
+	constexpr uint64_t kSrtBase      = 0x40000000ull;
+	constexpr uint64_t kTexHeapBase  = 0x50000000ull;
+	constexpr uint32_t kTexHeapBytes = 4u * 1024u * 1024u;
+	constexpr uint64_t kSmpHeapBase  = 0x60000000ull;
+	constexpr uint32_t kSmpHeapBytes = 1024u * 16u;
+
+	// SRT table at kSrtBase: +16 holds texture-heap V# (4 MiB), +32 holds sampler-heap V# (16 KiB).
+	std::array<uint32_t, 12> srt {};
+	srt[4]  = static_cast<uint32_t>(kTexHeapBase);
+	srt[5]  = static_cast<uint32_t>(kTexHeapBase >> 32u);
+	srt[6]  = kTexHeapBytes;
+	srt[7]  = 0u;
+	srt[8]  = static_cast<uint32_t>(kSmpHeapBase);
+	srt[9]  = static_cast<uint32_t>(kSmpHeapBase >> 32u);
+	srt[10] = kSmpHeapBytes;
+	srt[11] = 0u;
+
+	struct SrtReader final : ShaderGuestDescriptorReader
+	{
+		const std::array<uint32_t, 12>* words = nullptr;
+		uint64_t                        base  = 0u;
+		bool Read(uint64_t addr, uint32_t dwords, uint32_t* out) override
+		{
+			if (addr < base || addr + dwords * 4ull > base + words->size() * 4ull) { return false; }
+			std::copy_n(words->begin() + static_cast<std::ptrdiff_t>((addr - base) / 4ull), dwords, out);
+			return true;
+		}
+	} reader;
+	reader.words = &srt;
+	reader.base  = kSrtBase;
+	ScopedShaderGuestDescriptorReader scope(&reader);
+
+	HW::UserSgprInfo user_sgpr {};
+	user_sgpr.value[0] = static_cast<uint32_t>(kSrtBase);
+	user_sgpr.value[1] = static_cast<uint32_t>(kSrtBase >> 32u);
+
+	// 1. Pure bindless compute shader: SLoadDwordx4 -> SBufferLoadDwordx8 (vcc_lo) -> Resinfo + Load(lod) + Load(d16).
+	{
+		ShaderCode code;
+		code.SetType(ShaderType::Compute);
+		auto add = [&code](ShaderInstruction inst)
+		{
+			inst.pc = code.GetInstructions().Size() * 4u;
+			code.GetInstructions().Add(inst);
+		};
+		{
+			ShaderInstruction i {};
+			i.type            = ShaderInstructionType::SLoadDwordx4;
+			i.format          = ShaderInstructionFormat::Sdst4SbaseSoffset;
+			i.dst             = {.type = ShaderOperandType::Sgpr, .register_id = 44, .size = 4};
+			i.src_num         = 2;
+			i.src[0]          = {.type = ShaderOperandType::Sgpr, .register_id = 0, .size = 2};
+			i.src[1]          = {.type = ShaderOperandType::IntegerInlineConstant, .size = 1};
+			i.src[1].constant.u = 16u;
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type    = ShaderInstructionType::SBufferLoadDwordx8;
+			i.format  = ShaderInstructionFormat::Sdst8SvSoffset;
+			i.dst     = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+			i.src_num = 2;
+			i.src[0]  = {.type = ShaderOperandType::Sgpr, .register_id = 44, .size = 4};
+			i.src[1]  = {.type = ShaderOperandType::VccLo, .register_id = 0, .size = 1};
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type           = ShaderInstructionType::ImageGetResinfo;
+			i.format         = ShaderInstructionFormat::VdataVaddrStDmask;
+			i.dst            = {.type = ShaderOperandType::Vgpr, .register_id = 0, .size = 3};
+			i.src_num        = 2;
+			i.src[0]         = {.type = ShaderOperandType::Vgpr, .register_id = 4, .size = 1};
+			i.src[1]         = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+			i.mimg_dimension = 1u;
+			i.mimg_dmask     = 0xbu;
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type              = ShaderInstructionType::ImageLoad;
+			i.format            = ShaderInstructionFormat::VdataVaddr3StDmask;
+			i.dst               = {.type = ShaderOperandType::Vgpr, .register_id = 8, .size = 1};
+			i.src_num           = 2;
+			i.src[0]            = {.type = ShaderOperandType::Vgpr, .register_id = 10, .size = 3};
+			i.src[1]            = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+			i.mimg_dimension    = 1u;
+			i.mimg_dmask        = 0x1u;
+			i.mimg_explicit_lod = true;
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type           = ShaderInstructionType::ImageLoad;
+			i.format         = ShaderInstructionFormat::VdataVaddr3StDmask;
+			i.dst            = {.type = ShaderOperandType::Vgpr, .register_id = 14, .size = 2};
+			i.src_num        = 2;
+			i.src[0]         = {.type = ShaderOperandType::Vgpr, .register_id = 10, .size = 3};
+			i.src[1]         = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+			i.mimg_dimension = 1u;
+			i.mimg_dmask     = 0xfu;
+			i.mimg_d16       = true;
+			add(i);
+		}
+		{
+			ShaderInstruction end {};
+			end.type   = ShaderInstructionType::SEndpgm;
+			end.format = ShaderInstructionFormat::Empty;
+			add(end);
+		}
+
+		ShaderComputeInputInfo cs {};
+		cs.threads_num[0] = 64u;
+		cs.threads_num[1] = 1u;
+		cs.threads_num[2] = 1u;
+		const auto flow = ShaderScalarFlowOf(code);
+		ASSERT_NE(flow, nullptr);
+		ShaderCollectBindlessHeapResources(code, &cs.bind, user_sgpr, 2, 0, *flow, nullptr);
+		ASSERT_TRUE(cs.bind.bindless_heap.used);
+		EXPECT_EQ(cs.bind.bindless_heap.descriptor_set_slot, 1u);
+		EXPECT_EQ(cs.bind.bindless_heap.texture_heap_base, kTexHeapBase);
+		EXPECT_EQ(cs.bind.bindless_heap.texture_heap_bytes, kTexHeapBytes);
+		ASSERT_EQ(cs.bind.bindless_heap.loads.Size(), 1u);
+		EXPECT_TRUE(cs.bind.bindless_heap.loads.At(0).skip_raw_load);
+		ASSERT_EQ(cs.bind.bindless_heap.consumers.Size(), 3u);
+
+		// Shader cache key must ignore runtime heap address/size.
+		const uint32_t        dummy_code[2] = {0xbf810000u, 0u};
+		HW::ComputeShaderInfo cs_regs {};
+		cs_regs.cs_regs.data_addr                     = reinterpret_cast<uint64_t>(dummy_code);
+		auto cs_moved                         = cs;
+		cs_moved.bind.bindless_heap.texture_heap_base  = 0x70000000ull;
+		cs_moved.bind.bindless_heap.texture_heap_bytes = 8u * 1024u * 1024u;
+		EXPECT_EQ(ShaderGetIdCS(&cs_regs, &cs), ShaderGetIdCS(&cs_regs, &cs_moved));
+
+		cs.bind.device_address_used = true;
+		ShaderCalcBindingIndices(&cs.bind);
+		const auto       source = SpirvGenerateSource(code, nullptr, nullptr, &cs);
+		Vector<uint32_t> binary;
+		String8          error;
+		EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
+		EXPECT_GT(binary.Size(), 0u);
+	}
+
+	// 2. Mixed pixel shader: regular 2D/2DA/3D float+uint textures + regular sampler + bindless T# & S#
+	//    + implicit ImageSample (OpDPdx/OpDPdy above guard) + ImageSampleDrefLz + ImageGather4.
+	{
+		ShaderCode code;
+		code.SetType(ShaderType::Pixel);
+		auto add = [&code](ShaderInstruction inst)
+		{
+			inst.pc = code.GetInstructions().Size() * 4u;
+			code.GetInstructions().Add(inst);
+		};
+		{
+			ShaderInstruction i {};
+			i.type              = ShaderInstructionType::SLoadDwordx4;
+			i.format            = ShaderInstructionFormat::Sdst4SbaseSoffset;
+			i.dst               = {.type = ShaderOperandType::Sgpr, .register_id = 40, .size = 4};
+			i.src_num           = 2;
+			i.src[0]            = {.type = ShaderOperandType::Sgpr, .register_id = 0, .size = 2};
+			i.src[1]            = {.type = ShaderOperandType::IntegerInlineConstant, .size = 1};
+			i.src[1].constant.u = 16u;
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type              = ShaderInstructionType::SLoadDwordx4;
+			i.format            = ShaderInstructionFormat::Sdst4SbaseSoffset;
+			i.dst               = {.type = ShaderOperandType::Sgpr, .register_id = 44, .size = 4};
+			i.src_num           = 2;
+			i.src[0]            = {.type = ShaderOperandType::Sgpr, .register_id = 0, .size = 2};
+			i.src[1]            = {.type = ShaderOperandType::IntegerInlineConstant, .size = 1};
+			i.src[1].constant.u = 32u;
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type    = ShaderInstructionType::SBufferLoadDwordx8;
+			i.format  = ShaderInstructionFormat::Sdst8SvSoffset;
+			i.dst     = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+			i.src_num = 2;
+			i.src[0]  = {.type = ShaderOperandType::Sgpr, .register_id = 40, .size = 4};
+			i.src[1]  = {.type = ShaderOperandType::Sgpr, .register_id = 50, .size = 1};
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type    = ShaderInstructionType::SBufferLoadDwordx4;
+			i.format  = ShaderInstructionFormat::Sdst4SvSoffset;
+			i.dst     = {.type = ShaderOperandType::Sgpr, .register_id = 16, .size = 4};
+			i.src_num = 2;
+			i.src[0]  = {.type = ShaderOperandType::Sgpr, .register_id = 44, .size = 4};
+			i.src[1]  = {.type = ShaderOperandType::Sgpr, .register_id = 51, .size = 1};
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type           = ShaderInstructionType::ImageSample;
+			i.format         = ShaderInstructionFormat::VdataVaddr2StSsMimgDmask;
+			i.dst            = {.type = ShaderOperandType::Vgpr, .register_id = 0, .size = 4};
+			i.src_num        = 3;
+			i.src[0]         = {.type = ShaderOperandType::Vgpr, .register_id = 10, .size = 2};
+			i.src[1]         = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+			i.src[2]         = {.type = ShaderOperandType::Sgpr, .register_id = 16, .size = 4};
+			i.mimg_dimension = 1u;
+			i.mimg_dmask     = 0xfu;
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type           = ShaderInstructionType::ImageSampleDrefLz;
+			i.format         = ShaderInstructionFormat::VdataVaddr3StSsMimgDmask;
+			i.dst            = {.type = ShaderOperandType::Vgpr, .register_id = 4, .size = 1};
+			i.src_num        = 3;
+			i.src[0]         = {.type = ShaderOperandType::Vgpr, .register_id = 10, .size = 3};
+			i.src[1]         = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+			i.src[2]         = {.type = ShaderOperandType::Sgpr, .register_id = 16, .size = 4};
+			i.mimg_dimension = 1u;
+			i.mimg_dmask     = 0x1u;
+			add(i);
+		}
+		{
+			ShaderInstruction i {};
+			i.type           = ShaderInstructionType::ImageGather4;
+			i.format         = ShaderInstructionFormat::VdataVaddr2StSsMimgDmask;
+			i.dst            = {.type = ShaderOperandType::Vgpr, .register_id = 4, .size = 4};
+			i.src_num        = 3;
+			i.src[0]         = {.type = ShaderOperandType::Vgpr, .register_id = 10, .size = 2};
+			i.src[1]         = {.type = ShaderOperandType::Sgpr, .register_id = 8, .size = 8};
+			i.src[2]         = {.type = ShaderOperandType::Sgpr, .register_id = 16, .size = 4};
+			i.mimg_dimension = 1u;
+			i.mimg_dmask     = 0x1u;
+			add(i);
+		}
+		{
+			ShaderInstruction end {};
+			end.type   = ShaderInstructionType::SEndpgm;
+			end.format = ShaderInstructionFormat::Empty;
+			add(end);
+		}
+
+		ShaderPixelInputInfo ps {};
+		// Pre-populate regular 2D/2DA/3D float+uint textures + regular sampler to prove OpTypeImage deduplication.
+		ps.bind.textures2D.textures_num                  = 4;
+		ps.bind.textures2D.textures2d_sampled_num        = 2;
+		ps.bind.textures2D.textures2d_sampled_uint_num   = 1;
+		ps.bind.textures2D.textures2d_array_sampled_num  = 1;
+		ps.bind.textures2D.textures3d_sampled_num        = 1;
+		ps.bind.textures2D.desc[0].start_register        = 60;
+		ps.bind.textures2D.desc[0].usage                 = ShaderTextureUsage::ReadOnly;
+		ps.bind.textures2D.desc[0].texture.fields[1]     = 71u << 20u; // float
+		ps.bind.textures2D.desc[0].texture.fields[3]     = 9u << 28u;  // 2D
+		ps.bind.textures2D.desc[1].start_register        = 68;
+		ps.bind.textures2D.desc[1].usage                 = ShaderTextureUsage::ReadOnly;
+		ps.bind.textures2D.desc[1].texture.fields[1]     = 20u << 20u; // uint (R32_UINT)
+		ps.bind.textures2D.desc[1].texture.fields[3]     = 9u << 28u;  // 2D
+		ps.bind.textures2D.desc[2].start_register        = 76;
+		ps.bind.textures2D.desc[2].usage                 = ShaderTextureUsage::ReadOnly;
+		ps.bind.textures2D.desc[2].texture.fields[1]     = 71u << 20u;
+		ps.bind.textures2D.desc[2].texture.fields[3]     = 13u << 28u; // 2D array
+		ps.bind.textures2D.desc[3].start_register        = 84;
+		ps.bind.textures2D.desc[3].usage                 = ShaderTextureUsage::ReadOnly;
+		ps.bind.textures2D.desc[3].texture.fields[1]     = 71u << 20u;
+		ps.bind.textures2D.desc[3].texture.fields[3]     = 10u << 28u; // 3D
+		ps.bind.samplers.samplers_num                    = 1;
+		ps.bind.samplers.start_register[0]               = 92;
+
+		const auto flow = ShaderScalarFlowOf(code);
+		ASSERT_NE(flow, nullptr);
+		ShaderCollectBindlessHeapResources(code, &ps.bind, user_sgpr, 2, 0, *flow, nullptr);
+		ASSERT_TRUE(ps.bind.bindless_heap.used);
+		EXPECT_EQ(ps.bind.bindless_heap.descriptor_set_slot, 3u);
+		EXPECT_TRUE(ps.bind.bindless_heap.uses_texture_heap);
+		EXPECT_TRUE(ps.bind.bindless_heap.uses_sampler_heap);
+		ASSERT_EQ(ps.bind.bindless_heap.consumers.Size(), 3u);
+
+		ps.bind.device_address_used = true;
+		ShaderCalcBindingIndices(&ps.bind);
+		const auto       source = SpirvGenerateSource(code, nullptr, &ps, nullptr);
+		Vector<uint32_t> binary;
+		String8          error;
+		EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
+		EXPECT_GT(binary.Size(), 0u);
+	}
+
+	Config::SetNextGen(prev_next_gen);
+}
+
 UT_END();

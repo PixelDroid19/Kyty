@@ -363,6 +363,9 @@ public:
 	void DbgDbDump();
 	void DbgDbSave(const String& file_name);
 	void CompleteSubmission(SubmissionId submission);
+	void ListLiveImageRanges(std::vector<GpuMemoryLiveImageRange>* out);
+	void RecordImageUsesForSubmission(const SubmissionId& submission, const uint64_t* sorted_unique_ids, size_t count,
+	                                  std::vector<uint64_t>* missing_ids);
 
 private:
 	static constexpr int OBJ_OVERLAPS_MAX = 2;

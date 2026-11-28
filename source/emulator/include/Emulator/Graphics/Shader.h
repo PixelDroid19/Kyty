@@ -2322,6 +2322,40 @@ struct ShaderExtendedResources
 	ShaderExtendedResource data;
 };
 
+struct ShaderBindlessHeapLoad
+{
+	uint32_t load_pc      = 0;
+	int      dst_register = -1;
+	bool     sampler      = false;
+	bool     skip_raw_load = false;
+};
+
+struct ShaderBindlessHeapConsumer
+{
+	uint32_t consumer_pc      = 0;
+	bool     bindless_texture = false;
+	bool     bindless_sampler = false;
+};
+
+struct ShaderBindlessHeapResources
+{
+	static constexpr uint32_t MAX_LOADS     = 64;
+	static constexpr uint32_t MAX_CONSUMERS = 128;
+
+	bool     used                = false;
+	uint32_t descriptor_set_slot = 0; // Set 1 for Compute, Set 3 for Graphics
+	// Per-draw/dispatch runtime guest heap ranges (never part of ShaderGetBindIds).
+	uint64_t texture_heap_base   = 0;
+	uint64_t texture_heap_bytes  = 0;
+	uint64_t sampler_heap_base   = 0;
+	uint64_t sampler_heap_bytes  = 0;
+	// Static program structure (part of ShaderGetBindIds).
+	bool                               uses_texture_heap = false;
+	bool                               uses_sampler_heap = false;
+	Vector<ShaderBindlessHeapLoad>     loads;
+	Vector<ShaderBindlessHeapConsumer> consumers;
+};
+
 struct ShaderBindResources
 {
 	// Vulkan guarantees only 128 bytes of push constants. Larger descriptor
@@ -2382,7 +2416,40 @@ struct ShaderBindResources
 	Vector<ShaderCopiedImageDescriptor> copied_image_descriptors;
 	Vector<ShaderConstantSampler>       constant_samplers;
 	Vector<ShaderHeapTexture>           heap_textures;
+	ShaderBindlessHeapResources         bindless_heap;
 };
+
+[[nodiscard]] inline const ShaderBindlessHeapLoad* ShaderFindBindlessHeapLoad(const ShaderBindResources& bind, uint32_t pc)
+{
+	if (!bind.bindless_heap.used)
+	{
+		return nullptr;
+	}
+	for (uint32_t i = 0; i < bind.bindless_heap.loads.Size(); ++i)
+	{
+		if (bind.bindless_heap.loads.At(i).load_pc == pc)
+		{
+			return &bind.bindless_heap.loads.At(i);
+		}
+	}
+	return nullptr;
+}
+
+[[nodiscard]] inline const ShaderBindlessHeapConsumer* ShaderFindBindlessHeapConsumer(const ShaderBindResources& bind, uint32_t pc)
+{
+	if (!bind.bindless_heap.used)
+	{
+		return nullptr;
+	}
+	for (uint32_t i = 0; i < bind.bindless_heap.consumers.Size(); ++i)
+	{
+		if (bind.bindless_heap.consumers.At(i).consumer_pc == pc)
+		{
+			return &bind.bindless_heap.consumers.At(i);
+		}
+	}
+	return nullptr;
+}
 
 [[nodiscard]] int ShaderFindImageSampledTextureDescriptor(const ShaderInstruction& inst, const ShaderBindResources& bind,
 	                                                       int user_data_register_base);

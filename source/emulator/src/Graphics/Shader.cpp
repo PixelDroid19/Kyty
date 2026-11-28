@@ -3883,6 +3883,9 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 		                           code_memo);
 		ShaderCollectHeapDescriptors(*code, bind, info, user_sgpr, user_data->srt_size_dw, user_data_register_base, *code_flow,
 		                             code_memo);
+		ShaderCollectBindlessHeapResources(*code, bind, user_sgpr,
+		                                   std::max<uint16_t>(user_data->srt_size_dw, static_cast<uint16_t>(user_sgpr_num)),
+		                                   user_data_register_base, *code_flow, code_memo);
 	}
 
 	// Gen5 metadata is advisory: some shaders address an S# descriptor directly
@@ -3894,8 +3897,9 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 		for (const uint32_t current: code_indices.buffer_accesses)
 		{
 			const auto& inst = code->GetInstructions().At(current);
+			const auto* bl_load = ShaderFindBindlessHeapLoad(*bind, inst.pc);
 			if (!ShaderInstructionIsScalarBufferLoad(inst) || inst.src_num == 0 || inst.src[0].type != ShaderOperandType::Sgpr ||
-			    inst.src[0].size != 4 || ShaderIsDynamicScalarStorageConsumer(*bind, inst))
+			    inst.src[0].size != 4 || ShaderIsDynamicScalarStorageConsumer(*bind, inst) || (bl_load != nullptr && bl_load->skip_raw_load))
 			{
 				continue;
 			}
@@ -4601,6 +4605,10 @@ static bool ShaderScalarLoadNeedsGuestAddress(const ShaderInstruction& inst, con
 {
 	if (!ShaderInstructionIsScalarMemoryLoad(inst.type) || inst.src_num < 1 ||
 	    (inst.src[0].type != ShaderOperandType::Sgpr && inst.src[0].type != ShaderOperandType::VccLo))
+	{
+		return false;
+	}
+	if (const auto* bindless = ShaderFindBindlessHeapLoad(bind, inst.pc); bindless != nullptr && bindless->skip_raw_load)
 	{
 		return false;
 	}
@@ -6290,6 +6298,28 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 			ids->Add(heap.slot_pc);
 			ids->Add(heap.record);
 			ids->Add(static_cast<uint32_t>(heap.texture_index));
+		}
+	}
+	if (bind.bindless_heap.used)
+	{
+		ids->Add(0x424c4850u); // distinct tag when bindless descriptor heap is active
+		ids->Add(bind.bindless_heap.descriptor_set_slot);
+		ids->Add(static_cast<uint32_t>(bind.bindless_heap.uses_texture_heap));
+		ids->Add(static_cast<uint32_t>(bind.bindless_heap.uses_sampler_heap));
+		ids->Add(bind.bindless_heap.loads.Size());
+		for (const auto& load: bind.bindless_heap.loads)
+		{
+			ids->Add(load.load_pc);
+			ids->Add(static_cast<uint32_t>(load.dst_register));
+			ids->Add(static_cast<uint32_t>(load.sampler));
+			ids->Add(static_cast<uint32_t>(load.skip_raw_load));
+		}
+		ids->Add(bind.bindless_heap.consumers.Size());
+		for (const auto& consumer: bind.bindless_heap.consumers)
+		{
+			ids->Add(consumer.consumer_pc);
+			ids->Add(static_cast<uint32_t>(consumer.bindless_texture));
+			ids->Add(static_cast<uint32_t>(consumer.bindless_sampler));
 		}
 	}
 

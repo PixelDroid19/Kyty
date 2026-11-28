@@ -1532,6 +1532,17 @@ Vector<GpuMemoryObject> GpuMemoryFindObjects(const uint64_t* vaddr, const uint64
 // Advances whenever an object enters or leaves GPU memory or gets a new backing;
 // a lookup that found nothing stays a miss while it is unchanged.
 [[nodiscard]] uint64_t GpuMemoryObjectGraphGeneration();
+// Guest address range of one live image object in GPU memory (used by bindless heap sync).
+struct GpuMemoryLiveImageRange
+{
+	uint64_t            vaddr = 0;
+	uint64_t            size  = 0;
+	GpuMemoryObjectType type  = GpuMemoryObjectType::Invalid;
+};
+void GpuMemoryListLiveImageRanges(std::vector<GpuMemoryLiveImageRange>* out);
+// Records submission use on live image objects matching sorted_unique_ids; writes any missing ids to missing_ids.
+void GpuMemoryRecordImageUsesForSubmission(CommandBuffer* buffer, const uint64_t* sorted_unique_ids, size_t count,
+                                           std::vector<uint64_t>* missing_ids);
 // The frame that lookups stamp as the last use of what they find.
 [[nodiscard]] uint64_t GpuMemoryCurrentFrame();
 

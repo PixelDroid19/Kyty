@@ -471,6 +471,10 @@ void ShaderCollectTableSamplers(const ShaderCode& code, ShaderBindResources* bin
 void ShaderCollectHeapDescriptors(const ShaderCode& code, ShaderBindResources* bind, ShaderParsedUsage* info,
                                   const HW::UserSgprInfo& user_sgpr, uint16_t srt_size_dw, int user_data_register_base,
                                   const ShaderScalarFlow& scalar_flow, const ShaderCodeResourceMemo* memo);
+// Binds GPU-indexed texture/sampler heap reads that remain unresolved after fixed-heap collection.
+void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResources* bind, const HW::UserSgprInfo& user_sgpr,
+                                        uint16_t user_sgpr_count, int user_data_register_base, const ShaderScalarFlow& scalar_flow,
+                                        const ShaderCodeResourceMemo* memo);
 
 // Draw-independent analysis of the program code.
 std::vector<ShaderGsUserDataDescriptorLoad> ShaderFindGsUserDataDescriptorLoads(const ShaderCode& code);

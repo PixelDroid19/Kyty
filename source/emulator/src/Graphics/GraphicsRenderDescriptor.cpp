@@ -1476,6 +1476,7 @@ VkDescriptorSetLayout DescriptorCache::GetDescriptorSetLayout(Stage stage, const
 
 void DeleteFramebuffer(VideoOutVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->GetFramebufferCache()->FreeFramebufferByColor(image);
 }
 
@@ -1486,6 +1487,7 @@ void DeleteFramebuffer(RenderTextureVulkanImage* image)
 
 void DeleteFramebuffer(DepthStencilVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->ReleaseDepthStencilCopySource(image->memory.unique_id);
 	g_render_ctx->GetFramebufferCache()->FreeFramebufferByDepth(image);
 }
@@ -1497,16 +1499,19 @@ void DeleteDescriptor(VulkanBuffer* buffer)
 
 void DeleteDescriptor(TextureVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->GetDescriptorCache()->FreeDescriptor(image);
 }
 
 void DeleteDescriptor(StorageTextureVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->GetDescriptorCache()->FreeDescriptor(image);
 }
 
 void DeleteDescriptor(RenderTextureVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->GetDescriptorCache()->FreeDescriptor(image);
 }
 

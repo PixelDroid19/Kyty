@@ -49,6 +49,7 @@
 #include "Emulator/Graphics/ShaderTranslationCache.h"
 #include "Emulator/Graphics/SpirvBinaryCacheStore.h"
 #include "Emulator/Kernel/EventQueue.h"
+#include "GraphicsRenderBindless.h"
 
 #include <algorithm>
 #include <array>
@@ -924,7 +925,8 @@ public:
 	      m_sampler_cache(new SamplerCache),
 	      m_shader_translation_cache(new ShaderTranslationCache(16384, Config::ShaderCacheEnabled() ? &SpirvBinaryCacheDefaultStore() : nullptr,
 	                                                                  Config::ShaderValidationEnabled())),
-	      m_gds_buffer(new GdsBuffer), m_vertex_clip_probe_renderer(new VertexClipProbeRenderer)
+	      m_gds_buffer(new GdsBuffer), m_vertex_clip_probe_renderer(new VertexClipProbeRenderer),
+	      m_bindless_heap_cache(new BindlessHeapCache)
 	{
 		if (!Core::Thread::IsMainThread()) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: !Core::Thread::IsMainThread() condition ignored (continuing)\n"); }
 	}
@@ -942,6 +944,7 @@ public:
 	ShaderTranslationCache* GetShaderTranslationCache() { return m_shader_translation_cache; }
 	GdsBuffer*              GetGdsBuffer() { return m_gds_buffer; }
 	VertexClipProbeRenderer* GetVertexClipProbeRenderer() { return m_vertex_clip_probe_renderer; }
+	BindlessHeapCache*      GetBindlessHeapCache() { return m_bindless_heap_cache; }
 	DepthStencilCopyRenderer* GetDepthStencilCopyRenderer()
 	{
 		if (m_depth_stencil_copy_renderer == nullptr)
@@ -1003,6 +1006,7 @@ private:
 	GraphicContext*         m_graphic_ctx              = nullptr;
 	GdsBuffer*              m_gds_buffer               = nullptr;
 	VertexClipProbeRenderer* m_vertex_clip_probe_renderer = nullptr;
+	BindlessHeapCache*      m_bindless_heap_cache      = nullptr;
 	DepthStencilCopyRenderer* m_depth_stencil_copy_renderer = nullptr;
 
 	Core::Mutex                m_eop_registration_mutex;

@@ -264,6 +264,11 @@ struct GraphicContext
 	// programs custom guest locations is rejected when the selected host cannot
 	// represent the exact state.
 	VulkanSampleLocationCapabilities sample_location_capabilities;
+
+	// Vulkan 1.2 descriptor indexing for GPU-indexed descriptor heaps.
+	bool     bindless_descriptors_supported = false;
+	uint32_t bindless_max_sampled_images    = 0;
+	uint32_t bindless_max_samplers          = 0;
 };
 
 // vkDeviceWaitIdle needs every queue externally synchronized, but submitters

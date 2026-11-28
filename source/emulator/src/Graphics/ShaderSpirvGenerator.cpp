@@ -429,6 +429,7 @@ static String8 FmaErrorTermDecorations(const String8& body)
 void Spirv::GenerateSource()
 {
 	m_source.Clear();
+	m_nonuniform_ids.Clear();
 	// Validate fixed-array counts and represented controls before either
 	// strategy selection or discovery walks an instruction's operands. Do not
 	// format malformed operands through the debug instruction printer here.
@@ -532,9 +533,13 @@ void Spirv::GenerateSource()
 		CheckSplitWaveCollectives(m_source.Mid(main_begin));
 	}
 	WriteFunctions();
-	const String8 fma_error_terms = FmaErrorTermDecorations(m_source.Mid(main_begin));
-	m_source                      = m_source.InsertAt(annotations_end, fma_error_terms);
-	MarkStorageWrites(annotations_end + fma_error_terms.Size(), main_begin + fma_error_terms.Size());
+	String8 extra_annotations = FmaErrorTermDecorations(m_source.Mid(main_begin));
+	for (const auto& id: m_nonuniform_ids)
+	{
+		extra_annotations += "       OpDecorate %" + id + " NonUniform\n";
+	}
+	m_source = m_source.InsertAt(annotations_end, extra_annotations);
+	MarkStorageWrites(annotations_end + extra_annotations.Size(), main_begin + extra_annotations.Size());
 }
 
 // A completion write-back compares and copies only the pages flagged here. A
@@ -964,6 +969,14 @@ void Spirv::WriteHeader()
 		if (m_bind->push_constant_size > 0)
 		{
 			vars.Add("%vsharp");
+		}
+		if (m_bind->bindless_heap.used)
+		{
+			capabilities.Add("OpCapability SampledImageArrayDynamicIndexing");
+			capabilities.Add("OpCapability ShaderNonUniform");
+			capabilities.Add("OpCapability SampledImageArrayNonUniformIndexing");
+			capabilities.Add("OpCapability RuntimeDescriptorArray");
+			SpirvBindlessAppendHeaderVars(m_code, m_bind, &vars);
 		}
 	}
 
@@ -1524,6 +1537,10 @@ void Spirv::WriteAnnotations()
 				                .ReplaceStr("<Offset>", String8::FromPrintf("%u", m_bind->push_constant_offset));
 			}
 		}
+		if (m_bind->bindless_heap.used)
+		{
+			m_source += SpirvBindlessAnnotations(m_code, m_bind);
+		}
 	}
 	if (UsesGuestDeviceAddress() && m_bind != nullptr && m_bind->program_base_used && ShaderProgramWindowRequiredBytes(m_code) > 0u)
 	{
@@ -1931,6 +1948,10 @@ static const char* textures_loaded_types = R"(
 			m_source += String8(m_bind->vsharp_uniform_buffer ? vsharp_uniform_types : vsharp_types)
 			                .ReplaceStr("<buffers_num>", String8::FromPrintf("%d", m_bind->push_constant_size / 16));
 		}
+		if (m_bind->bindless_heap.used)
+		{
+			m_source += SpirvBindlessTypes(m_code, m_bind);
+		}
 	}
 
 }
@@ -2098,6 +2119,10 @@ void Spirv::WriteGlobalVariables()
 		{
 			vars.Add(m_bind->vsharp_uniform_buffer ? "%vsharp = OpVariable %_ptr_Uniform_BufferResource Uniform"
 			                                          : "%vsharp = OpVariable %_ptr_PushConstant_BufferResource PushConstant");
+		}
+		if (m_bind->bindless_heap.used)
+		{
+			SpirvBindlessAppendGlobalVars(m_code, m_bind, &vars);
 		}
 	}
 
@@ -2301,6 +2326,7 @@ void Spirv::WriteLocalVariables()
 	{
 		m_source += FragmentLocalVariables();
 	}
+	m_source += SpirvBindlessLocalVariables(m_bind);
 	if (fragment_tap)
 	{
 		for (uint32_t component = 0; component < 4u; component++)
@@ -2312,6 +2338,7 @@ void Spirv::WriteLocalVariables()
 	{
 		m_source += String8::FromPrintf("OpStore %%v%d_packed_half %%uint_0\n", reg);
 	}
+	m_source += SpirvBindlessPrologInit(m_bind, this);
 
 	if (m_code.GetType() == ShaderType::Vertex)
 	{
@@ -3196,6 +3223,10 @@ void Spirv::WriteInstructions()
 		}
 
 		String8 dst = MaterializeAssembledDescriptors(inst);
+		if (m_bind != nullptr && m_bind->bindless_heap.used)
+		{
+			dst += SpirvBindlessMaterializeLoad(inst, static_cast<uint32_t>(index), this);
+		}
 		String8 dst_debug;
 
 		bool ok = false;
@@ -3233,6 +3264,15 @@ void Spirv::WriteInstructions()
 		} else if (m_bind != nullptr && ShaderScalarLoadIsZero(*m_bind, inst))
 		{
 			ok = EmitZeroScalarLoad(inst, this, &dst);
+		} else if (m_bind != nullptr && m_bind->bindless_heap.used &&
+		           ShaderFindBindlessHeapLoad(*m_bind, inst.pc) != nullptr &&
+		           ShaderFindBindlessHeapLoad(*m_bind, inst.pc)->skip_raw_load)
+		{
+			ok = EmitZeroScalarLoad(inst, this, &dst);
+		} else if (m_bind != nullptr && m_bind->bindless_heap.used &&
+		           ShaderFindBindlessHeapConsumer(*m_bind, inst.pc) != nullptr)
+		{
+			ok = SpirvBindlessEmitImageInstruction(m_code, static_cast<uint32_t>(index), this, &dst);
 		} else if (func != nullptr)
 		{
 			EXIT_IF(func->type != inst.type);
@@ -3834,6 +3874,39 @@ void Spirv::FindConstants()
 				const auto  lod_range = State::ResolveSamplerLodRange(s.MinLod(), s.MaxLod(), s.LodBias(), s.MipFilter());
 				AddConstantFloat(lod_range.min_lod);
 				AddConstantFloat(lod_range.max_lod);
+			}
+		}
+		if (m_bind->bindless_heap.used)
+		{
+			for (const int value: {0, 1, 2, 3, 6, 8})
+			{
+				AddConstantInt(value);
+			}
+			for (const uint32_t value: {0u, 1u, 4u, 5u, 15u, 16u, 31u, 36u, 16383u, 0x7fffffffu, 0x80000000u, 0xffffffffu,
+			                            SPIRV_DEVICE_MEMORY_ACQ_REL})
+			{
+				AddConstantUint(value);
+			}
+			AddConstantFloat(0.0f);
+			AddConstantFloat(1.0f);
+			for (const auto& inst: m_code.GetInstructions())
+			{
+				const auto* load = ShaderFindBindlessHeapLoad(*m_bind, inst.pc);
+				if (load == nullptr || inst.src_num < 2)
+				{
+					continue;
+				}
+				if (operand_is_constant(inst.src[1]))
+				{
+					const uint32_t align_mask = load->sampler ? 15u : 31u;
+					const uint32_t shift      = load->sampler ? 4u : 5u;
+					const uint32_t total      = inst.src[1].constant.u + static_cast<uint32_t>(inst.smem_imm_offset);
+					const uint32_t slot       = (total & align_mask) == 0u ? (total >> shift) : 0xffffffffu;
+					AddConstantUint(slot);
+				} else if (inst.smem_imm_offset != 0)
+				{
+					AddConstantUint(static_cast<uint32_t>(inst.smem_imm_offset));
+				}
 			}
 		}
 	}

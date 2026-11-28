@@ -409,6 +409,8 @@ public:
 	[[nodiscard]] String8 GetConstantInt(int i) const;
 	[[nodiscard]] String8 GetConstantFloat(float f) const;
 	[[nodiscard]] String8 GetConstant(ShaderOperand op) const;
+	void                  AddNonUniformDecoration(const String8& id) const { m_nonuniform_ids.Add(id); }
+	[[nodiscard]] const Vector<String8>& GetNonUniformDecorations() const { return m_nonuniform_ids; }
 
 	[[nodiscard]] bool SetMappedIndex(int64_t offset, int buffer, int field)
 	{
@@ -604,6 +606,7 @@ private:
 	mutable std::vector<uint32_t> m_split_ballot_group_of;
 	mutable std::vector<std::vector<uint32_t>> m_split_ballot_groups;
 	const ShaderBindResources*    m_bind          = nullptr;
+	mutable Vector<String8>       m_nonuniform_ids;
 	PixelInterpolationMode        m_pixel_interpolation[32] {};
 	// ShaderBindParameters          m_bind_params;
 
@@ -670,6 +673,16 @@ bool SupportsArrayed2dImageInstruction(const ShaderInstruction& inst);
 String8 GuardImageDestinationStores(const String8& source, const ShaderInstruction& inst, uint32_t index);
 bool EmitZeroImageRead(const ShaderInstruction& inst, const Spirv* spirv, String8* dst_source);
 bool EmitZeroScalarLoad(const ShaderInstruction& inst, const Spirv* spirv, String8* dst_source);
+// Bindless descriptor heap SPIR-V helpers (ShaderSpirvBindless.cpp).
+bool    SpirvBindlessUsesDepthCompare(const ShaderCode& code, const ShaderBindResources* bind);
+void    SpirvBindlessAppendHeaderVars(const ShaderCode& code, const ShaderBindResources* bind, Core::StringList8* vars);
+String8 SpirvBindlessAnnotations(const ShaderCode& code, const ShaderBindResources* bind);
+String8 SpirvBindlessTypes(const ShaderCode& code, const ShaderBindResources* bind);
+void    SpirvBindlessAppendGlobalVars(const ShaderCode& code, const ShaderBindResources* bind, Core::StringList8* vars);
+String8 SpirvBindlessLocalVariables(const ShaderBindResources* bind);
+String8 SpirvBindlessPrologInit(const ShaderBindResources* bind, const Spirv* spirv);
+String8 SpirvBindlessMaterializeLoad(const ShaderInstruction& inst, uint32_t index, const Spirv* spirv);
+bool    SpirvBindlessEmitImageInstruction(const ShaderCode& code, uint32_t index, Spirv* spirv, String8* dst_source);
 bool IsStaticScalarSpillWrite(const ShaderInstruction& inst, int* register_id, int* lane);
 bool IsStaticScalarSpillRead(const ShaderInstruction& inst, int* register_id, int* lane);
 String8 ScalarSpillSlotName(int register_id, int lane);
