@@ -1234,6 +1234,75 @@ TEST(EmulatorShaderResourcePointers, SplitSrtAndEudTextureAcrossBranchAndLoopMat
 		EXPECT_FALSE(bind.dynamic_sloads.records[1].guest_load);
 	}
 
+	// 3. Whole partitioned S_LOAD_DWORDX16 holding two 8-dword T#s is claimed by
+	//    PointerTableLoads first without conflicting with SplitPointerTextures.
+	{
+		ShaderCode x16_code;
+		x16_code.SetType(ShaderType::Compute);
+		ShaderInstruction load16 {};
+		load16.pc      = 0u;
+		load16.type    = ShaderInstructionType::SLoadDwordx16;
+		load16.format  = ShaderInstructionFormat::Sdst16SbaseSoffset;
+		load16.dst     = {.type = ShaderOperandType::Sgpr, .register_id = 4, .size = 16};
+		load16.src_num = 2;
+		load16.src[0]  = {.type = ShaderOperandType::Sgpr, .register_id = 2, .size = 2};
+		load16.src[1]  = {.type = ShaderOperandType::IntegerInlineConstant, .size = 1};
+		load16.src[1].constant.u = 0u;
+		x16_code.GetInstructions().Add(load16);
+		for (int t = 0; t < 2; ++t)
+		{
+			ShaderInstruction sample {};
+			sample.pc             = static_cast<uint32_t>((t + 1) * 4);
+			sample.type           = ShaderInstructionType::ImageSampleLz;
+			sample.format         = ShaderInstructionFormat::VdataVaddr3StSsMimgDmask;
+			sample.dst            = {.type = ShaderOperandType::Vgpr, .register_id = t * 4, .size = 4};
+			sample.src_num        = 3;
+			sample.src[0]         = {.type = ShaderOperandType::Vgpr, .register_id = 0, .size = 3};
+			sample.src[1]         = {.type = ShaderOperandType::Sgpr, .register_id = 4 + t * 8, .size = 8};
+			sample.src[2]         = {.type = ShaderOperandType::Sgpr, .register_id = 20, .size = 4};
+			sample.mimg_dimension = 1u;
+			sample.mimg_dmask     = 0xfu;
+			x16_code.GetInstructions().Add(sample);
+		}
+		ShaderInstruction end {};
+		end.pc     = 12u;
+		end.type   = ShaderInstructionType::SEndpgm;
+		end.format = ShaderInstructionFormat::Empty;
+		x16_code.GetInstructions().Add(end);
+
+		std::array<uint32_t, 16> x16_table {};
+		x16_table[0]  = 0x2000u;
+		x16_table[1]  = 71u << 20u;
+		x16_table[3]  = 9u << 28u;
+		x16_table[8]  = 0x3000u;
+		x16_table[9]  = 71u << 20u;
+		x16_table[11] = 9u << 28u;
+		struct X16Reader final : ShaderGuestDescriptorReader
+		{
+			const std::array<uint32_t, 16>* words = nullptr;
+			uint64_t                        base  = 0u;
+			bool Read(uint64_t addr, uint32_t dwords, uint32_t* out) override
+			{
+				if (addr < base || addr + dwords * 4ull > base + words->size() * 4ull) { return false; }
+				std::copy_n(words->begin() + static_cast<std::ptrdiff_t>((addr - base) / 4ull), dwords, out);
+				return true;
+			}
+		} x16_reader;
+		x16_reader.words = &x16_table;
+		x16_reader.base  = kTableBase;
+		ScopedShaderGuestDescriptorReader x16_scope(&x16_reader);
+
+		HW::UserSgprInfo user_sgpr {};
+		user_sgpr.value[2] = static_cast<uint32_t>(kTableBase);
+		user_sgpr.value[3] = static_cast<uint32_t>(kTableBase >> 32u);
+		ShaderCodeResourceMemo memo;
+		ShaderBindResources    bind {};
+		ShaderParsedUsage      info {};
+		ShaderCollectPointerTableResources(x16_code, &bind, user_sgpr, &info, 4, 0, *ShaderScalarFlowOf(x16_code), &memo);
+		EXPECT_EQ(bind.textures2D.textures_num, 2);
+		EXPECT_EQ(bind.dynamic_sloads.records.Size(), 2u);
+	}
+
 	Config::SetNextGen(prev_next_gen);
 }
 

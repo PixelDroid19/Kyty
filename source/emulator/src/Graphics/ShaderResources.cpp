@@ -1067,9 +1067,16 @@ static void ShaderCollectSplitTextureResources(const ShaderCode& code, ShaderBin
 	}
 }
 
-static bool ShaderDynamicSLoadOverlapsPiece(const ShaderDynamicSLoadMappings& mappings, const ShaderSplitPointerTexturePiece& piece)
+static bool ShaderDynamicSLoadOverlapsPiece(const ShaderBindResources& bind, const ShaderSplitPointerTexturePiece& piece)
 {
-	for (const auto& existing: mappings.records)
+	for (int word = 0; word < piece.block.dst.size; ++word)
+	{
+		if (ShaderScalarLoadWritesZero(bind, piece.block.pc, piece.block.dst.register_id + word))
+		{
+			return true;
+		}
+	}
+	for (const auto& existing: bind.dynamic_sloads.records)
 	{
 		if (existing.instruction_pc != piece.block.pc)
 		{
@@ -1168,7 +1175,7 @@ static void ShaderCollectSplitEudTextures(const ShaderCode& code, ShaderBindReso
 				all_eud = false;
 				break;
 			}
-			if (ShaderDynamicSLoadOverlapsPiece(bind->dynamic_sloads, piece))
+			if (ShaderDynamicSLoadOverlapsPiece(*bind, piece))
 			{
 				already_covered = true;
 				break;
@@ -1961,9 +1968,9 @@ void ShaderCollectDynamicScalarResources(const ShaderCode& code, ShaderBindResou
 	const auto& entry_values = scalar_flow.holding_entry_value;
 	ShaderCollectSplitTextureResources(code, bind, info, extended_buffer, eud_size_dw, user_data_register_base, entry_values,
 	                                   loads.split_textures);
-	ShaderCollectSplitEudTextures(code, bind, info, extended_buffer, eud_size_dw, user_data_register_base, entry_values, memo);
 
 	for (const auto pass: {ShaderDescriptorLoadPass::NonSampler, ShaderDescriptorLoadPass::Sampler})
+	{
 	for (const auto& candidate: loads.sloads)
 	{
 		const uint32_t index       = candidate.index;
@@ -2006,6 +2013,11 @@ void ShaderCollectDynamicScalarResources(const ShaderCode& code, ShaderBindResou
 			     static_cast<unsigned>(bind->dynamic_sloads.records.Size()),
 			     static_cast<unsigned>(eud_size_dw));
 		}
+	}
+	if (pass == ShaderDescriptorLoadPass::NonSampler)
+	{
+		ShaderCollectSplitEudTextures(code, bind, info, extended_buffer, eud_size_dw, user_data_register_base, entry_values, memo);
+	}
 	}
 }
 
@@ -2338,47 +2350,50 @@ void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResour
 	const auto     nested_tables =
 	    ShaderSnapshotNestedTables(code, nested, user_sgpr, srt_size_dw, user_data_register_base, scalar_flow, *bind, false);
 
-	const auto  direct_splits = memo == nullptr ? ShaderFindSplitPointerTextures(code) : std::vector<ShaderSplitPointerTexture> {};
-	const auto& split_textures = memo != nullptr ? memo->SplitPointerTextures(code) : direct_splits;
-	for (const auto& split: split_textures)
+	const auto collect_split_srt_textures = [&]()
 	{
-		if (split.pieces.empty())
+		const auto  direct_splits  = memo == nullptr ? ShaderFindSplitPointerTextures(code) : std::vector<ShaderSplitPointerTexture> {};
+		const auto& split_textures = memo != nullptr ? memo->SplitPointerTextures(code) : direct_splits;
+		for (const auto& split: split_textures)
 		{
-			continue;
-		}
-		bool all_srt         = true;
-		bool already_covered = false;
-		for (const auto& piece: split.pieces)
-		{
-			if (piece.load_index >= entry_values.size() ||
-			    !ShaderLoadsThroughSrtPointer(code.GetInstructions().At(piece.load_index), entry_values[piece.load_index], srt_size_dw,
-			                                  user_data_register_base, *bind))
+			if (split.pieces.empty())
 			{
-				all_srt = false;
-				break;
+				continue;
 			}
-			if (ShaderDynamicSLoadOverlapsPiece(bind->dynamic_sloads, piece))
+			bool all_srt         = true;
+			bool already_covered = false;
+			for (const auto& piece: split.pieces)
 			{
-				already_covered = true;
-				break;
+				if (piece.load_index >= entry_values.size() ||
+				    !ShaderLoadsThroughSrtPointer(code.GetInstructions().At(piece.load_index), entry_values[piece.load_index], srt_size_dw,
+				                                  user_data_register_base, *bind))
+				{
+					all_srt = false;
+					break;
+				}
+				if (ShaderDynamicSLoadOverlapsPiece(*bind, piece))
+				{
+					already_covered = true;
+					break;
+				}
 			}
+			if (!all_srt || already_covered)
+			{
+				continue;
+			}
+			const auto&           first_load   = code.GetInstructions().At(split.pieces.front().load_index);
+			const int             pointer      = first_load.src[0].register_id - user_data_register_base;
+			const uint64_t        address      = ((static_cast<uint64_t>(user_sgpr.value[pointer + 1]) & 0xffffu) << 32u) | user_sgpr.value[pointer];
+			const uint32_t        table_dwords = static_cast<uint32_t>(split.offset_dw) + 8u;
+			std::vector<uint32_t> table(table_dwords);
+			if (!ShaderSnapshotGuestDescriptorTable(address, table_dwords, table.data()))
+			{
+				EXIT("unreadable descriptor table behind an SRT pointer: pc=0x%08" PRIx32 " sgpr=%d address=0x%016" PRIx64 " dwords=%u\n",
+				     first_load.pc, pointer, address, table_dwords);
+			}
+			ShaderBindSplitPointerTexture(code, split, table.data(), true, bind, info);
 		}
-		if (!all_srt || already_covered)
-		{
-			continue;
-		}
-		const auto&    first_load   = code.GetInstructions().At(split.pieces.front().load_index);
-		const int      pointer      = first_load.src[0].register_id - user_data_register_base;
-		const uint64_t address      = ((static_cast<uint64_t>(user_sgpr.value[pointer + 1]) & 0xffffu) << 32u) | user_sgpr.value[pointer];
-		const uint32_t table_dwords = static_cast<uint32_t>(split.offset_dw) + 8u;
-		std::vector<uint32_t> table(table_dwords);
-		if (!ShaderSnapshotGuestDescriptorTable(address, table_dwords, table.data()))
-		{
-			EXIT("unreadable descriptor table behind an SRT pointer: pc=0x%08" PRIx32 " sgpr=%d address=0x%016" PRIx64 " dwords=%u\n",
-			     first_load.pc, pointer, address, table_dwords);
-		}
-		ShaderBindSplitPointerTexture(code, split, table.data(), true, bind, info);
-	}
+	};
 
 	if (memo != nullptr)
 	{
@@ -2445,6 +2460,10 @@ void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResour
 					}
 				}
 			}
+			if (pass == ShaderDescriptorLoadPass::NonSampler)
+			{
+				collect_split_srt_textures();
+			}
 		}
 		return;
 	}
@@ -2495,6 +2514,10 @@ void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResour
 				     bind->textures2D.textures_num, bind->samplers.samplers_num);
 			}
 		}
+	}
+	if (pass == ShaderDescriptorLoadPass::NonSampler)
+	{
+		collect_split_srt_textures();
 	}
 	}
 }
