@@ -6339,10 +6339,13 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 		ids->Add(r.Type());
 		ids->Add(storage || !Config::IsNextGen() ? r.Format()
 		                                         : 0x10000u | static_cast<uint32_t>(VulkanGen5ImageNumericType(r.Format())));
-		// Storage resinfo is admitted only for a view of a single level. Which
-		// level that is selects data, not code, so a pass that writes one level
-		// per draw must share one module.
-		ids->Add(storage && r.BaseLevel() == r.LastLevel() ? 1u : 0u);
+		// Storage resinfo derives every queried level from the storage view's
+		// base level and the T# level span. Which base level is bound selects
+		// data, not code, so single-level views at different mips share one
+		// module while different level spans get distinct modules.
+		const uint32_t storage_levels =
+		    storage ? (r.LastLevel() >= r.BaseLevel() ? (r.LastLevel() - r.BaseLevel() + 1u) : 1u) : 0u;
+		ids->Add(storage_levels);
 		// Image stores apply a channel selection the storage view cannot express.
 		ids->Add(storage && ShaderStorageTextureSwizzleInShader(r) ? r.DstSelXYZW() : 0u);
 		// ids->Add(r.Depth());

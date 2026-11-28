@@ -6542,6 +6542,13 @@ TEST(EmulatorGraphicsState, StorageMipViewTargetsOneLevelWhileSamplingRetainsCha
 	image.mip_levels = 1u;
 	ASSERT_TRUE(VulkanResolveStorageImageView(&image, false, false, &selected));
 	EXPECT_EQ(selected, VulkanImage::VIEW_DEFAULT);
+	image.image_view[VulkanImage::VIEW_3D] = reinterpret_cast<VkImageView>(0x4000);
+	ASSERT_TRUE(VulkanResolveStorageImageView(&image, true, false, &selected));
+	EXPECT_EQ(selected, VulkanImage::VIEW_3D);
+	image.mip_levels = 8u;
+	ASSERT_TRUE(VulkanResolveStorageImageView(&image, true, false, &selected, 6u));
+	EXPECT_EQ(selected, VulkanImage::VIEW_STORAGE_MIP_BASE + 6);
+	EXPECT_FALSE(VulkanResolveStorageImageView(&image, true, false, &selected, 8u));
 }
 
 // A 2D image with several levels is one mipmapped backing whose levels are written through

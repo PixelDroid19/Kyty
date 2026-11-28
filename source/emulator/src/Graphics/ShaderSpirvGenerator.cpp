@@ -3812,6 +3812,10 @@ void Spirv::FindConstants()
 			AddConstantInt(static_cast<int>(i));
 			AddConstantUint(i);
 		}
+		for (int i = 33; i < m_bind->textures2D.textures2d_storage_num; ++i)
+		{
+			AddConstantUint(static_cast<uint32_t>(i));
+		}
 	}
 	if (UsesGuestDeviceAddress() && m_bind != nullptr && m_bind->program_base_used)
 	{

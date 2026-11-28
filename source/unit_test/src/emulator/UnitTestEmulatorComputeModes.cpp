@@ -505,7 +505,10 @@ TEST(EmulatorComputeModes, StorageTextureIdentityKeysASingleLevelViewNotWhichLev
 	const auto level0 = view(0u, 0u, 11u);
 	EXPECT_EQ(view(5u, 5u, 11u), level0);
 	EXPECT_EQ(view(3u, 3u, 9u), level0);
-	EXPECT_NE(view(0u, 3u, 11u), level0);
+	const auto four_levels = view(0u, 3u, 11u);
+	EXPECT_NE(four_levels, level0);
+	EXPECT_EQ(view(2u, 5u, 11u), four_levels);
+	EXPECT_NE(view(0u, 5u, 11u), four_levels);
 }
 
 UT_END();

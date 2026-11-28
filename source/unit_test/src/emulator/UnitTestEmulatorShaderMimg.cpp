@@ -2694,4 +2694,61 @@ TEST(EmulatorShaderMimg, ResolvesExtendedSamplerBehindShiftedUserData)
 	EXPECT_EQ(bind.textures2D.desc[0].sampler_indices_mask, 0x1u);
 }
 
+TEST(EmulatorShaderMimg, EmitsAndValidatesStorageImageResinfoAcrossShapesAndLevels)
+{
+	ASSERT_EXIT(
+	    ([] {
+		    InitMimgParser();
+		    EnableMimgModuleValidation();
+		    struct Case
+		    {
+			    uint32_t    type;
+			    uint32_t    dim;
+			    uint32_t    dmask;
+			    uint32_t    base_level;
+			    uint32_t    last_level;
+			    const char* size_type;
+			    bool        shifts_z;
+		    };
+		    const Case cases[] = {
+		        {9u, 1u, 0xfu, 0u, 3u, "v2uint", false},  // 2D multi-level, full mask
+		        {13u, 5u, 0xfu, 1u, 4u, "v3uint", false}, // 2D array multi-level, full mask
+		        {10u, 2u, 0x7u, 0u, 0u, "v3uint", true},  // 3D single-level, xyz mask
+		        {10u, 2u, 0xfu, 2u, 6u, "v3uint", true},  // 3D multi-level, full mask
+		    };
+		    for (const auto& entry: cases)
+		    {
+			    const auto code = ParseMimgTailInstruction(0x0eu, 0u, 0u, entry.dmask, ShaderType::Compute, 0u, entry.dim);
+			    ShaderComputeInputInfo compute {};
+			    compute.threads_num[0] = compute.threads_num[1] = compute.threads_num[2] = 1;
+			    auto& bind = compute.bind;
+			    bind.textures2D.textures_num          = 1;
+			    bind.textures2D.textures2d_storage_num = 1;
+			    auto& desc = bind.textures2D.desc[0];
+			    desc.start_register             = 32;
+			    desc.usage                      = ShaderTextureUsage::ReadWrite;
+			    desc.textures2d_without_sampler = true;
+			    desc.sampled_shape              = ShaderGen5SampledTextureShapeForType(static_cast<uint8_t>(entry.type));
+			    desc.texture.fields[0]          = 0x100u;
+			    desc.texture.fields[1]          = 22u << 20u;
+			    desc.texture.fields[3] =
+			        (entry.type << 28u) | (entry.last_level << 16u) | (entry.base_level << 12u) | 4u | (5u << 3u) | (6u << 6u) | (7u << 9u);
+			    ShaderCalcBindingIndices(&bind);
+			    const auto source = SpirvGenerateSource(code, nullptr, nullptr, &compute);
+			    Vector<uint32_t> binary;
+			    Core::String8    error;
+			    RequireMimgTail(ShaderToolchain::Run(source, &binary, &error), error.c_str());
+			    const auto query = Core::String8::FromPrintf("OpImageQuerySize %%%s %%storage_resinfo_image_0", entry.size_type);
+			    const auto levels = Core::String8::FromPrintf("OpULessThan %%bool %%storage_resinfo_lod_0 %%uint_%u",
+			                                                  entry.last_level - entry.base_level + 1u);
+			    RequireMimgTail(source.ContainsStr(query.c_str()), "queries the storage view with matching dimension");
+			    RequireMimgTail(source.ContainsStr(levels.c_str()), "bounds the runtime LOD against the T# level span");
+			    RequireMimgTail(source.ContainsStr("%storage_resinfo_z_shr_0") == entry.shifts_z,
+			                    "only 3D volumes shift component 2 by the queried mip level");
+		    }
+		    std::_Exit(0);
+	    }()),
+	    ::testing::ExitedWithCode(0), "");
+}
+
 UT_END();

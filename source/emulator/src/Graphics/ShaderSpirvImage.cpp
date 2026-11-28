@@ -3995,93 +3995,107 @@ OpStore %<destination> %image_gather_component_f_<index>_<component>
 	return true;
 }
 
-static bool ImageResinfoHasZeroLod(const ShaderCode& code, uint32_t index)
-{
-	const auto& instructions = code.GetInstructions();
-	const auto& query = instructions.At(index);
-	const auto& lod = query.mimg_address_num > 0 ? query.mimg_address[0] : query.src[0];
-	if (lod.type != ShaderOperandType::Vgpr || lod.size != 1 || lod.dpp) { return false; }
-	for (const auto& label: code.GetLabels())
-	{
-		if (!label.IsDisabled() && label.GetDst() <= query.pc) { return false; }
-	}
-	for (const auto& label: code.GetIndirectLabels())
-	{
-		if (!label.IsDisabled() && label.GetDst() <= query.pc) { return false; }
-	}
-	const auto overlaps = [&lod](const ShaderOperand& operand)
-	{
-		return operand.type == ShaderOperandType::Vgpr && operand.register_id <= lod.register_id &&
-		       operand.size > lod.register_id - operand.register_id;
-	};
-	const auto writes_exec = [](const ShaderOperand& operand)
-	{
-		return operand.type == ShaderOperandType::ExecLo || operand.type == ShaderOperandType::ExecHi ||
-		       operand.type == ShaderOperandType::ExecZ;
-	};
-	bool zero = false;
-	for (uint32_t current = 0; current < index; ++current)
-	{
-		const auto& inst = instructions.At(current);
-		const auto name = ShaderInstructionTypeName(inst.type);
-		if (ShaderInstructionHasStaticBranchTarget(inst.type) || inst.type == ShaderInstructionType::SSetpcB64 ||
-		    inst.type == ShaderInstructionType::SSwappcB64 || inst.type == ShaderInstructionType::SEndpgm ||
-		    inst.type == ShaderInstructionType::Unknown || writes_exec(inst.dst) || writes_exec(inst.dst2) ||
-		    ShaderInstructionTypeStartsWith(inst.type, "VCmpx") || name.find("Saveexec") != std::string_view::npos) { return false; }
-		if (overlaps(inst.dst))
-		{
-			zero = inst.type == ShaderInstructionType::VMovB32 && inst.dst.size == 1 && inst.src_num == 1 &&
-			       operand_is_constant(inst.src[0]) && inst.src[0].constant.u == 0u && !inst.src[0].dpp &&
-			       !inst.src[0].absolute && !inst.src[0].negate && inst.src[0].swizzle == 6u &&
-			       !inst.dst.clamp && inst.dst.multiplier == 1.0f && !inst.vop_sdwa;
-		}
-		if (overlaps(inst.dst2)) { zero = false; }
-	}
-	return zero;
-}
-
 static bool EmitStorageImageResinfo(const ShaderCode& code, uint32_t index, int descriptor_index, int storage_index,
                                     Spirv* spirv, String8* dst_source)
 {
-	const auto& inst = code.GetInstructions().At(index);
-	const auto& bind = *spirv->GetBindInfo();
+	const auto& inst    = code.GetInstructions().At(index);
+	const auto& bind    = *spirv->GetBindInfo();
 	const auto& texture = bind.textures2D.desc[descriptor_index].texture;
-	// A storage view has one mip, the T# base level, and the query's LOD is
-	// relative to that level. Only a proven LOD-zero spatial query of a 2D or
-	// 2D-array T# that selects a single level has the same width and height as
-	// that view.
-	const bool flat  = texture.Type() == 9u && inst.mimg_dimension == 1u;
-	const bool array = texture.Type() == 13u && inst.mimg_dimension == 5u;
-	if (!Config::IsNextGen() || !(flat || array) || texture.BaseLevel() != texture.LastLevel() ||
-	    inst.mimg_dmask == 0u || (inst.mimg_dmask & ~3u) != 0u ||
-	    !ImageResinfoHasZeroLod(code, index)) { return false; }
+	// A Vulkan storage image view binds one mip level (T#.BASE_LEVEL), so
+	// OpImageQuerySize reports the relative level-0 dimensions. Derive each
+	// queried level's dimensions from that base extent and the T# level span,
+	// returning zero spatial dimensions when the queried LOD is out of range
+	// while keeping component 3 equal to the view's level count.
+	const bool flat   = texture.Type() == 9u && inst.mimg_dimension == 1u;
+	const bool array  = texture.Type() == 13u && inst.mimg_dimension == 5u;
+	const bool volume = texture.Type() == 10u && inst.mimg_dimension == 2u;
+	if (!Config::IsNextGen() || !(flat || array || volume) || inst.mimg_dmask == 0u || (inst.mimg_dmask & ~0xfu) != 0u)
+	{
+		return false;
+	}
 	const auto view = StorageImageViewOfDescriptor(code, bind, descriptor_index);
-	if ((view.shape == ShaderGen5SampledTextureShape::TwoDimensionalArray) != array) { return false; }
-	const int components = static_cast<int>((inst.mimg_dmask & 1u) + ((inst.mimg_dmask >> 1u) & 1u));
-	const auto storage_constant = spirv->GetConstantUint(static_cast<uint32_t>(storage_index));
-	if (inst.dst.type != ShaderOperandType::Vgpr || inst.dst.size != components || storage_constant.StartsWith("unknown_"))
+	const bool shape_matches =
+	    (flat && view.shape == ShaderGen5SampledTextureShape::TwoDimensional) ||
+	    (array && view.shape == ShaderGen5SampledTextureShape::TwoDimensionalArray) ||
+	    (volume && view.shape == ShaderGen5SampledTextureShape::ThreeDimensional);
+	if (!shape_matches)
+	{
+		return false;
+	}
+	int components = 0;
+	for (uint32_t component = 0u; component < 4u; ++component)
+	{
+		components += static_cast<int>((inst.mimg_dmask >> component) & 1u);
+	}
+	const auto     lod              = mimg_address_to_str(inst, 0);
+	const uint32_t levels           = texture.LastLevel() >= texture.BaseLevel() ? (texture.LastLevel() - texture.BaseLevel() + 1u) : 1u;
+	const auto     storage_constant = spirv->GetConstantUint(static_cast<uint32_t>(storage_index));
+	const auto     levels_constant  = spirv->GetConstantUint(levels);
+	if (inst.dst.type != ShaderOperandType::Vgpr || inst.dst.size != components || lod.type != SpirvType::Float ||
+	    storage_constant.StartsWith("unknown_") || levels_constant.StartsWith("unknown_"))
 	{
 		return false;
 	}
 	const auto index_string = String8::FromPrintf("%u", index);
+	const bool has_third    = array || volume;
+	const auto third_expr   = volume ? String8(R"(
+%storage_resinfo_z0_<index> = OpCompositeExtract %uint %storage_resinfo_size_<index> 2
+%storage_resinfo_z_shr_<index> = OpShiftRightLogical %uint %storage_resinfo_z0_<index> %storage_resinfo_shift_<index>
+%storage_resinfo_z_mip_<index> = OpExtInst %uint %GLSL_std_450 UMax %storage_resinfo_z_shr_<index> %uint_1
+%storage_resinfo_c2_<index> = OpSelect %uint %storage_resinfo_in_range_<index> %storage_resinfo_z_mip_<index> %uint_0
+)")
+	                                 : array ? String8(R"(
+%storage_resinfo_z0_<index> = OpCompositeExtract %uint %storage_resinfo_size_<index> 2
+%storage_resinfo_c2_<index> = OpSelect %uint %storage_resinfo_in_range_<index> %storage_resinfo_z0_<index> %uint_0
+)")
+	                                         : String8(R"(
+%storage_resinfo_c2_<index> = OpSelect %uint %storage_resinfo_in_range_<index> %uint_1 %uint_0
+)");
 	*dst_source += String8(R"(
 %storage_resinfo_ptr_<index> = OpAccessChain %_ptr_UniformConstant_ImageL %textures2D_L %<storage_index>
 %storage_resinfo_image_<index> = OpLoad %ImageL %storage_resinfo_ptr_<index>
 %storage_resinfo_size_<index> = OpImageQuerySize %<size_type> %storage_resinfo_image_<index>
-)").ReplaceStr("ImageL", view.image_type).ReplaceStr("textures2D_L", view.variable)
-	  .ReplaceStr("<size_type>", array ? "v3uint" : "v2uint")
-	  .ReplaceStr("<index>", index_string).ReplaceStr("<storage_index>", storage_constant);
+%storage_resinfo_lod_f_<index> = OpLoad %float %<lod>
+%storage_resinfo_lod_<index> = OpBitcast %uint %storage_resinfo_lod_f_<index>
+%storage_resinfo_in_range_<index> = OpULessThan %bool %storage_resinfo_lod_<index> %<levels>
+%storage_resinfo_shift_<index> = OpExtInst %uint %GLSL_std_450 UMin %storage_resinfo_lod_<index> %uint_31
+%storage_resinfo_w0_<index> = OpCompositeExtract %uint %storage_resinfo_size_<index> 0
+%storage_resinfo_w_shr_<index> = OpShiftRightLogical %uint %storage_resinfo_w0_<index> %storage_resinfo_shift_<index>
+%storage_resinfo_w_mip_<index> = OpExtInst %uint %GLSL_std_450 UMax %storage_resinfo_w_shr_<index> %uint_1
+%storage_resinfo_c0_<index> = OpSelect %uint %storage_resinfo_in_range_<index> %storage_resinfo_w_mip_<index> %uint_0
+%storage_resinfo_h0_<index> = OpCompositeExtract %uint %storage_resinfo_size_<index> 1
+%storage_resinfo_h_shr_<index> = OpShiftRightLogical %uint %storage_resinfo_h0_<index> %storage_resinfo_shift_<index>
+%storage_resinfo_h_mip_<index> = OpExtInst %uint %GLSL_std_450 UMax %storage_resinfo_h_shr_<index> %uint_1
+%storage_resinfo_c1_<index> = OpSelect %uint %storage_resinfo_in_range_<index> %storage_resinfo_h_mip_<index> %uint_0
+<third_expr>%storage_resinfo_c3_<index> = OpCopyObject %uint %<levels>
+)")
+	                   .ReplaceStr("<third_expr>", third_expr)
+	                   .ReplaceStr("ImageL", view.image_type)
+	                   .ReplaceStr("textures2D_L", view.variable)
+	                   .ReplaceStr("<size_type>", has_third ? "v3uint" : "v2uint")
+	                   .ReplaceStr("<index>", index_string)
+	                   .ReplaceStr("<storage_index>", storage_constant)
+	                   .ReplaceStr("<lod>", lod.value)
+	                   .ReplaceStr("<levels>", levels_constant);
 	int destination = 0;
-	for (uint32_t component = 0; component < 2u; ++component)
+	for (uint32_t component = 0u; component < 4u; ++component)
 	{
-		if ((inst.mimg_dmask & (1u << component)) == 0u) { continue; }
+		if ((inst.mimg_dmask & (1u << component)) == 0u)
+		{
+			continue;
+		}
 		const auto dst = operand_variable_to_str(inst.dst, destination++);
+		if (dst.type != SpirvType::Float)
+		{
+			return false;
+		}
 		*dst_source += String8(R"(
-%storage_resinfo_component_<index>_<component> = OpCompositeExtract %uint %storage_resinfo_size_<index> <component>
-%storage_resinfo_float_<index>_<component> = OpBitcast %float %storage_resinfo_component_<index>_<component>
+%storage_resinfo_float_<index>_<component> = OpBitcast %float %storage_resinfo_c<component>_<index>
 OpStore %<destination> %storage_resinfo_float_<index>_<component>
-)").ReplaceStr("<index>", index_string).ReplaceStr("<component>", String8::FromPrintf("%u", component))
-		   .ReplaceStr("<destination>", dst.value);
+)")
+		                   .ReplaceStr("<index>", index_string)
+		                   .ReplaceStr("<component>", String8::FromPrintf("%u", component))
+		                   .ReplaceStr("<destination>", dst.value);
 	}
 	return true;
 }

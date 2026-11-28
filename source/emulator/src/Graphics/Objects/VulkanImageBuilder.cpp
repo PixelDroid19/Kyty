@@ -266,7 +266,17 @@ bool VulkanResolveStorageImageView(const VulkanImage* image, bool three_dimensio
 	}
 	if (three_dimensional)
 	{
-		*view_index = VulkanImage::VIEW_3D;
+		if (image->type == VulkanImageType::StorageTexture && image->mip_levels > 1u)
+		{
+			if (base_mip_level >= image->mip_levels || base_mip_level >= VulkanImage::VIEW_STORAGE_MIP_COUNT)
+			{
+				return false;
+			}
+			*view_index = VulkanImage::VIEW_STORAGE_MIP_BASE + static_cast<int>(base_mip_level);
+		} else
+		{
+			*view_index = VulkanImage::VIEW_3D;
+		}
 	} else if (arrayed_2d)
 	{
 		*view_index = image->type == VulkanImageType::RenderTexture ? VulkanImage::VIEW_ARRAY : VulkanImage::VIEW_STORAGE_ARRAY;
