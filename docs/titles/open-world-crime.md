@@ -691,8 +691,37 @@ every record.
     338 a warm-cache run lost it at 139 s, about 6 s after the module was
     written (xe job timeout, IPEHR `0x7a000a04`). The ended-wave loop exit of
     translator 338 does not touch this program: its SPIR-V is byte-identical
-    on 334 and 338. Which kernel the walker held, and whether a loop or a
-    barrier is waiting, is not yet established.
+    on 334 and 338.
+    Which kernel and which loop (2026-11-30, translator 338 with a temporary
+    iteration cap): the walker in front of ACTHD carries this program (two
+    of its constants are in the kernel at its KSP). Capping only the
+    bottom-up refit loop, or only the waterfall loop, still lost the device;
+    the cap had engaged at the loop's back edge in both. Capping every loop
+    passed, and so did capping only the list walk, so the list walk spins.
+    Its two-dword loads go through the assembled V# in `s[16:19]`, read
+    through guest device addressing at word 0 of the V#'s metadata row.
+    Binding writes that word with the resource's slot index, so the
+    lookup missed and read zeros, never the terminator. Translator 339
+    reads every assembled V# consumer through its bound slot. The bytes at
+    bind time and at the loss were identical in every slot, so no store
+    of this program landed. Stores from a job that timed out may never reach
+    the imported pages, so this does not prove that none ran.
+- **Device loss before `0x168e0fa1` on translator 339 (open, 2026-11-30).**
+  One cold-cache run stalled on compile: 90 compute pipeline misses took
+  55.5 s, and presents stopped near 120 s without a device loss. The
+  warm-cache rerun lost the device near 114 s (present 5576, xe job
+  timeout) before `0x168e0fa1` was translated. The runs on 338, where this
+  program read zeros, passed this point. Behind the last CS-stall
+  PIPE_CONTROL the batch held three kernels:
+  - KSP `0xd623c0`, 3075×5 groups: one loop, no barrier.
+  - KSP `0xda3d00`, 15×31 groups: no loop, so it cannot spin.
+  - KSP `0x15f4680`, six dispatches of 63×5 or 63×6 groups: two loops, 20
+    barriers, two atomics. ACTHD sits inside its last walker.
+
+  Constant matching does not tie these kernels to a module. Against the
+  338 cache, 26 compute modules changed on 339 and 13 are new. Next step:
+  map each dispatch to its module with ANV's per-dispatch shader hash and
+  check whether that program reads an assembled V#.
 - **Second precompile stall (open, 2026-11-30, translator 334).** The
   command processor waits on the precompile of one compute recipe
   (`2f0da01967e62695`, module crc `0x9167efae`, 1,026,789 SPIR-V words, guest
