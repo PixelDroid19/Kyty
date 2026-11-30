@@ -1396,6 +1396,34 @@ TEST(EmulatorShaderMimg, ParsesContiguousBvhSourcesThroughLastVgpr)
 	    ::testing::ExitedWithCode(0), "");
 }
 
+TEST(EmulatorShaderMimg, ParsesBvh64PointerPairAsTwelveAddresses)
+{
+	// image_bvh64_intersect_ray (opcode 0xe7): the 64-bit node pointer takes
+	// two address registers, so the NSA dwords carry eleven more and one pad.
+	const uint32_t shader[] = {(0x3cu << 26u) | (0x67u << 18u) | 0x9f07u,
+	                           (6u << 16u) | (20u << 8u) | 8u,
+	                           0x100e0c0au, 0x18161412u, 0xff1e1c1au, 0xbf810000u};
+	ASSERT_EXIT(
+	    {
+		    InitMimgParser();
+		    ShaderCode code;
+		    code.SetType(ShaderType::Compute);
+		    ShaderParse(shader, &code);
+		    const auto& inst = code.GetInstructions().At(0);
+		    if (inst.type != ShaderInstructionType::ImageBvhIntersectRay || inst.mimg_address_num != 12 ||
+		        inst.dst.register_id != 20 || inst.src[1].register_id != 24 || code.GetInstructions().At(1).pc != 20)
+		    {
+			    std::_Exit(2);
+		    }
+		    for (int i = 0; i < 12; ++i)
+		    {
+			    if (inst.mimg_address[i].register_id != 8 + 2 * i) { std::_Exit(3); }
+		    }
+		    std::_Exit(0);
+	    },
+	    ::testing::ExitedWithCode(0), "");
+}
+
 TEST(EmulatorShaderMimg, ParsesTwoDimensionalOffsetSampleWithRedOnlyNsaResult)
 {
 	const uint32_t shader[] = {(0x3cu << 26u) | (0x37u << 18u) | (1u << 8u) | (1u << 3u) | (1u << 1u),

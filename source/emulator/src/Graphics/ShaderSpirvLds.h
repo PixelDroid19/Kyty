@@ -13,12 +13,14 @@ namespace Kyty::Libs::Graphics {
 // partially out-of-range wide write is undefined there; requiring the whole
 // contiguous span to fit is a host-memory safety policy, not a partial-write
 // hardware rule. READ2 instead invokes this check separately for each address.
-inline String8 EmitLdsAddressCheck(Spirv* spirv, const String8& address, uint32_t offset, int dwords, const String8& tag)
+// `alignment_mask` is the low address bits that must be zero: 3 for dword access, 1 for a halfword, 0 for a byte.
+inline String8 EmitLdsAddressCheck(Spirv* spirv, const String8& address, uint32_t offset, int dwords, const String8& tag,
+                                   uint32_t alignment_mask = 3u)
 {
 	return String8(R"(
 %lds_byte_addr_<tag> = OpIAdd %uint %<address> %<offset>
 %lds_no_wrap_<tag> = OpUGreaterThanEqual %bool %lds_byte_addr_<tag> %<address>
-%lds_low_bits_<tag> = OpBitwiseAnd %uint %lds_byte_addr_<tag> %uint_3
+%lds_low_bits_<tag> = OpBitwiseAnd %uint %lds_byte_addr_<tag> %<alignment_mask>
 %lds_aligned_<tag> = OpIEqual %bool %lds_low_bits_<tag> %uint_0
 %lds_index_<tag> = OpShiftRightLogical %uint %lds_byte_addr_<tag> %uint_2
 %lds_last_<tag> = OpIAdd %uint %lds_index_<tag> %<last>
@@ -29,6 +31,7 @@ inline String8 EmitLdsAddressCheck(Spirv* spirv, const String8& address, uint32_
 	    .ReplaceStr("<tag>", tag)
 	    .ReplaceStr("<address>", address)
 	    .ReplaceStr("<offset>", spirv->GetConstantUint(offset))
+	    .ReplaceStr("<alignment_mask>", spirv->GetConstantUint(alignment_mask))
 	    .ReplaceStr("<last>", spirv->GetConstantUint(static_cast<uint32_t>(dwords - 1)));
 }
 

@@ -1,5 +1,6 @@
 #include "ShaderSpirvEmitters.h"
 #include "ShaderSpirvF16.h"
+#include "ShaderSpirvTemplates.h"
 
 #ifdef KYTY_EMU_ENABLED
 
@@ -51,7 +52,7 @@ KYTY_RECOMPILER_FUNC(Recompile_VFmaMixF32)
 	const auto& inst = code.GetInstructions().At(index);
 	if (inst.src_num != 3 || inst.vop3p_op_sel_hi > 7u || inst.vop3_op_sel > 7u || inst.vop3_omod != 0u ||
 	    inst.vop_sdwa || inst.dst.type != ShaderOperandType::Vgpr || inst.dst.size != 1 ||
-	    inst.dst.register_id < 0 || inst.dst.register_id > 255 || inst.dst.multiplier != 1.0f || inst.dst.clamp ||
+	    inst.dst.register_id < 0 || inst.dst.register_id > 255 || inst.dst.multiplier != 1.0f ||
 	    inst.dst.absolute || inst.dst.negate || inst.dst.dpp || inst.dst.swizzle != 6u)
 	{
 		return false;
@@ -72,9 +73,13 @@ OpSelectionMerge %<t>_done None
 OpBranchConditional %<t>_active %<t>_write %<t>_done
 %<t>_write = OpLabel
 OpStore %<dst> %<t>_result
+<clamp>
 OpBranch %<t>_done
 %<t>_done = OpLabel
-)").ReplaceStr("<t>", tag).ReplaceStr("<dst>", operand_variable_to_str(inst.dst).value);
+)").ReplaceStr("<clamp>", !inst.dst.clamp ? "" : spirv->IsDx10ClampEnabled() ? CLAMP_DX10 : CLAMP_PASSTHROUGH)
+	              .ReplaceStr("<index>", tag)
+	              .ReplaceStr("<t>", tag)
+	              .ReplaceStr("<dst>", operand_variable_to_str(inst.dst).value);
 	*dst_source += source;
 	return true;
 }

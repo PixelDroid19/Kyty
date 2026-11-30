@@ -558,6 +558,131 @@ OpStore %<dst_hi> %bfm_result_hi_<index>
 	return true;
 }
 
+// S_BITREPLICATE_B64_B32 copies source bit i to destination bits 2i and 2i+1, so
+// each 16-bit source half spreads into one dword. SCC is unchanged.
+// S_QUADMASK_B64: bit i of D is the OR of S0 bits 4i..4i+3, so the 64 lane bits
+// give 16 quad bits in the low dword and the high dword is zero; SCC = (D != 0).
+KYTY_RECOMPILER_FUNC(Recompile_S_Quadmask_B64_Sdst2Ssrc02)
+{
+	const auto& inst      = code.GetInstructions().At(index);
+	const auto  index_str = String8::FromPrintf("%u", index);
+	const auto  dst0      = operand_variable_to_str(inst.dst, 0);
+	const auto  dst1      = operand_variable_to_str(inst.dst, 1);
+	if (dst0.type != SpirvType::Uint || dst1.type != SpirvType::Uint)
+	{
+		return false;
+	}
+	String8 load0;
+	String8 load1;
+	if (!operand_load_uint(spirv, inst.src[0], "t0_<index>", index_str, &load0, 0) ||
+	    !operand_load_uint(spirv, inst.src[0], "t1_<index>", index_str, &load1, 1))
+	{
+		return false;
+	}
+	// Per dword: OR each nibble into its low bit, then pack bits 0,4,..,28 into bits 0..7.
+	String8 half = R"(%qm<h>_a_<index> = OpShiftRightLogical %uint %t<h>_<index> <c1>
+%qm<h>_b_<index> = OpBitwiseOr %uint %t<h>_<index> %qm<h>_a_<index>
+%qm<h>_c_<index> = OpShiftRightLogical %uint %qm<h>_b_<index> <c2>
+%qm<h>_d_<index> = OpBitwiseOr %uint %qm<h>_b_<index> %qm<h>_c_<index>
+%qm<h>_e_<index> = OpBitwiseAnd %uint %qm<h>_d_<index> <c0x11111111>
+%qm<h>_f_<index> = OpShiftRightLogical %uint %qm<h>_e_<index> <c3>
+%qm<h>_g_<index> = OpBitwiseOr %uint %qm<h>_e_<index> %qm<h>_f_<index>
+%qm<h>_h_<index> = OpBitwiseAnd %uint %qm<h>_g_<index> <c0x03030303>
+%qm<h>_i_<index> = OpShiftRightLogical %uint %qm<h>_h_<index> <c6>
+%qm<h>_j_<index> = OpBitwiseOr %uint %qm<h>_h_<index> %qm<h>_i_<index>
+%qm<h>_k_<index> = OpBitwiseAnd %uint %qm<h>_j_<index> <c0x000f000f>
+%qm<h>_l_<index> = OpShiftRightLogical %uint %qm<h>_k_<index> <c12>
+%qm<h>_m_<index> = OpBitwiseOr %uint %qm<h>_k_<index> %qm<h>_l_<index>
+%qm<h>_r_<index> = OpBitwiseAnd %uint %qm<h>_m_<index> <c0xff>
+)";
+	String8 text = String8("<load0>\n<load1>\n") + half.ReplaceStr("<h>", "0") + half.ReplaceStr("<h>", "1") +
+	               R"(%qm_hi_<index> = OpShiftLeftLogical %uint %qm1_r_<index> <c8>
+%qm_r_<index> = OpBitwiseOr %uint %qm0_r_<index> %qm_hi_<index>
+OpStore %<dst0> %qm_r_<index>
+OpStore %<dst1> <c0>
+<execz>
+<scc>
+)";
+	static constexpr const char* kNames[]  = {"<c0>",  "<c1>",   "<c2>",          "<c3>",          "<c6>",         "<c8>",
+	                                          "<c12>", "<c0xff>", "<c0x11111111>", "<c0x03030303>", "<c0x000f000f>"};
+	static constexpr uint32_t    kValues[] = {0u, 1u, 2u, 3u, 6u, 8u, 12u, 0xffu, 0x11111111u, 0x03030303u, 0x000f000fu};
+	for (size_t c = 0; c < std::size(kNames); ++c)
+	{
+		const auto id = spirv->GetConstantUint(kValues[c]);
+		if (id == "unknown_uint_constant")
+		{
+			return false;
+		}
+		text = text.ReplaceStr(kNames[c], "%" + id);
+	}
+	*dst_source += text.ReplaceStr("<load0>", load0)
+	                   .ReplaceStr("<load1>", load1)
+	                   .ReplaceStr("<execz>", operand_is_exec(inst.dst) ? EXECZ : "")
+	                   .ReplaceStr("<scc>", get_scc_check(scc_check, 2))
+	                   .ReplaceStr("<dst0>", dst0.value)
+	                   .ReplaceStr("<dst1>", dst1.value)
+	                   .ReplaceStr("<index>", index_str);
+	return true;
+}
+
+KYTY_RECOMPILER_FUNC(Recompile_S_Bitreplicate_B64_B32_Sdst2Ssrc0)
+{
+	const auto& inst = code.GetInstructions().At(index);
+	if (!operand_is_variable(inst.dst) || inst.dst.size != 2)
+	{
+		return false;
+	}
+	const auto dst_lo = operand_variable_to_str(inst.dst, 0);
+	const auto dst_hi = operand_variable_to_str(inst.dst, 1);
+	if (dst_lo.type != SpirvType::Uint || dst_hi.type != SpirvType::Uint)
+	{
+		return false;
+	}
+	const String8 index_str = String8::FromPrintf("%u", index);
+	String8       load0;
+	if (!operand_load_uint(spirv, inst.src[0], "t0_<index>", index_str, &load0))
+	{
+		return false;
+	}
+	static constexpr const char* kNames[]  = {"<c0>", "<c1>", "<c2>", "<c4>", "<c8>", "<c16>", "<m16>", "<m8>", "<m4>", "<m2>", "<m1>"};
+	static constexpr uint32_t    kValues[] = {0u, 1u, 2u, 4u, 8u, 16u, 0xffffu, 0x00ff00ffu, 0x0f0f0f0fu, 0x33333333u, 0x55555555u};
+	// Interleave a 16-bit half with zeros, then copy every bit into the zero above it.
+	const String8 half = R"(
+%br<h>_x0_<index> = OpShiftRightLogical %uint %t0_<index> %<shift>
+%br<h>_x1_<index> = OpBitwiseAnd %uint %br<h>_x0_<index> %<m16>
+%br<h>_s2_<index> = OpShiftLeftLogical %uint %br<h>_x1_<index> %<c8>
+%br<h>_o2_<index> = OpBitwiseOr %uint %br<h>_x1_<index> %br<h>_s2_<index>
+%br<h>_x2_<index> = OpBitwiseAnd %uint %br<h>_o2_<index> %<m8>
+%br<h>_s3_<index> = OpShiftLeftLogical %uint %br<h>_x2_<index> %<c4>
+%br<h>_o3_<index> = OpBitwiseOr %uint %br<h>_x2_<index> %br<h>_s3_<index>
+%br<h>_x3_<index> = OpBitwiseAnd %uint %br<h>_o3_<index> %<m4>
+%br<h>_s4_<index> = OpShiftLeftLogical %uint %br<h>_x3_<index> %<c2>
+%br<h>_o4_<index> = OpBitwiseOr %uint %br<h>_x3_<index> %br<h>_s4_<index>
+%br<h>_x4_<index> = OpBitwiseAnd %uint %br<h>_o4_<index> %<m2>
+%br<h>_s5_<index> = OpShiftLeftLogical %uint %br<h>_x4_<index> %<c1>
+%br<h>_o5_<index> = OpBitwiseOr %uint %br<h>_x4_<index> %br<h>_s5_<index>
+%br<h>_x5_<index> = OpBitwiseAnd %uint %br<h>_o5_<index> %<m1>
+%br<h>_s6_<index> = OpShiftLeftLogical %uint %br<h>_x5_<index> %<c1>
+%br<h>_r_<index> = OpBitwiseOr %uint %br<h>_x5_<index> %br<h>_s6_<index>
+)";
+	String8 text = half.ReplaceStr("<h>", "lo").ReplaceStr("<shift>", "<c0>") + half.ReplaceStr("<h>", "hi").ReplaceStr("<shift>", "<c16>") +
+	               "OpStore %<dst_lo> %brlo_r_<index>\nOpStore %<dst_hi> %brhi_r_<index>\n<execz>\n";
+	for (size_t c = 0; c < std::size(kNames); ++c)
+	{
+		const auto id = spirv->GetConstantUint(kValues[c]);
+		if (id == "unknown_uint_constant")
+		{
+			return false;
+		}
+		text = text.ReplaceStr(kNames[c], id);
+	}
+	*dst_source += load0.ReplaceStr("<index>", index_str) + text.ReplaceStr("<dst_lo>", dst_lo.value)
+	                                                            .ReplaceStr("<dst_hi>", dst_hi.value)
+	                                                            .ReplaceStr("<execz>", operand_is_exec(inst.dst) ? EXECZ : "")
+	                                                            .ReplaceStr("<index>", index_str);
+	return true;
+}
+
 /* XXX: And, Lshl, Lshr, CSelect, Or */
 KYTY_RECOMPILER_FUNC(Recompile_S_XXX_B32_SVdstSVsrc0SVsrc1)
 {
@@ -1065,6 +1190,22 @@ KYTY_RECOMPILER_FUNC(Recompile_SMovB32_SVdstSVsrc0)
 
 	if (dst_value.type != SpirvType::Uint) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: dst_value.type != SpirvType::Uint condition ignored (continuing)\n"); }
 	if (operand_is_exec(inst.dst)) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: operand_is_exec(inst.dst) condition ignored (continuing)\n"); }
+
+	// The copy that writes a composed V#'s word 0 writes the slot of the row bound for it.
+	if (const auto* bind = spirv->GetBindInfo(); bind != nullptr && inst.dst.type == ShaderOperandType::Sgpr)
+	{
+		for (const auto& record: bind->dynamic_sloads.records)
+		{
+			if (record.instruction_pc == inst.pc && record.guest_load && record.destination_register == inst.dst.register_id)
+			{
+				int row   = 0;
+				int field = 0;
+				spirv->GetDynamicSLoadRecordField(record, 0, &row, &field);
+				*dst_source += spirv->EmitMetadataStore(row, field, dst_value.value);
+				return true;
+			}
+		}
+	}
 
 	String8 load0;
 

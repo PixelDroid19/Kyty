@@ -76,6 +76,42 @@ bool ShaderVectorBufferUsesRuntimeDescriptor(const ShaderBindResources& bind, co
 	       !ShaderStorageBufferResourceIsBound(bind, inst.src[1], user_data_register_base);
 }
 
+bool ShaderBufferStoreUsesGuestAddress(const ShaderBindResources& bind, const ShaderInstruction& inst)
+{
+	// A FLAT address outside the shared and private apertures is a guest memory address.
+	if (inst.type == ShaderInstructionType::FlatStoreDword)
+	{
+		return true;
+	}
+	switch (inst.type)
+	{
+		case ShaderInstructionType::BufferStoreByte:
+		case ShaderInstructionType::BufferStoreShort:
+		case ShaderInstructionType::BufferStoreDword:
+		case ShaderInstructionType::BufferStoreDwordx2:
+		case ShaderInstructionType::BufferStoreDwordx3:
+		case ShaderInstructionType::BufferStoreDwordx4:
+		case ShaderInstructionType::BufferStoreFormatX:
+		case ShaderInstructionType::BufferStoreFormatXy:
+		case ShaderInstructionType::BufferStoreFormatXyzw:
+		case ShaderInstructionType::BufferAtomicAdd:
+		case ShaderInstructionType::BufferAtomicSub:
+		case ShaderInstructionType::BufferAtomicSmin:
+		case ShaderInstructionType::BufferAtomicUmin:
+		case ShaderInstructionType::BufferAtomicSmax:
+		case ShaderInstructionType::BufferAtomicUmax:
+		case ShaderInstructionType::BufferAtomicAnd:
+		case ShaderInstructionType::BufferAtomicOr:
+		case ShaderInstructionType::BufferAtomicXor:
+		case ShaderInstructionType::BufferAtomicSwap: break;
+		default: return false;
+	}
+	const bool assembled = std::any_of(bind.assembled_descriptors.begin(), bind.assembled_descriptors.end(),
+	                                   [&](const auto& record)
+	                                   { return record.consumer_pc == inst.pc && record.register_id == inst.src[1].register_id; });
+	return !assembled && ShaderVectorBufferUsesRuntimeDescriptor(bind, inst, 0);
+}
+
 bool ShaderIsGen5FourComponent32BitBufferFormat(uint8_t format)
 {
 	// GFX10+ unified formats 75, 76 and 77 are 32_32_32_32 with UINT,
@@ -357,6 +393,7 @@ uint32_t ShaderGen5TextureBytesPerElement(uint32_t format)
 		case 128: return 1;  // UFMT_8_SRGB
 		case 129: return 2;  // UFMT_8_8_SRGB
 		case 130: return 4;  // UFMT_8_8_8_8_SRGB
+		case 132: return 4;  // UFMT_9_9_9_5_FLOAT, shared exponent
 		case 133: return 2;  // UFMT_5_6_5_UNORM (raw T#, not historical catalog BC1)
 		case 169: return 8;  // UFMT_BC1_UNORM, 4x4 texels per block
 		case 170: return 8;  // UFMT_BC1_SRGB, 4x4 texels per block

@@ -3,6 +3,7 @@
 #include "Emulator/Config.h"
 #include "Emulator/ConfigSource.h"
 #include "Emulator/Graphics/Shader.h"
+#include "Emulator/Graphics/ShaderBufferFormat.h"
 #include "Emulator/Graphics/ShaderComputeWaveAnalysis.h"
 #include "Emulator/Graphics/ShaderComputeWaveLds.h"
 #include "Emulator/Graphics/ShaderParse.h"
@@ -429,7 +430,8 @@ void RunBuffer(uint32_t control, uint32_t second_flags, bool next_gen = true, in
 	if (!ShaderTryParseBounded(words, sizeof(words), &code)) { std::_Exit(2); }
 	CheckTerminator(code, 8);
 	const bool typed = (control >> 26u) == 0x3au;
-	const auto expected_type = !typed ? ShaderInstructionType::BufferLoadDword
+	const bool ushort_load   = !typed && ((control >> 18u) & 0x7fu) == 0x0au;
+	const auto expected_type = !typed ? (ushort_load ? ShaderInstructionType::BufferLoadUshort : ShaderInstructionType::BufferLoadDword)
 	                                 : (((control >> 16u) & 7u) == 0 ? ShaderInstructionType::TBufferLoadFormatX
 	                                    : (((control >> 16u) & 7u) == 1 ? ShaderInstructionType::TBufferLoadFormatXy
 	                                                                  : ShaderInstructionType::TBufferLoadFormatXyzw));
@@ -462,7 +464,22 @@ void RunBuffer(uint32_t control, uint32_t second_flags, bool next_gen = true, in
 	if (next_gen && (control >> 26u) == 0x3au)
 	{
 		const auto format = (control >> 19u) & 0x7fu;
-		Check(std::string(source.c_str()).find("OpStore %temp_int_5 %int_" + std::to_string(format)) != std::string::npos);
+		const auto text   = std::string(source.c_str());
+		// 32-bit float formats 22, 64, 74 and 77 (1..4 channels) as wide as the load call the raw float loaders; every other
+		// format decodes one element of the instruction's format with identity DST_SEL (4 | 5 << 3 | 6 << 6 | 7 << 9).
+		const uint32_t float_channels = format == 22u ? 1u : (format == 64u ? 2u : (format == 74u ? 3u : (format == 77u ? 4u : 0u)));
+		if (parsed.mtbuf_components <= float_channels)
+		{
+			Check(text.find("OpStore %temp_int_5 %int_" + std::to_string(format)) != std::string::npos);
+		} else
+		{
+			Check(text.find("%gen5_mubuf_format_0_0 = OpCopyObject %uint %uint_" + std::to_string(format) + "\n") != std::string::npos);
+			Check(text.find("%gen5_mubuf_format_0_0 %uint_0x00000fac\n") != std::string::npos);
+		}
+	}
+	if (ushort_load)
+	{
+		Check(std::string(source.c_str()).find("OpFunctionCall %void %buffer_load_ushort") != std::string::npos);
 	}
 	Vector<uint32_t> binary;
 	String8 error;
@@ -1023,6 +1040,12 @@ TEST(EmulatorShaderLdsBounds, CmpstRefusesGdsEncodingsInBothForms)
 	EXPECT_EXIT(RunRefusedDsDecode(0xd8420000u), ::testing::ExitedWithCode(kRejectedExit), "");
 }
 
+TEST(EmulatorShaderLdsBounds, MubufLoadUshortEmitsValidHalfwordLoad)
+{
+	// BUFFER_LOAD_USHORT (MUBUF opcode 10); its halfword at byte 3 continues in the next dword.
+	ASSERT_EXIT(RunBuffer(0xe0282000u, 0), ::testing::ExitedWithCode(0), "");
+}
+
 TEST(EmulatorShaderLdsBounds, NativeMubufRejectUnmodeledAndReservedFlags)
 {
 	ASSERT_EXIT(RunMubuf(0, 0), ::testing::ExitedWithCode(0), "");
@@ -1053,9 +1076,10 @@ TEST(EmulatorShaderLdsBounds, NativeSdwaRejectUnrepresentedControls)
 TEST(EmulatorShaderLdsBounds, NativeMtbufPreservesHintsAndRejectsTfeAndD16Aliases)
 {
 	// Native emitter tuples: X, XY, XY over an RGBA32F element, XYZW, XYZW
-	// with OFFEN+IDXEN. RDNA2 table 96 puts DLC at bit15 and the high opcode
-	// bit at bit53.
-	for (uint32_t control: {0xe8b02000u, 0xea012000u, 0xea692000u, 0xea6b2000u, 0xea6b3000u})
+	// with OFFEN+IDXEN, and decoded tuples: XYZW (OFFEN, immediate 4) and X of
+	// 8_8_8_8_UNORM, XY of 32_FLOAT. RDNA2 table 96 puts DLC at bit15 and the
+	// high opcode bit at bit53.
+	for (uint32_t control: {0xe8b02000u, 0xea012000u, 0xea692000u, 0xea6b2000u, 0xea6b3000u, 0xe9c31004u, 0xe9c02000u, 0xe8b12000u})
 	{
 		const auto expected = ((control >> 16u) & 7u) == 0 ? ShaderInstructionType::TBufferLoadFormatX
 		                      : (((control >> 16u) & 7u) == 1 ? ShaderInstructionType::TBufferLoadFormatXy
@@ -1092,15 +1116,12 @@ TEST(EmulatorShaderLdsBounds, MtbufRejectsEveryUnimplementedOpcodeAndFormatCompo
 		for (uint32_t opcode: {0u, 1u, 2u, 3u})
 		{
 			// Legacy has no three-component float tuple, so every format rejects opcode 2.
-			const uint32_t gen5[]   = {22u, 64u, 74u, 77u};
 			const uint32_t legacy[] = {0x74u, 0x7bu, UINT32_MAX, 0x7eu};
-			const uint32_t expected = next_gen ? gen5[opcode] : legacy[opcode];
-			for (uint32_t format: {0u, 22u, 64u, 74u, 77u, 0x74u, 0x7bu, 0x7eu})
+			for (uint32_t format: {0u, 22u, 56u, 64u, 74u, 77u, 0x74u, 0x7bu, 0x7eu})
 			{
-				// Gen5 X, XY and XYZ also read the leading components of a wider float element.
-				const bool leading = next_gen && ((opcode == 0u && (format == 64u || format == 74u || format == 77u)) ||
-				                                  (opcode == 1u && (format == 74u || format == 77u)) || (opcode == 2u && format == 77u));
-				if (format == expected || leading) { continue; }
+				// Gen5 decodes every buffer format with identity DST_SEL (RDNA2 ISA 8.1.4, table 31), so only
+				// INVALID and values outside the buffer format table reject.
+				if (next_gen ? ShaderGen5BufferFormat(format) != nullptr : format == legacy[opcode]) { continue; }
 				EXPECT_EXIT(RunRejectedMtbuf(opcode, format, next_gen), ::testing::ExitedWithCode(kRejectedExit), MtbufRejection(opcode, true));
 			}
 		}
@@ -1166,8 +1187,9 @@ TEST(EmulatorShaderLdsBounds, NativeDsRejectGdsReservedAndLossyAliases)
 {
 	EXPECT_EXIT(RunRejectedDs(0xd8350000u, ShaderInstructionType::DsWriteB32), ::testing::ExitedWithCode(kRejectedExit),
 	            EmitterRejection(ShaderInstructionType::DsWriteB32));
-	// ds_write_b8, ds_inc/dec_u32, ds_sub_rtn_u32 and ds_rsub_u32 have no lossless IR, so decoding refuses them.
-	for (uint32_t control: {0xd8780000u, 0xd80c0000u, 0xd8100000u, 0xd8840000u, 0xd8080000u})
+	// ds_inc/dec_u32, ds_sub_rtn_u32 and ds_rsub_u32 have no lossless IR, so decoding refuses them. ds_write_b8
+	// now lowers to a compare-exchange merge (EmulatorShaderNarrowOps).
+	for (uint32_t control: {0xd80c0000u, 0xd8100000u, 0xd8840000u, 0xd8080000u})
 	{
 		EXPECT_EXIT(RunRefusedDsDecode(control), ::testing::ExitedWithCode(kRejectedExit), "");
 	}

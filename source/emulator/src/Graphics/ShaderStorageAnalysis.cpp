@@ -266,6 +266,8 @@ bool ShaderInstructionWritesStorage(ShaderInstructionType type)
 {
 	switch (type)
 	{
+		case ShaderInstructionType::BufferStoreByte:
+		case ShaderInstructionType::BufferStoreShort:
 		case ShaderInstructionType::BufferStoreDword:
 		case ShaderInstructionType::BufferStoreDwordx2:
 		case ShaderInstructionType::BufferStoreDwordx3:
@@ -273,6 +275,11 @@ bool ShaderInstructionWritesStorage(ShaderInstructionType type)
 		case ShaderInstructionType::BufferStoreFormatX:
 		case ShaderInstructionType::BufferStoreFormatXy:
 		case ShaderInstructionType::BufferStoreFormatXyzw:
+		case ShaderInstructionType::BufferStoreFormatD16X:
+		case ShaderInstructionType::BufferStoreFormatD16HiX:
+		case ShaderInstructionType::BufferStoreFormatD16Xy:
+		case ShaderInstructionType::BufferStoreFormatD16Xyz:
+		case ShaderInstructionType::BufferStoreFormatD16Xyzw:
 		case ShaderInstructionType::BufferAtomicAdd:
 		case ShaderInstructionType::BufferAtomicAnd:
 		case ShaderInstructionType::BufferAtomicOr:
@@ -283,7 +290,19 @@ bool ShaderInstructionWritesStorage(ShaderInstructionType type)
 		case ShaderInstructionType::BufferAtomicCmpswap:
 		case ShaderInstructionType::BufferAtomicUmax:
 		case ShaderInstructionType::BufferAtomicUmin:
-		case ShaderInstructionType::BufferAtomicXor: return true;
+		case ShaderInstructionType::BufferAtomicFmin:
+		case ShaderInstructionType::BufferAtomicFmax:
+		case ShaderInstructionType::BufferAtomicXor:
+		case ShaderInstructionType::BufferAtomicAndX2:
+		case ShaderInstructionType::BufferAtomicOrX2:
+		case ShaderInstructionType::BufferAtomicSwapX2:
+		case ShaderInstructionType::BufferAtomicAddX2:
+		case ShaderInstructionType::BufferAtomicSubX2:
+		case ShaderInstructionType::BufferAtomicSminX2:
+		case ShaderInstructionType::BufferAtomicUminX2:
+		case ShaderInstructionType::BufferAtomicSmaxX2:
+		case ShaderInstructionType::BufferAtomicUmaxX2:
+		case ShaderInstructionType::BufferAtomicXorX2: return true;
 		default: return ShaderInstructionWritesImageResource(type);
 	}
 }
@@ -548,6 +567,7 @@ bool MetaFillInstructionHasBitwiseXor(ShaderInstructionType type)
 	switch (type)
 	{
 		case ShaderInstructionType::BufferAtomicXor:
+		case ShaderInstructionType::BufferAtomicXorX2:
 		case ShaderInstructionType::DsXorB32:
 		case ShaderInstructionType::SXnorSaveexecB64:
 		case ShaderInstructionType::SXorSaveexecB64:
@@ -1480,10 +1500,15 @@ ShaderStorageUseEvidence AnalyzeShaderStorageUse(const ShaderCode& code, int sta
 		switch (inst.type)
 		{
 			case ShaderInstructionType::BufferLoadUbyte:
+			case ShaderInstructionType::BufferLoadUshort:
+			case ShaderInstructionType::BufferLoadSbyte:
+			case ShaderInstructionType::BufferLoadSshort:
 			case ShaderInstructionType::BufferLoadDword:
 			case ShaderInstructionType::BufferLoadDwordx2:
 			case ShaderInstructionType::BufferLoadDwordx3:
 			case ShaderInstructionType::BufferLoadDwordx4:
+			case ShaderInstructionType::BufferStoreByte:
+			case ShaderInstructionType::BufferStoreShort:
 			case ShaderInstructionType::BufferStoreDword:
 			case ShaderInstructionType::BufferStoreDwordx2:
 			case ShaderInstructionType::BufferStoreDwordx3:
@@ -1498,7 +1523,19 @@ ShaderStorageUseEvidence AnalyzeShaderStorageUse(const ShaderCode& code, int sta
 			case ShaderInstructionType::BufferAtomicSwap:
 			case ShaderInstructionType::BufferAtomicUmax:
 			case ShaderInstructionType::BufferAtomicUmin:
+			case ShaderInstructionType::BufferAtomicFmin:
+			case ShaderInstructionType::BufferAtomicFmax:
 			case ShaderInstructionType::BufferAtomicXor:
+			case ShaderInstructionType::BufferAtomicAndX2:
+			case ShaderInstructionType::BufferAtomicOrX2:
+			case ShaderInstructionType::BufferAtomicSwapX2:
+			case ShaderInstructionType::BufferAtomicAddX2:
+			case ShaderInstructionType::BufferAtomicSubX2:
+			case ShaderInstructionType::BufferAtomicSminX2:
+			case ShaderInstructionType::BufferAtomicUminX2:
+			case ShaderInstructionType::BufferAtomicSmaxX2:
+			case ShaderInstructionType::BufferAtomicUmaxX2:
+			case ShaderInstructionType::BufferAtomicXorX2:
 				candidate_raw      = true;
 				candidate_raw_vmem = true;
 				break;
@@ -1524,9 +1561,19 @@ ShaderStorageUseEvidence AnalyzeShaderStorageUse(const ShaderCode& code, int sta
 			case ShaderInstructionType::BufferLoadFormatXy:
 			case ShaderInstructionType::BufferLoadFormatXyz:
 			case ShaderInstructionType::BufferLoadFormatXyzw:
+			case ShaderInstructionType::BufferLoadFormatD16X:
+			case ShaderInstructionType::BufferLoadFormatD16HiX:
+			case ShaderInstructionType::BufferLoadFormatD16Xy:
+			case ShaderInstructionType::BufferLoadFormatD16Xyz:
+			case ShaderInstructionType::BufferLoadFormatD16Xyzw:
 			case ShaderInstructionType::BufferStoreFormatX:
 			case ShaderInstructionType::BufferStoreFormatXy:
-			case ShaderInstructionType::BufferStoreFormatXyzw: candidate_typed = true; break;
+			case ShaderInstructionType::BufferStoreFormatXyzw:
+			case ShaderInstructionType::BufferStoreFormatD16X:
+			case ShaderInstructionType::BufferStoreFormatD16HiX:
+			case ShaderInstructionType::BufferStoreFormatD16Xy:
+			case ShaderInstructionType::BufferStoreFormatD16Xyz:
+			case ShaderInstructionType::BufferStoreFormatD16Xyzw: candidate_typed = true; break;
 			default: break;
 		}
 		if (!candidate_raw && !candidate_typed)
@@ -1576,7 +1623,8 @@ ShaderStorageUseEvidence AnalyzeShaderStorageUse(const ShaderCode& code, int sta
 				other_consumer   = other_consumer || !is_dword_load;
 				format_store     = format_store || inst.type == ShaderInstructionType::BufferStoreFormatX ||
 				                   inst.type == ShaderInstructionType::BufferStoreFormatXy ||
-				                   inst.type == ShaderInstructionType::BufferStoreFormatXyzw;
+				                   inst.type == ShaderInstructionType::BufferStoreFormatXyzw ||
+				                   inst.type == ShaderInstructionType::BufferStoreFormatD16X || inst.type == ShaderInstructionType::BufferStoreFormatD16HiX || inst.type == ShaderInstructionType::BufferStoreFormatD16Xy || inst.type == ShaderInstructionType::BufferStoreFormatD16Xyz || inst.type == ShaderInstructionType::BufferStoreFormatD16Xyzw;
 				raw              = raw || candidate_raw;
 				typed            = typed || candidate_typed;
 				guarded_raw_vmem = guarded_raw_vmem || candidate_raw_vmem;
@@ -2211,7 +2259,7 @@ static bool ShaderMetadataOriginTypedBufferLoad(ShaderInstructionType type)
 {
 	return type == ShaderInstructionType::BufferLoadFormatX || type == ShaderInstructionType::BufferLoadFormatXy ||
 	       type == ShaderInstructionType::BufferLoadFormatXyz || type == ShaderInstructionType::BufferLoadFormatXyzw ||
-	       type == ShaderInstructionType::TBufferLoadFormatX || type == ShaderInstructionType::TBufferLoadFormatXy ||
+	       type == ShaderInstructionType::BufferLoadFormatD16X || type == ShaderInstructionType::BufferLoadFormatD16HiX || type == ShaderInstructionType::BufferLoadFormatD16Xy || type == ShaderInstructionType::BufferLoadFormatD16Xyz || type == ShaderInstructionType::BufferLoadFormatD16Xyzw || type == ShaderInstructionType::TBufferLoadFormatX || type == ShaderInstructionType::TBufferLoadFormatXy ||
 	       type == ShaderInstructionType::TBufferLoadFormatXyzw;
 }
 

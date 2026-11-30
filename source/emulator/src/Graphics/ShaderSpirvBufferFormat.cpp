@@ -59,11 +59,12 @@ public:
 
 	String8 Table();
 	String8 Bytes();
+	String8 Number();
 	String8 Align();
 	String8 LoadWords();
 	String8 Decode();
 	String8 Encode();
-	String8 StoreWords();
+	String8 StoreWords(bool guest);
 
 private:
 	String8 Scale(ShaderBufferNumber number, uint32_t c);
@@ -100,6 +101,24 @@ String8 FormatWriter::Table()
 %%gen5_buffer_format_words = OpVariable %%_ptr_Private_gen5_buffer_format_table Private %%gen5_buffer_format_table
 )",
 	                           Uint(kFormatTableSize).c_str(), entries.c_str());
+}
+
+// uint gen5_buffer_format_number(uint format): the format's ShaderBufferNumber,
+// Unorm for a format that does not decode.
+String8 FormatWriter::Number()
+{
+	return String8::FromPrintf(R"(
+%%gen5_buffer_format_number = OpFunction %%uint None %%function_gen5_buffer_format_bytes
+%%gbfn_format = OpFunctionParameter %%uint
+%%gbfn_entry = OpLabel
+%%gbfn_index = OpBitwiseAnd %%uint %%gbfn_format %s
+%%gbfn_ptr = OpAccessChain %%_ptr_Private_gen5_buffer_format_word %%gen5_buffer_format_words %%gbfn_index
+%%gbfn_word = OpLoad %%uint %%gbfn_ptr
+%%gbfn_number = OpShiftRightLogical %%uint %%gbfn_word %s
+OpReturnValue %%gbfn_number
+OpFunctionEnd
+)",
+	                           Uint(kFormatTableSize - 1u).c_str(), Uint(kTableNumberShift).c_str());
 }
 
 // uint gen5_buffer_format_bytes(uint format): the element size, 0 for a
@@ -522,22 +541,34 @@ OpSwitch %gbfe_format %gbfe_unknown)";
 // words): writes the `bytes`-byte element at a byte address of a bound
 // storage buffer. Dwords it covers whole are stored; a dword it covers in part
 // is merged with atomics so neighbouring bytes other lanes write survive.
-String8 FormatWriter::StoreWords()
+// With `guest`, void gen5_guest_store_words(ulong device, uint bytes, v4uint
+// words) writes the element at a device address the same way.
+String8 FormatWriter::StoreWords(bool guest)
 {
-	String8 source = String8::FromPrintf(R"(
-%%gen5_buffer_store_words = OpFunction %%void None %%function_gen5_buffer_store_words
-%%gbsw_buffer = OpFunctionParameter %%uint
-%%gbsw_address = OpFunctionParameter %%uint
-%%gbsw_bytes = OpFunctionParameter %%uint
-%%gbsw_words = OpFunctionParameter %%v4uint
-%%gbsw_entry = OpLabel
-%%gbsw_word = OpShiftRightLogical %%uint %%gbsw_address %s
-%%gbsw_lead = OpBitwiseAnd %%uint %%gbsw_address %s
-%%gbsw_shift = OpShiftLeftLogical %%uint %%gbsw_lead %s
+	String8 source = guest ? String8(R"(
+%gen5_guest_store_words = OpFunction %void None %function_gen5_guest_store_words
+%gbsw_address = OpFunctionParameter %ulong
+)")
+	                       : String8(R"(
+%gen5_buffer_store_words = OpFunction %void None %function_gen5_buffer_store_words
+%gbsw_buffer = OpFunctionParameter %uint
+%gbsw_address = OpFunctionParameter %uint
+)");
+	source += "%gbsw_bytes = OpFunctionParameter %uint\n%gbsw_words = OpFunctionParameter %v4uint\n%gbsw_entry = OpLabel\n";
+	source += guest ? String8::FromPrintf(R"(%%gbsw_address_lo = OpUConvert %%uint %%gbsw_address
+%%gbsw_lead = OpBitwiseAnd %%uint %%gbsw_address_lo %s
+%%gbsw_lead64 = OpUConvert %%ulong %%gbsw_lead
+%%gbsw_word = OpISub %%ulong %%gbsw_address %%gbsw_lead64
+)",
+	                                      Uint(3).c_str())
+	                : String8::FromPrintf("%%gbsw_word = OpShiftRightLogical %%uint %%gbsw_address %s\n"
+	                                      "%%gbsw_lead = OpBitwiseAnd %%uint %%gbsw_address %s\n",
+	                                      Uint(2).c_str(), Uint(3).c_str());
+	source += String8::FromPrintf(R"(%%gbsw_shift = OpShiftLeftLogical %%uint %%gbsw_lead %s
 %%gbsw_aligned = OpIEqual %%bool %%gbsw_shift %s
 %%gbsw_rest = OpISub %%uint %s %%gbsw_shift
 )",
-	                                     Uint(2).c_str(), Uint(3).c_str(), Uint(3).c_str(), Uint(0).c_str(), Uint(32).c_str());
+	                              Uint(3).c_str(), Uint(0).c_str(), Uint(32).c_str());
 	const auto all  = Uint(0xffffffffu);
 	const auto zero = Uint(0);
 	// The element's dwords and the byte mask of each.
@@ -592,7 +623,7 @@ String8 FormatWriter::StoreWords()
 	const auto relaxed = Uint(0);
 	for (uint32_t k = 0; k < 5; k++)
 	{
-		source += String8(R"(%gbsw_a<k> = OpIAdd %uint %gbsw_word <offset>
+		static const char* bound_store = R"(%gbsw_a<k> = OpIAdd %uint %gbsw_word <offset>
 %gbsw_full<k> = OpIEqual %bool %gbsw_em_s<k> <all>
 %gbsw_any<k> = OpINotEqual %bool %gbsw_em_s<k> <zero>
 OpSelectionMerge %gbsw_m<k> None
@@ -607,7 +638,23 @@ OpSelectionMerge %gbsw_pm<k> None
 OpBranchConditional %gbsw_any<k> %gbsw_merge<k> %gbsw_pm<k>
 %gbsw_merge<k> = OpLabel
 %gbsw_up<k> = OpAccessChain %_ptr_StorageBuffer_uint %buf_uint %gbsw_buffer %int_0 %gbsw_a<k>
-%gbsw_keep<k> = OpNot %uint %gbsw_em_s<k>
+)";
+		static const char* guest_store = R"(%gbsw_a<k> = OpIAdd %ulong %gbsw_word %gda_u64_<byte offset>
+%gbsw_full<k> = OpIEqual %bool %gbsw_em_s<k> <all>
+%gbsw_any<k> = OpINotEqual %bool %gbsw_em_s<k> <zero>
+OpSelectionMerge %gbsw_m<k> None
+OpBranchConditional %gbsw_full<k> %gbsw_store<k> %gbsw_check<k>
+%gbsw_store<k> = OpLabel
+%gbsw_fp<k> = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %gbsw_a<k>
+OpStore %gbsw_fp<k> %gbsw_e_s<k> Aligned 4
+OpBranch %gbsw_m<k>
+%gbsw_check<k> = OpLabel
+OpSelectionMerge %gbsw_pm<k> None
+OpBranchConditional %gbsw_any<k> %gbsw_merge<k> %gbsw_pm<k>
+%gbsw_merge<k> = OpLabel
+%gbsw_up<k> = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %gbsw_a<k>
+)";
+		source += (String8(guest ? guest_store : bound_store) + R"(%gbsw_keep<k> = OpNot %uint %gbsw_em_s<k>
 %gbsw_new<k> = OpBitwiseAnd %uint %gbsw_e_s<k> %gbsw_em_s<k>
 %gbsw_and<k> = OpAtomicAnd %uint %gbsw_up<k> <scope> <relaxed> %gbsw_keep<k>
 %gbsw_or<k> = OpAtomicOr %uint %gbsw_up<k> <scope> <relaxed> %gbsw_new<k>
@@ -617,6 +664,7 @@ OpBranch %gbsw_m<k>
 %gbsw_m<k> = OpLabel
 )")
 		              .ReplaceStr("<k>", String8::FromPrintf("%u", k))
+		              .ReplaceStr("<byte offset>", String8::FromPrintf("%u", 4u * k))
 		              .ReplaceStr("<offset>", Uint(k))
 		              .ReplaceStr("<all>", all)
 		              .ReplaceStr("<zero>", zero)
@@ -624,23 +672,57 @@ OpBranch %gbsw_m<k>
 		              .ReplaceStr("<relaxed>", relaxed);
 	}
 	source += "OpReturn\nOpFunctionEnd\n";
-	return source;
+	return guest ? source.ReplaceStr("%gbsw_", "%ggsw_") : source;
 }
 
 } // namespace
 
+// Byte and short stores write through the same word helper (gen5_buffer_store_words).
 static bool uses_gen5_format_stores(const ShaderCode& code)
 {
 	return code.HasAnyOf(
-	    {ShaderInstructionType::BufferStoreFormatX, ShaderInstructionType::BufferStoreFormatXy, ShaderInstructionType::BufferStoreFormatXyzw});
+	    {ShaderInstructionType::BufferStoreByte, ShaderInstructionType::BufferStoreShort, ShaderInstructionType::BufferStoreFormatX, ShaderInstructionType::BufferStoreFormatXy, ShaderInstructionType::BufferStoreFormatXyzw,
+	     ShaderInstructionType::BufferStoreFormatD16X, ShaderInstructionType::BufferStoreFormatD16HiX, ShaderInstructionType::BufferStoreFormatD16Xy, ShaderInstructionType::BufferStoreFormatD16Xyz, ShaderInstructionType::BufferStoreFormatD16Xyzw});
+}
+
+bool SpirvGen5TBufferLoadIsRawFloat(const ShaderInstruction& inst)
+{
+	const uint32_t format = inst.mtbuf_format;
+	switch (inst.mtbuf_components)
+	{
+		case 1: return format == 22u || format == 64u || format == 74u || format == 77u;
+		case 2: return format == 64u || format == 74u || format == 77u;
+		case 3: return format == 74u || format == 77u;
+		case 4: return format == 77u;
+		default: return false;
+	}
+}
+
+bool SpirvGen5TBufferLoadDecodes(const ShaderInstruction& inst)
+{
+	return Config::IsNextGen() && inst.mtbuf_format_is_gen5 && inst.mtbuf_components != 0u && !SpirvGen5TBufferLoadIsRawFloat(inst) &&
+	       ShaderGen5BufferFormat(inst.mtbuf_format) != nullptr;
+}
+
+static bool uses_gen5_tbuffer_decode(const ShaderCode& code)
+{
+	for (const auto& inst: code.GetInstructions())
+	{
+		if (SpirvGen5TBufferLoadDecodes(inst))
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 bool SpirvUsesGen5BufferFormats(const ShaderCode& code)
 {
 	return Config::IsNextGen() &&
-	       (uses_gen5_format_stores(code) ||
+	       (uses_gen5_format_stores(code) || uses_gen5_tbuffer_decode(code) ||
 	        code.HasAnyOf({ShaderInstructionType::BufferLoadFormatX, ShaderInstructionType::BufferLoadFormatXy,
-	                       ShaderInstructionType::BufferLoadFormatXyz, ShaderInstructionType::BufferLoadFormatXyzw}));
+	                       ShaderInstructionType::BufferLoadFormatXyz, ShaderInstructionType::BufferLoadFormatXyzw,
+	                       ShaderInstructionType::BufferLoadFormatD16X, ShaderInstructionType::BufferLoadFormatD16HiX, ShaderInstructionType::BufferLoadFormatD16Xy, ShaderInstructionType::BufferLoadFormatD16Xyz, ShaderInstructionType::BufferLoadFormatD16Xyzw}));
 }
 
 bool SpirvUsesGen5BufferFormatStores(const ShaderCode& code)
@@ -653,11 +735,12 @@ void SpirvAddGen5BufferFormatConstants(Spirv* spirv)
 	FormatWriter writer(*spirv, spirv);
 	(void)writer.Table();
 	(void)writer.Bytes();
+	(void)writer.Number();
 	(void)writer.Align();
 	(void)writer.LoadWords();
 	(void)writer.Decode();
 	(void)writer.Encode();
-	(void)writer.StoreWords();
+	(void)writer.StoreWords(false);
 }
 
 String8 SpirvGen5BufferFormatTable(const Spirv& spirv)
@@ -669,17 +752,30 @@ String8 SpirvGen5BufferFormatTable(const Spirv& spirv)
 String8 SpirvGen5BufferFormatFunctions(const Spirv& spirv, const ShaderCode& code, bool bound_buffers)
 {
 	FormatWriter writer(spirv, nullptr);
-	String8      source = writer.Bytes() + writer.Align() + writer.Decode();
+	// Number serves the D16 packing of loads and stores.
+	String8      source = writer.Bytes() + writer.Number() + writer.Align() + writer.Decode();
 	if (bound_buffers)
 	{
 		source += writer.LoadWords();
 	}
-	// Stores reach only bound buffers; their partial dwords need %buf_uint.
-	if (bound_buffers && SpirvUsesGen5BufferFormatStores(code))
+	// Bound stores merge partial dwords through %buf_uint; guest stores encode
+	// for gen5_guest_store_words (SpirvGen5GuestStoreWords).
+	const bool stores = SpirvUsesGen5BufferFormatStores(code);
+	if (stores && (bound_buffers || spirv.UsesGuestDeviceStore()))
 	{
-		source += writer.Encode() + writer.StoreWords();
+		source += writer.Encode();
+	}
+	if (stores && bound_buffers)
+	{
+		source += writer.StoreWords(false);
 	}
 	return source;
+}
+
+String8 SpirvGen5GuestStoreWords(const Spirv& spirv)
+{
+	FormatWriter writer(spirv, nullptr);
+	return writer.StoreWords(true);
 }
 
 } // namespace Kyty::Libs::Graphics

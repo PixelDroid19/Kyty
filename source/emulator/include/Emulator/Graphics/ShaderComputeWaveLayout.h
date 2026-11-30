@@ -38,6 +38,8 @@ struct ShaderComputeWaveRequest
 	ShaderGuestLaneOrder lane_order;
 	// VGPRs the guest program allocates per lane.
 	uint32_t vgprs;
+	// SGPRs the guest program reports; a split part holds a copy in every lane.
+	uint32_t sgprs;
 };
 
 struct ShaderComputeWaveCapabilities
@@ -82,15 +84,15 @@ struct ShaderComputeWaveLayout
 }
 
 // Host subgroup width of each split guest wave's parts: 16 lanes where the host
-// allows exact width 16, else 32, and 8 where the host goes that low and the
-// guest allocates more than 64 <vgprs>. At width 16 each guest value
-// takes half the host registers; on Intel a large kernel at width 32 spends
-// minutes in register allocation and spills, at width 16 seconds.
-[[nodiscard]] uint32_t ShaderSplitWavePartLanes(const ShaderComputeWaveCapabilities& capabilities, uint32_t vgprs) noexcept;
+// allows exact width 16, else 32, and 8 where the host goes that low and each
+// lane holds more than 64 <lane_registers> dwords of guest registers. At width 16
+// each guest value takes half the host registers; on Intel a large kernel at
+// width 32 spends minutes in register allocation and spills, at width 16 seconds.
+[[nodiscard]] uint32_t ShaderSplitWavePartLanes(const ShaderComputeWaveCapabilities& capabilities, uint32_t lane_registers) noexcept;
 
 // Split wave64 runs each guest wave as whole host subgroups of 16 lanes where
 // the host allows exact width 16, of 8 lanes when the host also allows width 8
-// and the guest allocates more VGPRs than a 16-lane part holds, else of 32
+// and the guest allocates more VGPRs and SGPRs than a 16-lane part holds, else of 32
 // lanes (SubgroupId P*w .. P*w+P-1 with P = 64 / lanes); the workgroup keeps
 // guest lane order, padded to whole guest waves. Wave32 takes this layout only
 // on a host with exact width 16, as two parts per guest wave, and only when it

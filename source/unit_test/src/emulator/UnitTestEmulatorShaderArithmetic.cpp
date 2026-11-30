@@ -1192,6 +1192,11 @@ uint32_t SignExtend(uint32_t value, uint32_t bits)
 	Equal(vopc(0xB8u, 0xfff0000000000000ull, 2u, "%exec_lo"), 1u, "v_cmpx_class_f64 -inf");
 	Equal(vopc(0xB8u, 0xfff0000000000000ull, 9u, "%exec_lo"), 0u, "v_cmpx_class_f64 -inf is not +inf");
 	Equal(vop3(0xB8u, 0x7ff8000000000000ull, 1u, "%exec_lo", 0u, 0u), 1u, "VOP3 v_cmpx_class_f64 quiet NaN");
+	// SDWA SDST may name VCC_HI alone (SD=1, SDST=107): the wave32 mask lands there and VCC_LO is untouched.
+	// v_cmp_class_f32_sdwa vcc_hi, -|v0|, v2 with DWORD selects; -|+inf| is -inf (bit 2).
+	const std::vector<uint32_t> sdwa_vcc_hi = {(0x3eu << 25u) | (0x88u << 17u) | (2u << 9u) | 249u, 0x0636eb00u};
+	Equal(run(sdwa_vcc_hi, 0x7f800000u, 1u << 2u, "%vcc_hi") & 1u, 1u, "SDWA v_cmp_class_f32 writes its mask to VCC_HI alone");
+	Equal(run(sdwa_vcc_hi, 0x7f800000u, 1u << 2u, "%vcc_lo"), kSentinel, "SDWA v_cmp_class_f32 to VCC_HI leaves VCC_LO alone");
 	// F64 constants: an inline float is the double, an inline integer extends, a literal is the high word.
 	const auto constant = [&](std::vector<uint32_t> words, uint32_t bit) { return run(std::move(words), 0u, 1u << bit, "%vcc_lo") & 1u; };
 	Equal(constant({(0x3eu << 25u) | (0xA8u << 17u) | (2u << 9u) | 242u}, 8u), 1u, "v_cmp_class_f64 of the inline 1.0 is +normal");

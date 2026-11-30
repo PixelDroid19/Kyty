@@ -22,6 +22,7 @@ extern const char FUNC_MUL_EXTENDED[];
 extern const char FUNC_SHIFT_RIGHT[];
 extern const char FUNC_SHIFT_LEFT[];
 extern const char BUFFER_LOAD_UBYTE[];
+extern const char BUFFER_LOAD_USHORT[];
 extern const char BUFFER_RAW_ADDRESS[];
 extern const char BUFFER_LOAD_FLOAT1[];
 extern const char BUFFER_LOAD_FLOAT4[];

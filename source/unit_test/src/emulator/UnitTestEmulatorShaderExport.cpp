@@ -1212,7 +1212,7 @@ TEST(EmulatorShaderExport, ValidatesNonFinalPixelZAheadOfColorExport)
 	    ::testing::ExitedWithCode(0), "");
 }
 
-Program ParseDepthWithDiscardTail(bool clear_exec)
+Program ParseDepthWithDiscardTail(bool clear_exec, uint32_t tail_export = kPixelZNull.word)
 {
 	// Movs, s_cbranch_scc0 to the tail, MRTZ (no DONE), full MRT0 (DONE),
 	// s_endpgm; tail: s_mov_b64 exec, 0 (or a NOP), MRTZ with no channel
@@ -1225,7 +1225,7 @@ Program ParseDepthWithDiscardTail(bool clear_exec)
 	}
 	const auto color = Mrt(0u, 15u, 3u);
 	words.insert(words.end(), {0xbf840005u, kPixelZNoDone.word, kSourceWord, color.word, kSourceWord, kEndpgm,
-	                           clear_exec ? 0xbefe0480u : 0xbf800000u, kPixelZNull.word, kSourceWord, kEndpgm});
+	                           clear_exec ? 0xbefe0480u : 0xbf800000u, tail_export, kSourceWord, kEndpgm});
 	Program program;
 	program.code.SetType(ShaderType::Pixel);
 	Require(ShaderTryParseBounded(words.data(), static_cast<uint32_t>(words.size() * sizeof(uint32_t)), &program.code),
@@ -1245,6 +1245,24 @@ TEST(EmulatorShaderExport, PixelZWithDiscardTailWritesDepthOnEveryLiveExit)
 		    const auto source = Validate(program, nullptr, &input);
 		    Has(source, "OpExecutionMode %main DepthReplacing");
 		    Has(source, "%t0_5 = OpLoad %float %v17\nOpStore %fragDepth %t0_5");
+		    std::_Exit(0);
+	    }()),
+	    ::testing::ExitedWithCode(0), "");
+}
+
+TEST(EmulatorShaderExport, PixelZAcceptsAnOffOffColorDiscardTail)
+{
+	ASSERT_EXIT(
+	    ([] {
+		    Initialize();
+		    const auto tail    = Mrt(0u, 0u, 7u);
+		    const auto program = ParseDepthWithDiscardTail(true, tail.word);
+		    Require(program.code.GetInstructions().At(9).format == ShaderInstructionFormat::Mrt0OffOffComprVmDone,
+		            "MRT0 with no channel is an off-off done export");
+		    ShaderPixelInputInfo input {};
+		    input.target_output_mode[0] = 9u;
+		    const auto source = Validate(program, nullptr, &input);
+		    Has(source, "OpExecutionMode %main DepthReplacing");
 		    std::_Exit(0);
 	    }()),
 	    ::testing::ExitedWithCode(0), "");
@@ -1538,6 +1556,14 @@ TEST(EmulatorShaderExport, RejectsUnsigned16CompressedMrtOutsideBoundedMetadataA
 		    },
 		    ::testing::ExitedWithCode(kRejectedExit), diagnostic.c_str());
 	}
+}
+
+TEST(EmulatorShaderExport, ResolvesUnsigned8ColorAttachmentFormat)
+{
+	const auto r8 = ResolveRenderTextureFormat(1u, 4u, 0u);
+	EXPECT_EQ(r8.format, RenderTextureFormat::R8Uint);
+	EXPECT_EQ(r8.bytes_per_element, 1u);
+	EXPECT_EQ(VulkanResolveRenderTextureFormat(r8.format), VK_FORMAT_R8_UINT);
 }
 
 TEST(EmulatorShaderExport, ResolvesUnsigned16ColorAttachmentFormats)

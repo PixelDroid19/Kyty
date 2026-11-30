@@ -1753,7 +1753,13 @@ bool Body::Step(const ShaderInstruction& inst)
 	if (inst.type == Type::SSubbU32) { return Fail(inst, "S_SUBB_U32 borrow-in is not modeled by the NGG front proof"); }
 	if (inst.type == Type::SAshrI64) { return Fail(inst, "S_ASHR_I64 pair shifts are not modeled by the NGG front proof"); }
 	if (IsScalarAlu(inst.type)) { return ScalarAlu(inst); }
-	if (IsLaneLocalImageRead(inst.type)) { return ImageRead(inst); }
+	// IMAGE_GET_RESINFO reads only its T# at the mip level in its address VGPR: no sampler, no derivatives.
+	// IMAGE_GATHER4 is lowered to OpImageGather, which reads the base level in every stage, so the
+	// host result depends on no neighbour lane.
+	if (IsLaneLocalImageRead(inst.type) || inst.type == Type::ImageGetResinfo || inst.type == Type::ImageGather4)
+	{
+		return ImageRead(inst);
+	}
 	if (inst.type == Type::VWritelaneB32 || inst.type == Type::VReadlaneB32) { return ScalarSpill(inst); }
 	if (inst.type == Type::VReadfirstlaneB32) { return UniformReadFirstLane(inst); }
 	return Vector(inst);

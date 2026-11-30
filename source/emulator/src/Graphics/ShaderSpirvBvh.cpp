@@ -5,7 +5,9 @@
 
 namespace Kyty::Libs::Graphics {
 
-// image_bvh_intersect_ray (RDNA2 ISA 8.2.10, RTIP 1.1 node formats):
+// image_bvh_intersect_ray and image_bvh64_intersect_ray (RDNA2 ISA 8.2.10,
+// RTIP 1.1 node formats); the 64-bit form takes the node pointer in a[0:1]
+// and the same ray data one VGPR later:
 //   node address = T#.base * 256 + (node_pointer & ~7) * 8, node type = ptr & 7
 //   types 0/1: triangle (vertices V0,V1,V2 / V1,V3,V2), 4: fp16 box, 5: fp32
 //   box, others: user nodes returning 0xFFFFFFFF.
@@ -24,10 +26,12 @@ namespace Kyty::Libs::Graphics {
 KYTY_RECOMPILER_FUNC(Recompile_ImageBvhIntersectRay_Vdata4BvhAddressSrsrc4)
 {
 	const auto& inst = code.GetInstructions().At(index);
-	if (!spirv->UsesGuestDeviceAddress() || inst.mimg_address_num != 11 || inst.dst.size != 4)
+	if (!spirv->UsesGuestDeviceAddress() || (inst.mimg_address_num != 11 && inst.mimg_address_num != 12) || inst.dst.size != 4)
 	{
 		return false;
 	}
+	// Ray operand k of the 32-bit layout is address VGPR k + ray.
+	const int ray = inst.mimg_address_num - 11;
 	const auto  i    = String8::FromPrintf("bvh_%u", index);
 	String8     s;
 	auto        line = [&](const char* fmt, auto... args) { s += String8::FromPrintf(fmt, args...); };
@@ -52,6 +56,14 @@ OpBranchConditional %<p>_active %<p>_work %<p>_merge
 	// Node pointer and T# descriptor words for address, bounds check, and switch dispatch.
 	load_ray(0);
 	line("%%%s_ptr = OpBitcast %%uint %%%s_a0\n", p, p);
+	if (ray != 0)
+	{
+		line("%%%s_ptr_top_f = OpLoad %%float %%%s\n", p, operand_variable_to_str(inst.mimg_address[1]).value.c_str());
+		line("%%%s_ptr_top = OpBitcast %%uint %%%s_ptr_top_f\n", p, p);
+	} else
+	{
+		line("%%%s_ptr_top = OpCopyObject %%uint %%uint_0\n", p);
+	}
 	for (int w = 0; w < 4; w++)
 	{
 		line("%%%s_t%d = OpLoad %%uint %%%s\n", p, w, operand_variable_to_str(inst.src[1], w).value.c_str());
@@ -65,7 +77,9 @@ OpBranchConditional %<p>_active %<p>_work %<p>_merge
 %<p>_sort_bit = OpShiftRightLogical %uint %<p>_t1 %uint_31
 %<p>_sort = OpINotEqual %bool %<p>_sort_bit %uint_0
 %<p>_type = OpBitwiseAnd %uint %<p>_ptr %uint_7
-%<p>_ptr_hi = OpShiftRightLogical %uint %<p>_ptr %uint_29
+%<p>_ptr_carry = OpShiftRightLogical %uint %<p>_ptr %uint_29
+%<p>_ptr_top_sh = OpShiftLeftLogical %uint %<p>_ptr_top %<three>
+%<p>_ptr_hi = OpBitwiseOr %uint %<p>_ptr_carry %<p>_ptr_top_sh
 %<p>_ptr_clear = OpBitwiseAnd %uint %<p>_ptr %<not7>
 %<p>_off_lo = OpShiftLeftLogical %uint %<p>_ptr_clear %uint_3
 %<p>_addr_lo = OpIAdd %uint %<p>_base_lo %<p>_off_lo
@@ -73,11 +87,16 @@ OpBranchConditional %<p>_active %<p>_work %<p>_merge
 %<p>_carry = OpSelect %uint %<p>_carry_b %uint_1 %uint_0
 %<p>_hi_sum = OpIAdd %uint %<p>_base_hi %<p>_ptr_hi
 %<p>_addr_hi = OpIAdd %uint %<p>_hi_sum %<p>_carry
-%<p>_index = OpShiftRightLogical %uint %<p>_ptr %<three>
+%<p>_index_low = OpShiftRightLogical %uint %<p>_ptr %<three>
+%<p>_top_low = OpShiftLeftLogical %uint %<p>_ptr_top %uint_29
+%<p>_index = OpBitwiseOr %uint %<p>_index_low %<p>_top_low
+%<p>_index_top = OpShiftRightLogical %uint %<p>_ptr_top %<three>
 %<p>_size_hi = OpBitwiseAnd %uint %<p>_t3 %<size_hi_mask>
-%<p>_size_big = OpINotEqual %bool %<p>_size_hi %uint_0
+%<p>_top_below = OpULessThan %bool %<p>_index_top %<p>_size_hi
+%<p>_top_equal = OpIEqual %bool %<p>_index_top %<p>_size_hi
 %<p>_index_fits = OpULessThanEqual %bool %<p>_index %<p>_t2
-%<p>_in_bounds = OpLogicalOr %bool %<p>_size_big %<p>_index_fits
+%<p>_low_fits = OpLogicalAnd %bool %<p>_top_equal %<p>_index_fits
+%<p>_in_bounds = OpLogicalOr %bool %<p>_top_below %<p>_low_fits
 %<p>_type_oob = OpBitwiseOr %uint %<p>_type %uint_8
 %<p>_kind = OpSelect %uint %<p>_in_bounds %<p>_type %<p>_type_oob
 %<p>_inf = OpBitcast %float %<inf_bits>
@@ -117,7 +136,7 @@ OpSwitch %<p>_kind %<p>_user 0 %<p>_tri 1 %<p>_tri 4 %<p>_box16 5 %<p>_box32 8 %
 
 		for (int k: {1, 2, 3, 4, 8, 9, 10})
 		{
-			line("%%%s_a%d = OpLoad %%float %%%s\n", bx.c_str(), k, operand_variable_to_str(inst.mimg_address[k]).value.c_str());
+			line("%%%s_a%d = OpLoad %%float %%%s\n", bx.c_str(), k, operand_variable_to_str(inst.mimg_address[k + ray]).value.c_str());
 		}
 
 		const char* axis[3] = {"2", "3", "4"};
@@ -239,7 +258,7 @@ OpSwitch %<p>_kind %<p>_user 0 %<p>_tri 1 %<p>_tri 4 %<p>_box16 5 %<p>_box32 8 %
 	}
 	for (int k: {2, 3, 4, 5, 6, 7})
 	{
-		line("%%%s_tri_a%d = OpLoad %%float %%%s\n", p, k, operand_variable_to_str(inst.mimg_address[k]).value.c_str());
+		line("%%%s_tri_a%d = OpLoad %%float %%%s\n", p, k, operand_variable_to_str(inst.mimg_address[k + ray]).value.c_str());
 	}
 	s += String8(R"(
 %<p>_mode_raw = OpShiftRightLogical %uint %<p>_t3 %uint_24

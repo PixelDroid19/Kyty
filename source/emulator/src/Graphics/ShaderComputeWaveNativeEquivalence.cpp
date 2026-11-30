@@ -202,6 +202,7 @@ OperandUnits CollectUnits(const ShaderOperand& operand, UnitSet* units)
 		case ShaderOperandType::LiteralConstant:
 		case ShaderOperandType::IntegerInlineConstant:
 		case ShaderOperandType::FloatInlineConstant:
+		case ShaderOperandType::MemoryAperture:
 		case ShaderOperandType::Vgpr: return OperandUnits::None;
 		case ShaderOperandType::Sgpr:
 		{

@@ -3173,6 +3173,214 @@ KYTY_RECOMPILER_FUNC(Recompile_V_XXX_F32_VdstVsrc0Vsrc1Vsrc2)
 	return true;
 }
 
+// V_DIV_SCALE_F32 (RDNA2 ISA 12.12): S0 is the value to scale, S1 the denominator, S2
+// the numerator. Exponents, zeros and denormals are tested on the bits; "X == DENORM"
+// for a quotient reads the exact quotient's magnitude below 2^-126. D keeps S0 when no
+// case applies. NAN is the default quiet NaN. When both 1/S1 and S2/S1 are denormal the
+// ISA text scales the denominator by 2^64, which overflows (|S1| > 2^126); it is scaled
+// by 2^-64 here, the direction that keeps the compiled divide exact.
+static const char* const kDivScaleF32 = R"(
+%dv_a1_<index> = OpBitwiseAnd %uint %dv_b1_<index> %uint_0x7fffffff
+%dv_a2_<index> = OpBitwiseAnd %uint %dv_b2_<index> %uint_0x7fffffff
+%dv_e1_<index> = OpShiftRightLogical %uint %dv_a1_<index> %uint_23
+%dv_e2_<index> = OpShiftRightLogical %uint %dv_a2_<index> %uint_23
+%dv_z1_<index> = OpIEqual %bool %dv_a1_<index> %uint_0
+%dv_z2_<index> = OpIEqual %bool %dv_a2_<index> %uint_0
+%dv_nan_case_<index> = OpLogicalOr %bool %dv_z1_<index> %dv_z2_<index>
+%dv_e1_i_<index> = OpBitcast %int %dv_e1_<index>
+%dv_e2_i_<index> = OpBitcast %int %dv_e2_<index>
+%dv_gap_<index> = OpISub %int %dv_e2_i_<index> %dv_e1_i_<index>
+%dv_gap96_<index> = OpSGreaterThanEqual %bool %dv_gap_<index> %int_96
+%dv_s1_den_<index> = OpIEqual %bool %dv_e1_<index> %uint_0
+%dv_s1_fin_<index> = OpULessThan %bool %dv_a1_<index> %uint_0x7f800000
+%dv_s1_big_<index> = OpUGreaterThan %bool %dv_a1_<index> %uint_0x7e800000
+%dv_inv_den_<index> = OpLogicalAnd %bool %dv_s1_big_<index> %dv_s1_fin_<index>
+<normalize1>
+<normalize2>
+%dv_qd_<index> = OpISub %int %dv_ne2_<index> %dv_ne1_<index>
+%dv_qd_low_<index> = OpSLessThan %bool %dv_qd_<index> %int_m126
+%dv_qd_edge_<index> = OpIEqual %bool %dv_qd_<index> %int_m126
+%dv_qs_low_<index> = OpULessThan %bool %dv_ns2_<index> %dv_ns1_<index>
+%dv_q_edge_<index> = OpLogicalAnd %bool %dv_qd_edge_<index> %dv_qs_low_<index>
+%dv_q_small_<index> = OpLogicalOr %bool %dv_qd_low_<index> %dv_q_edge_<index>
+%dv_q_den_<index> = OpLogicalAnd %bool %dv_q_small_<index> %dv_s1_fin_<index>
+%dv_tiny2_<index> = OpULessThanEqual %bool %dv_e2_<index> %uint_23
+%dv_eq01_<index> = OpFOrdEqual %bool %t0_<index> %t1_<index>
+%dv_eq02_<index> = OpFOrdEqual %bool %t0_<index> %t2_<index>
+%dv_up_<index> = OpExtInst %float %GLSL_std_450 Ldexp %t0_<index> %int_64
+%dv_down_<index> = OpExtInst %float %GLSL_std_450 Ldexp %t0_<index> %int_m64
+%dv_up01_<index> = OpSelect %float %dv_eq01_<index> %dv_up_<index> %t0_<index>
+%dv_down01_<index> = OpSelect %float %dv_eq01_<index> %dv_down_<index> %t0_<index>
+%dv_up02_<index> = OpSelect %float %dv_eq02_<index> %dv_up_<index> %t0_<index>
+%dv_both_<index> = OpLogicalAnd %bool %dv_inv_den_<index> %dv_q_den_<index>
+%dv_nan_<index> = OpBitcast %float %uint_0x7fc00000
+%dv_r0_<index> = OpSelect %float %dv_tiny2_<index> %dv_up_<index> %t0_<index>
+%dv_r1_<index> = OpSelect %float %dv_q_den_<index> %dv_up02_<index> %dv_r0_<index>
+%dv_r2_<index> = OpSelect %float %dv_inv_den_<index> %dv_down_<index> %dv_r1_<index>
+%dv_r3_<index> = OpSelect %float %dv_both_<index> %dv_down01_<index> %dv_r2_<index>
+%dv_r4_<index> = OpSelect %float %dv_s1_den_<index> %dv_up_<index> %dv_r3_<index>
+%dv_r5_<index> = OpSelect %float %dv_gap96_<index> %dv_up01_<index> %dv_r4_<index>
+%t_<index> = OpSelect %float %dv_nan_case_<index> %dv_nan_<index> %dv_r5_<index>
+%dv_v0_<index> = OpSelect %uint %dv_q_den_<index> %uint_1 %uint_0
+%dv_v1_<index> = OpSelect %uint %dv_s1_den_<index> %uint_0 %dv_v0_<index>
+%dv_v2_<index> = OpSelect %uint %dv_gap96_<index> %uint_1 %dv_v1_<index>
+%dv_flag_<index> = OpSelect %uint %dv_nan_case_<index> %uint_0 %dv_v2_<index>
+)";
+
+// Biased exponent and 24-bit significand of |x| with a denormal normalized (its
+// exponent then falls to 0 or below), for comparing a quotient against 2^-126.
+static String8 DivNormalizedMagnitude(const char* k)
+{
+	return String8(R"(
+%dv_f<k>_<index> = OpBitwiseAnd %uint %dv_a<k>_<index> %uint_0x007fffff
+%dv_msb<k>_<index> = OpExtInst %int %GLSL_std_450 FindUMsb %dv_f<k>_<index>
+%dv_dne<k>_<index> = OpISub %int %dv_msb<k>_<index> %int_22
+%dv_dsh<k>_<index> = OpISub %int %int_23 %dv_msb<k>_<index>
+%dv_dns<k>_<index> = OpShiftLeftLogical %uint %dv_f<k>_<index> %dv_dsh<k>_<index>
+%dv_nns<k>_<index> = OpBitwiseOr %uint %dv_f<k>_<index> %uint_0x00800000
+%dv_den<k>_<index> = OpIEqual %bool %dv_e<k>_<index> %uint_0
+%dv_ne<k>_<index> = OpSelect %int %dv_den<k>_<index> %dv_dne<k>_<index> %dv_e<k>_i_<index>
+%dv_ns<k>_<index> = OpSelect %uint %dv_den<k>_<index> %dv_dns<k>_<index> %dv_nns<k>_<index>
+)")
+	    .ReplaceStr("<k>", k);
+}
+
+// V_DIV_FMAS_F32: S0 * S1 + S2, scaled when this lane's VCC is set. The ISA text scales
+// by 2^32, but V_DIV_SCALE_F32 scales one operand by 2^64 in either direction: a quotient
+// pre-scaled down (N/D near the float maximum) is left at 2^31 or more, one pre-scaled up
+// (denormal quotient) below 2^-62. Undoing the pre-scale takes 2^64 for the first and
+// 2^-64 for the second, told apart by the magnitude of S2, the scaled quotient. The
+// hardware rounds once; Fma then Ldexp rounds twice, so a denormal result can be one
+// unit off.
+static const char* const kDivFmasF32 = R"(
+%dv_fma_<index> = OpExtInst %float %GLSL_std_450 Fma %t0_<index> %t1_<index> %t2_<index>
+%dv_e2_<index> = OpBitFieldUExtract %uint %dv_b2_<index> %uint_23 %uint_8
+%dv_big_<index> = OpUGreaterThanEqual %bool %dv_e2_<index> %uint_127
+%dv_pow_<index> = OpSelect %int %dv_big_<index> %int_64 %int_m64
+%dv_scaled_<index> = OpExtInst %float %GLSL_std_450 Ldexp %dv_fma_<index> %dv_pow_<index>
+%t22_<index> = OpLoad %uint %vcc_lo
+%dv_vcc_<index> = OpBitwiseAnd %uint %t22_<index> %uint_1
+%dv_vcc_b_<index> = OpINotEqual %bool %dv_vcc_<index> %uint_0
+%t_<index> = OpSelect %float %dv_vcc_b_<index> %dv_scaled_<index> %dv_fma_<index>
+)";
+
+// V_DIV_FIXUP_F32: S0 = quotient, S1 = denominator, S2 = numerator. "Underflow" is the
+// correctly rounded result: below exponent difference -150 the quotient is under half
+// the smallest denormal, so it is a signed zero. The ISA's overflow test reads
+// exponent(S1) == 255, which the infinity and NaN cases before it make unreachable; it
+// is applied to S0: with finite nonzero operands an infinite or NaN quotient means the
+// divide overflowed (inf - inf in the refinement), so the result is a signed infinity.
+static const char* const kDivFixupF32 = R"(
+%dv_sign_x_<index> = OpBitwiseXor %uint %dv_b1_<index> %dv_b2_<index>
+%dv_sign_<index> = OpBitwiseAnd %uint %dv_sign_x_<index> %uint_0x80000000
+%dv_aq_<index> = OpBitwiseAnd %uint %dv_b0_<index> %uint_0x7fffffff
+%dv_ad_<index> = OpBitwiseAnd %uint %dv_b1_<index> %uint_0x7fffffff
+%dv_an_<index> = OpBitwiseAnd %uint %dv_b2_<index> %uint_0x7fffffff
+%dv_n_nan_<index> = OpUGreaterThan %bool %dv_an_<index> %uint_0x7f800000
+%dv_d_nan_<index> = OpUGreaterThan %bool %dv_ad_<index> %uint_0x7f800000
+%dv_n_inf_<index> = OpIEqual %bool %dv_an_<index> %uint_0x7f800000
+%dv_d_inf_<index> = OpIEqual %bool %dv_ad_<index> %uint_0x7f800000
+%dv_n_zero_<index> = OpIEqual %bool %dv_an_<index> %uint_0
+%dv_d_zero_<index> = OpIEqual %bool %dv_ad_<index> %uint_0
+%dv_en_<index> = OpShiftRightLogical %uint %dv_an_<index> %uint_23
+%dv_ed_<index> = OpShiftRightLogical %uint %dv_ad_<index> %uint_23
+%dv_en_i_<index> = OpBitcast %int %dv_en_<index>
+%dv_ed_i_<index> = OpBitcast %int %dv_ed_<index>
+%dv_ediff_<index> = OpISub %int %dv_en_i_<index> %dv_ed_i_<index>
+%dv_under_<index> = OpSLessThan %bool %dv_ediff_<index> %int_m150
+%dv_zz_<index> = OpLogicalAnd %bool %dv_n_zero_<index> %dv_d_zero_<index>
+%dv_ii_<index> = OpLogicalAnd %bool %dv_n_inf_<index> %dv_d_inf_<index>
+%dv_invalid_<index> = OpLogicalOr %bool %dv_zz_<index> %dv_ii_<index>
+%dv_to_inf_<index> = OpLogicalOr %bool %dv_d_zero_<index> %dv_n_inf_<index>
+%dv_to_zero_<index> = OpLogicalOr %bool %dv_d_inf_<index> %dv_n_zero_<index>
+%dv_q_signed_<index> = OpBitwiseOr %uint %dv_sign_<index> %dv_aq_<index>
+%dv_inf_signed_<index> = OpBitwiseOr %uint %dv_sign_<index> %uint_0x7f800000
+%dv_qn_n_<index> = OpBitwiseOr %uint %dv_b2_<index> %uint_0x00400000
+%dv_qn_d_<index> = OpBitwiseOr %uint %dv_b1_<index> %uint_0x00400000
+%dv_q_ovf_<index> = OpUGreaterThanEqual %bool %dv_aq_<index> %uint_0x7f800000
+%dv_q_out_<index> = OpSelect %uint %dv_q_ovf_<index> %dv_inf_signed_<index> %dv_q_signed_<index>
+%dv_r0_<index> = OpSelect %uint %dv_under_<index> %dv_sign_<index> %dv_q_out_<index>
+%dv_r1_<index> = OpSelect %uint %dv_to_zero_<index> %dv_sign_<index> %dv_r0_<index>
+%dv_r2_<index> = OpSelect %uint %dv_to_inf_<index> %dv_inf_signed_<index> %dv_r1_<index>
+%dv_r3_<index> = OpSelect %uint %dv_invalid_<index> %uint_0xffc00000 %dv_r2_<index>
+%dv_r4_<index> = OpSelect %uint %dv_d_nan_<index> %dv_qn_d_<index> %dv_r3_<index>
+%dv_r5_<index> = OpSelect %uint %dv_n_nan_<index> %dv_qn_n_<index> %dv_r4_<index>
+%t_<index> = OpBitcast %float %dv_r5_<index>
+)";
+
+// The division helpers V_DIV_SCALE_F32 (VOP3B, flag to SDST), V_DIV_FMAS_F32 (reads VCC)
+// and V_DIV_FIXUP_F32. Clamp and output modifiers on them are not translated.
+KYTY_RECOMPILER_FUNC(Recompile_VDiv_F32_VdstVsrc0Vsrc1Vsrc2)
+{
+	const auto& inst      = code.GetInstructions().At(index);
+	const auto  index_str = String8::FromPrintf("%u", index);
+	const bool  scale     = inst.type == ShaderInstructionType::VDivScaleF32;
+	if (inst.dst.clamp || !FloatOutputModifier(spirv, inst).IsEmpty())
+	{
+		return false;
+	}
+	const auto dst_value = operand_variable_to_str(inst.dst);
+	if (!operand_is_variable(inst.dst) || dst_value.type != SpirvType::Float)
+	{
+		return false;
+	}
+	if (scale && (!operand_is_variable(inst.dst2) || operand_is_exec(inst.dst2) ||
+	              operand_variable_to_str(inst.dst2, 0).type != SpirvType::Uint))
+	{
+		return false;
+	}
+	String8 loads;
+	for (int operand = 0; operand < 3; operand++)
+	{
+		String8    load;
+		const auto name = String8::FromPrintf("t%d_<index>", operand);
+		if (!operand_load_float(spirv, inst.src[operand], name.c_str(), index_str, &load))
+		{
+			return false;
+		}
+		loads += load + String8::FromPrintf("\n%%dv_b%d_<index> = OpBitcast %%uint %%t%d_<index>\n", operand, operand);
+	}
+	String8 body;
+	switch (inst.type)
+	{
+		case ShaderInstructionType::VDivScaleF32:
+			body = String8(kDivScaleF32).ReplaceStr("<normalize1>", DivNormalizedMagnitude("1")).ReplaceStr("<normalize2>", DivNormalizedMagnitude("2"));
+			break;
+		case ShaderInstructionType::VDivFmasF32: body = kDivFmasF32; break;
+		case ShaderInstructionType::VDivFixupF32: body = kDivFixupF32; break;
+		default: return false;
+	}
+	String8 flag_store;
+	if (scale)
+	{
+		// Like a carry-out: an inactive lane writes 0 to the mask.
+		flag_store = String8("%dv_flag_out_<index> = OpSelect %uint %exec_lo_b_<index> %dv_flag_<index> %uint_0\n"
+		                     "OpStore %<flag> %dv_flag_out_<index>\n")
+		                 .ReplaceStr("<flag>", operand_variable_to_str(inst.dst2, 0).value);
+		if (inst.dst2.size == 2 && !spirv->NativeWave32())
+		{
+			flag_store += String8("OpStore %<flag_hi> %uint_0\n").ReplaceStr("<flag_hi>", operand_variable_to_str(inst.dst2, 1).value);
+		}
+	}
+	*dst_source += String8(R"(
+<loads>
+<body>
+        %exec_lo_u_<index> = OpLoad %uint %exec_lo
+        %exec_hi_u_<index> = OpLoad %uint %exec_hi ; unused
+        %exec_lo_b_<index> = OpINotEqual %bool %exec_lo_u_<index> %uint_0
+        %exec_keep_<index> = OpLoad %float %<dst>
+        %exec_val_<index> = OpSelect %float %exec_lo_b_<index> %t_<index> %exec_keep_<index>
+               OpStore %<dst> %exec_val_<index>
+<flag_store>
+)")
+	                   .ReplaceStr("<loads>", loads)
+	                   .ReplaceStr("<body>", body)
+	                   .ReplaceStr("<flag_store>", flag_store)
+	                   .ReplaceStr("<dst>", dst_value.value)
+	                   .ReplaceStr("<index>", index_str);
+	return true;
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_VDot2cF32F16_VdstVsrc0Vsrc1Vsrc2)
 {
 	const auto& inst = code.GetInstructions().At(index);
@@ -5860,7 +6068,8 @@ KYTY_RECOMPILER_FUNC(Recompile_V_XXX_U32_VdstSdst2Vsrc0Vsrc1)
 	if (dst2_value0.type != SpirvType::Uint) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: dst2_value0.type != SpirvType::Uint condition ignored (continuing)\n"); }
 
 	// A wave32 carry writes one word; the adjacent scalar word keeps its value.
-	const auto clear_high = spirv->NativeWave32()
+	const bool single_vcc_hi = inst.dst2.type == ShaderOperandType::VccHi && inst.dst2.size == 1;
+	const auto clear_high = single_vcc_hi || spirv->NativeWave32()
 	                            ? String8 {}
 	                            : String8("OpStore %<dst2_1> %uint_0").ReplaceStr("<dst2_1>", operand_variable_to_str(inst.dst2, 1).value);
 
@@ -6112,6 +6321,95 @@ KYTY_RECOMPILER_FUNC(Recompile_VMadU64U32_Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair)
 	                   .ReplaceStr("<carry_hi>", carry_hi.value)
 	                   .ReplaceStr("<index>", index_str);
 
+	return true;
+}
+
+// V_LSHLREV_B64 / V_LSHRREV_B64 / V_ASHRREV_I64: D.u64 = S1.u64 shifted by S0.u[5:0] (RDNA2 ISA), in 32-bit halves.
+// Bit 5 of the count moves a whole half; the cross-half term is zero for a count of 0 mod 32, which no 32-bit shift reaches.
+KYTY_RECOMPILER_FUNC(Recompile_VShiftB64_Vdst2Vsrc0Vsrc1Pair)
+{
+	const auto& inst = code.GetInstructions().At(index);
+	if (!operand_is_variable(inst.dst) || inst.dst.size != 2 || inst.src[1].size != 2)
+	{
+		return false;
+	}
+	const String8 index_str = String8::FromPrintf("%u", index);
+	const auto    dst_lo    = operand_variable_to_str(inst.dst, 0);
+	const auto    dst_hi    = operand_variable_to_str(inst.dst, 1);
+	const auto    c0        = spirv->GetConstantUint(0u);
+	const auto    c31       = spirv->GetConstantUint(31u);
+	const auto    c32       = spirv->GetConstantUint(32u);
+	if (dst_lo.type != SpirvType::Float || dst_hi.type != SpirvType::Float || c0 == "unknown_uint_constant" ||
+	    c31 == "unknown_uint_constant" || c32 == "unknown_uint_constant")
+	{
+		return false;
+	}
+	String8 load_count;
+	String8 load_lo;
+	String8 load_hi;
+	if (!operand_load_uint(spirv, inst.src[0], "tsh_c_<index>", index_str, &load_count) ||
+	    !operand_load_uint(spirv, inst.src[1], "tsh_lo_<index>", index_str, &load_lo, 0) ||
+	    !operand_load_uint(spirv, inst.src[1], "tsh_hi_<index>", index_str, &load_hi, 1))
+	{
+		return false;
+	}
+	static const char* prologue = R"(
+          <load_count>
+          <load_lo>
+          <load_hi>
+          %tsh_t_<index> = OpBitwiseAnd %uint %tsh_c_<index> %<c31>
+          %tsh_bigm_<index> = OpBitwiseAnd %uint %tsh_c_<index> %<c32>
+          %tsh_big_<index> = OpINotEqual %bool %tsh_bigm_<index> %<c0>
+          %tsh_zero_<index> = OpIEqual %bool %tsh_t_<index> %<c0>
+          %tsh_inv_<index> = OpISub %uint %<c32> %tsh_t_<index>
+          %tsh_invm_<index> = OpBitwiseAnd %uint %tsh_inv_<index> %<c31>
+)";
+	// Each body leaves %tsh_rlo_<index> and %tsh_rhi_<index>.
+	static const char* left = R"(
+          %tsh_ls_<index> = OpShiftLeftLogical %uint %tsh_lo_<index> %tsh_t_<index>
+          %tsh_hs_<index> = OpShiftLeftLogical %uint %tsh_hi_<index> %tsh_t_<index>
+          %tsh_x_<index> = OpShiftRightLogical %uint %tsh_lo_<index> %tsh_invm_<index>
+          %tsh_xz_<index> = OpSelect %uint %tsh_zero_<index> %<c0> %tsh_x_<index>
+          %tsh_hsm_<index> = OpBitwiseOr %uint %tsh_hs_<index> %tsh_xz_<index>
+          %tsh_rlo_<index> = OpSelect %uint %tsh_big_<index> %<c0> %tsh_ls_<index>
+          %tsh_rhi_<index> = OpSelect %uint %tsh_big_<index> %tsh_ls_<index> %tsh_hsm_<index>
+)";
+	static const char* right = R"(
+          %tsh_ls_<index> = OpShiftRightLogical %uint %tsh_lo_<index> %tsh_t_<index>
+          %tsh_hs_<index> = <hi_shift> %uint %tsh_hi_<index> %tsh_t_<index>
+          %tsh_x_<index> = OpShiftLeftLogical %uint %tsh_hi_<index> %tsh_invm_<index>
+          %tsh_xz_<index> = OpSelect %uint %tsh_zero_<index> %<c0> %tsh_x_<index>
+          %tsh_lsm_<index> = OpBitwiseOr %uint %tsh_ls_<index> %tsh_xz_<index>
+          %tsh_fill_<index> = <fill>
+          %tsh_rlo_<index> = OpSelect %uint %tsh_big_<index> %tsh_hs_<index> %tsh_lsm_<index>
+          %tsh_rhi_<index> = OpSelect %uint %tsh_big_<index> %tsh_fill_<index> %tsh_hs_<index>
+)";
+	static const char* store = R"(
+          %tsh_flo_<index> = OpBitcast %float %tsh_rlo_<index>
+          %tsh_fhi_<index> = OpBitcast %float %tsh_rhi_<index>
+          %tsh_exec_<index> = OpLoad %uint %exec_lo
+          %tsh_active_<index> = OpINotEqual %bool %tsh_exec_<index> %<c0>
+          %tsh_old_lo_<index> = OpLoad %float %<dst_lo>
+          %tsh_old_hi_<index> = OpLoad %float %<dst_hi>
+          %tsh_new_lo_<index> = OpSelect %float %tsh_active_<index> %tsh_flo_<index> %tsh_old_lo_<index>
+          %tsh_new_hi_<index> = OpSelect %float %tsh_active_<index> %tsh_fhi_<index> %tsh_old_hi_<index>
+          OpStore %<dst_lo> %tsh_new_lo_<index>
+          OpStore %<dst_hi> %tsh_new_hi_<index>
+)";
+	const bool arithmetic = inst.type == ShaderInstructionType::VAshrrevI64;
+	String8    body       = inst.type == ShaderInstructionType::VLshlrevB64 ? String8(left) : String8(right);
+	body = body.ReplaceStr("<hi_shift>", arithmetic ? "OpShiftRightArithmetic" : "OpShiftRightLogical")
+	           .ReplaceStr("<fill>", arithmetic ? "OpShiftRightArithmetic %uint %tsh_hi_<index> %<c31>" : "OpCopyObject %uint %<c0>");
+	*dst_source += (String8(prologue) + body + String8(store))
+	                   .ReplaceStr("<load_count>", load_count)
+	                   .ReplaceStr("<load_lo>", load_lo)
+	                   .ReplaceStr("<load_hi>", load_hi)
+	                   .ReplaceStr("<dst_lo>", dst_lo.value)
+	                   .ReplaceStr("<dst_hi>", dst_hi.value)
+	                   .ReplaceStr("<c0>", c0)
+	                   .ReplaceStr("<c31>", c31)
+	                   .ReplaceStr("<c32>", c32)
+	                   .ReplaceStr("<index>", index_str);
 	return true;
 }
 

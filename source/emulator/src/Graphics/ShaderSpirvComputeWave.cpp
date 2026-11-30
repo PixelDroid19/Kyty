@@ -1,5 +1,6 @@
 #include "ShaderSpirvInternal.h"
 #include "ShaderDeadVgprMask.h"
+#include "ShaderSpirvScJoin.h"
 #include "Emulator/Graphics/ShaderVertexExecFlow.h"
 
 #include "Emulator/Graphics/ShaderComputeWaveAnalysis.h"
@@ -186,6 +187,71 @@ const ShaderFragmentMaskFlow& Spirv::FragmentMaskFlow() const
 		m_fragment_mask_flow       = ShaderAnalyzeFragmentMaskFlow(m_code, m_ps_input_info->native_wave.guest_wave_size);
 	}
 	return m_fragment_mask_flow;
+}
+
+bool Spirv::ExitEdgeKeepsWaveAtBarriers(const ShaderInstruction& inst) const
+{
+	// Split-wave parts also meet at workgroup barriers wherever they exchange lanes.
+	return m_code.GetType() == ShaderType::Compute && m_cs_input_info != nullptr && ScJoinIsProgramExitEdge(m_code, inst) &&
+	       (UsesSplitComputeWave() || ScJoinExitPrecedesBarrier(m_code, inst));
+}
+
+bool Spirv::KeepsEndedWavesAtBarriers() const
+{
+	if (m_keeps_ended_waves < 0)
+	{
+		m_keeps_ended_waves = 0;
+		for (const auto& inst: m_code.GetInstructions())
+		{
+			if (ExitEdgeKeepsWaveAtBarriers(inst))
+			{
+				m_keeps_ended_waves = 1;
+				break;
+			}
+		}
+	}
+	return m_keeps_ended_waves != 0;
+}
+
+bool Spirv::EndedWaveLeavesLoop(uint32_t latch_pc) const
+{
+	// On the console an ended wave runs nothing more. Here it runs on with EXEC empty only to meet barriers,
+	// and a loop whose exit waits on values its masked vector work no longer produces would never end.
+	if (!KeepsEndedWavesAtBarriers())
+	{
+		return false;
+	}
+	uint32_t header_pc = latch_pc + 1;
+	for (const auto& inst: m_code.GetInstructions())
+	{
+		if (inst.pc == latch_pc)
+		{
+			header_pc = ShaderLabel(inst).GetDst();
+		}
+	}
+	EXIT_IF(header_pc > latch_pc);
+	for (const auto& inst: m_code.GetInstructions())
+	{
+		if (inst.pc >= header_pc && inst.pc <= latch_pc && inst.type == ShaderInstructionType::SBarrier)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+String8 Spirv::LoopHeaderBranch(const String8& merge, const String8& cont, const String8& body, uint32_t latch_pc) const
+{
+	String8 ended;
+	String8 branch = String8::FromPrintf("OpBranch %%%s\n", body.c_str());
+	if (EndedWaveLeavesLoop(latch_pc))
+	{
+		ended  = String8("%<body>_ended = OpLoad %uint %wave_ended\n%<body>_ended_b = OpINotEqual %bool %<body>_ended %uint_0\n")
+		            .ReplaceStr("<body>", body);
+		branch = String8::FromPrintf("OpBranchConditional %%%s_ended_b %%%s %%%s\n", body.c_str(), merge.c_str(), body.c_str());
+	}
+	return ended + String8::FromPrintf("OpLoopMerge %%%s %%%s None\n", merge.c_str(), cont.c_str()) + branch +
+	       String8::FromPrintf("%%%s = OpLabel\n", body.c_str());
 }
 
 bool Spirv::ExecFullAfter(uint32_t index) const

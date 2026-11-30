@@ -57,13 +57,14 @@ bool ShaderNativeWave32PhysicalLocal(const uint32_t (&guest_local)[3], uint32_t 
 	return true;
 }
 
-uint32_t ShaderSplitWavePartLanes(const ShaderComputeWaveCapabilities& capabilities, uint32_t vgprs) noexcept
+uint32_t ShaderSplitWavePartLanes(const ShaderComputeWaveCapabilities& capabilities, uint32_t lane_registers) noexcept
 {
 	if (capabilities.min_subgroup_size > kSplitNarrowLanes || capabilities.max_subgroup_size < kSplitNarrowLanes)
 	{
 		return kNativeSubgroupSize;
 	}
-	return capabilities.min_subgroup_size <= kSplitNarrowestLanes && vgprs > kSplitNarrowVgprs ? kSplitNarrowestLanes : kSplitNarrowLanes;
+	return capabilities.min_subgroup_size <= kSplitNarrowestLanes && lane_registers > kSplitNarrowVgprs ? kSplitNarrowestLanes
+	                                                                                                    : kSplitNarrowLanes;
 }
 
 ShaderComputeWaveLayoutStatus ShaderBuildSplitComputeWaveLayout(const ShaderComputeWaveRequest&      request,
@@ -102,7 +103,9 @@ ShaderComputeWaveLayoutStatus ShaderBuildSplitComputeWaveLayout(const ShaderComp
 	// A 16-lane part holds 64 dwords per lane on a host that goes down to 8 lanes, and the guest's registers
 	// plus the split's own state outgrow that: a measured wave32 program spilled 1,171 times there and 50 at 8.
 	const uint32_t wave32_lanes    = capabilities.min_subgroup_size <= kSplitNarrowestLanes ? kSplitNarrowestLanes : kSplitNarrowLanes;
-	const uint32_t part_lanes      = wave32 ? wave32_lanes : ShaderSplitWavePartLanes(capabilities, request.vgprs);
+	// Each lane of a wave64 part also holds the guest SGPRs: a 64-VGPR, 104-SGPR program spent 831 s in the
+	// Intel compiler at 16 lanes with 20,057 spills.
+	const uint32_t part_lanes = wave32 ? wave32_lanes : ShaderSplitWavePartLanes(capabilities, request.vgprs + request.sgprs);
 	if (!capabilities.size_control_enabled || !capabilities.full_subgroups_enabled || !capabilities.compute_required_size_supported ||
 	    !capabilities.compute_ballot_shuffle_supported || capabilities.min_subgroup_size > part_lanes ||
 	    capabilities.max_subgroup_size < part_lanes)

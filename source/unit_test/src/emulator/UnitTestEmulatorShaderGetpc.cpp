@@ -233,7 +233,7 @@ TEST(EmulatorShaderGetpc, NggBoundBufferUsesShiftedShaderRegister)
 // A typed load through a V# built from s_getpc reads guest bytes; its base
 // must never become a descriptor-array index. A V# that a mapped descriptor
 // S_LOAD writes keeps the bound lowering.
-static String8 GetpcTypedLoadSource(bool mapped_sload)
+static String8 GetpcTypedLoadSource(bool mapped_sload, uint8_t buffer_flags = 0)
 {
 	if (!Config::IsInitialized()) { Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance()); }
 	Config::SetNextGen(true);
@@ -254,7 +254,7 @@ static String8 GetpcTypedLoadSource(bool mapped_sload)
 	load.src[2].constant.u    = 0;
 	load.src_num              = 3;
 	load.buffer_idxen         = true;
-	load.buffer_flags         = 0;
+	load.buffer_flags         = buffer_flags;
 	load.mtbuf_format         = 22; // 32_FLOAT
 	load.mtbuf_format_is_gen5 = true;
 	load.mtbuf_components     = 1;
@@ -406,6 +406,20 @@ TEST(EmulatorShaderGetpc, RedefinedProgramTableDescriptorUsesTablePathOnly)
 		String8 error;
 		EXPECT_TRUE(ValidateNggBufferLoad(source, &binary, &error)) << error.c_str();
 	}
+}
+
+// DLC, like GLC, makes the load miss the per-CU caches and reread L2 (RDNA2 ISA 8.1.10): a spin on a status
+// word another workgroup stores must reread it every iteration.
+TEST(EmulatorShaderGetpc, CoherentGuestBufferLoadRereadsMemory)
+{
+	const auto source = GetpcTypedLoadSource(false, 0x08u);
+	EXPECT_NE(source.FindIndex("%gbl_1_g_d0 = OpLoad %uint %gbl_1_g_d0_ptr Volatile|Aligned 4"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("OpMemberDecorate %gda_coherent_uint 0 Coherent"), Core::STRING8_INVALID_INDEX);
+	EXPECT_EQ(GetpcTypedLoadSource(false).FindIndex("%gbl_1_g_d0_ptr Volatile"), Core::STRING8_INVALID_INDEX);
+	Vector<uint32_t> binary;
+	String8 error;
+	EXPECT_TRUE(ValidateNggBufferLoad(source, &binary, &error)) << error.c_str();
+	EXPECT_FALSE(binary.IsEmpty());
 }
 
 TEST(EmulatorShaderGetpc, MappedTypedBufferLoadKeepsBoundLowering)

@@ -8,6 +8,7 @@
 
 namespace Kyty::Libs::Graphics {
 
+
 // Branch / loop emission only. Multi-join ownership lives in ShaderSpirvScJoin.*
 
 // Only the structured path reaches these emitters, after GenerateSource built
@@ -162,6 +163,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBranch_Label)
 			merge_label = String8::FromPrintf("loop_merge_%04" PRIx32, inst.pc);
 		}
 
+		// A loop without an exit: a wave that ended leaves it only to end the program.
 		static const char* loop_text = R"(
                 OpBranch %<continue>
        %<continue> = OpLabel
@@ -175,7 +177,8 @@ KYTY_RECOMPILER_FUNC(Recompile_SBranch_Label)
 		        .ReplaceStr("<label>", label)
 		        .ReplaceStr("<unreachable_merge>",
 		                    has_exit ? ""
-		                             : String8::FromPrintf("%%%s = OpLabel\n                OpUnreachable", merge_label.c_str()));
+		                             : String8::FromPrintf("%%%s = OpLabel\n                %s", merge_label.c_str(),
+		                                                   spirv->EndedWaveLeavesLoop(inst.pc) ? "OpReturn" : "OpUnreachable"));
 		return true;
 	}
 
@@ -268,6 +271,30 @@ KYTY_RECOMPILER_FUNC(Recompile_SCbranch_XXX_Label)
 		                   .ReplaceStr("<merge>", merge_label)
 		                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
 		                   .ReplaceStr("<label>", label_str);
+
+		return true;
+	}
+
+	if (spirv->ExitEdgeKeepsWaveAtBarriers(inst))
+	{
+		// if (condition) { the wave ends: EXEC = 0 for the rest of the program }
+		static const char* text_wave_end = R"(
+        <param0>
+        <param1>
+               OpSelectionMerge %t230_<index> None
+               OpBranchConditional %cc_b_<index> %sc_end_<index> %t230_<index>
+        %sc_end_<index> = OpLabel
+               OpStore %wave_ended %uint_1
+               OpStore %exec_lo %uint_0
+               OpStore %exec_hi %uint_0
+               OpBranch %t230_<index>
+        %t230_<index> = OpLabel
+)";
+
+		*dst_source += String8(text_wave_end)
+		                   .ReplaceStr("<param0>", branch_param[0])
+		                   .ReplaceStr("<param1>", branch_param[1])
+		                   .ReplaceStr("<index>", String8::FromPrintf("%u", index));
 
 		return true;
 	}
@@ -426,6 +453,17 @@ KYTY_RECOMPILER_FUNC(Recompile_SCbranch_XXX_Label)
                OpBranchConditional %cc_b_<index> %<label> %t230_<index>
         %t230_<index> = OpLabel
 )";
+	// The same exit, also taken by a wave that ended and has no barrier left in this loop (EndedWaveLeavesLoop).
+	static const char* text_loop_exit_ended = R"(
+        <param0>
+        <param1>
+        %loop_ended_<index> = OpLoad %uint %wave_ended
+        %loop_ended_b_<index> = OpINotEqual %bool %loop_ended_<index> %uint_0
+        %loop_exit_b_<index> = OpLogicalOr %bool %cc_b_<index> %loop_ended_b_<index>
+               OpLoopMerge %<label> %loop_continue_<backedge> None
+               OpBranchConditional %loop_exit_b_<index> %<label> %t230_<index>
+        %t230_<index> = OpLabel
+)";
 	static const char* text_loop_selection = R"(
         <param0>
         <param1>
@@ -514,7 +552,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SCbranch_XXX_Label)
 	if (loop_backedge != 0)
 	{
 		// Guest label is the structured loop merge (not sc_join).
-		text      = text_loop_exit;
+		text      = spirv->EndedWaveLeavesLoop(loop_backedge) ? text_loop_exit_ended : text_loop_exit;
 		label_str = label.ToString();
 	}
 	if (structured_loop_exit)

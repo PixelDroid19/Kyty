@@ -1337,22 +1337,33 @@ String8 SpirvBindlessMaterializeLoad(const ShaderInstruction& inst, uint32_t ind
 
 	String8 out;
 	String8 off_id;
+	// Slots count from the heap's base (header word 2, or 3 for samplers): a draw may load through a
+	// window that starts inside a heap another window created.
+	const auto base_word = operand_variable_to_str(inst.src[0], 0);
+	const auto u_header  = spirv->GetConstantUint(load->sampler ? 3u : 2u);
+	out += String8::FromPrintf(
+	    "%%bl_ld_wb_%u = OpLoad %%uint %%%s\n"
+	    "%%bl_ld_hptr_%u = OpAccessChain %%_ptr_StorageBuffer_uint %%bindless_meta %%int_0 %%%s\n"
+	    "%%bl_ld_hb_%u = OpLoad %%uint %%bl_ld_hptr_%u\n"
+	    "%%bl_ld_wd_%u = OpISub %%uint %%bl_ld_wb_%u %%bl_ld_hb_%u\n",
+	    index, base_word.value.c_str(), index, u_header.c_str(), index, index, index, index, index);
 	if (operand_is_constant(inst.src[1]))
 	{
-		const uint32_t total = inst.src[1].constant.u + static_cast<uint32_t>(inst.smem_imm_offset);
-		const uint32_t slot  = (total & align_mask) == 0u ? (total >> shift) : 0xffffffffu;
-		const auto     u_sl  = spirv->GetConstantUint(slot);
-		out += String8::FromPrintf("               OpStore %%%s %%%s\n", var_name.c_str(), u_sl.c_str());
-		return out;
-	}
-	const auto off_var = operand_variable_to_str(inst.src[1]);
-	out += String8::FromPrintf("%%bl_ld_raw_%u = OpLoad %%uint %%%s\n", index, off_var.value.c_str());
-	off_id = String8::FromPrintf("%%bl_ld_raw_%u", index);
-	if (inst.smem_imm_offset != 0)
-	{
-		const auto u_imm = spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset));
-		out += String8::FromPrintf("%%bl_ld_off_%u = OpIAdd %%uint %s %%%s\n", index, off_id.c_str(), u_imm.c_str());
+		const auto u_total = spirv->GetConstantUint(inst.src[1].constant.u + static_cast<uint32_t>(inst.smem_imm_offset));
+		out += String8::FromPrintf("%%bl_ld_off_%u = OpIAdd %%uint %%bl_ld_wd_%u %%%s\n", index, index, u_total.c_str());
 		off_id = String8::FromPrintf("%%bl_ld_off_%u", index);
+	} else
+	{
+		const auto off_var = operand_variable_to_str(inst.src[1]);
+		out += String8::FromPrintf("%%bl_ld_raw_%u = OpLoad %%uint %%%s\n%%bl_ld_woff_%u = OpIAdd %%uint %%bl_ld_wd_%u %%bl_ld_raw_%u\n",
+		                           index, off_var.value.c_str(), index, index, index);
+		off_id = String8::FromPrintf("%%bl_ld_woff_%u", index);
+		if (inst.smem_imm_offset != 0)
+		{
+			const auto u_imm = spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset));
+			out += String8::FromPrintf("%%bl_ld_off_%u = OpIAdd %%uint %s %%%s\n", index, off_id.c_str(), u_imm.c_str());
+			off_id = String8::FromPrintf("%%bl_ld_off_%u", index);
+		}
 	}
 	out += String8::FromPrintf(
 	    "%%bl_ld_rem_%u = OpBitwiseAnd %%uint %s %%%s\n"

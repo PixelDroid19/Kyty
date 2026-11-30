@@ -329,6 +329,7 @@ String8 Spirv::SplitWaveTypes() const
 	                           lanes >= 32u ? 0xffffffffu : (1u << lanes) - 1u);
 }
 
+
 String8 Spirv::SplitWaveVariables() const
 {
 	if (!UsesSplitComputeWave())

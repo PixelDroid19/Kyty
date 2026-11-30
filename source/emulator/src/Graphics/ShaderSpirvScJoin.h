@@ -83,19 +83,21 @@ int ScJoinNestingDepth(const ShaderCode& code, uint32_t src, uint32_t join_pc, c
 void ScJoinOrderForEmission(const ShaderCode& code, uint32_t join_pc, const Vector<uint32_t>& sc_join_srcs,
                             Vector<uint32_t>* out_order);
 
-// A forward conditional in the taken arm of a diamond that jumps over the
-// diamond's join to the end of the join's straight-line head. The head is
-// reached from both arms, so no selection construct can own it: emission
-// reconverges the branch's arm at the join and runs the head only when the
-// branch was not taken, through a flag the branch sets.
+// A forward conditional whose target lies past the end (the join) of the
+// innermost forward region around it, such as a diamond's join or the end of
+// a skipped arm. The head between the join and the target is reached from
+// both sides of that region, so no selection construct can own the edge:
+// emission reconverges the branch's arm at the join and runs the head only
+// when the branch was not taken, through a flag the branch sets.
 struct ScJoinSkip
 {
 	uint32_t branch = 0; // the conditional
-	uint32_t join   = 0; // diamond join, first instruction of the head
+	uint32_t join   = 0; // end of the region the branch leaves, first instruction of the head
 	uint32_t target = 0; // branch target, first instruction after the head
 };
 
-// Every join skip of the program, in branch order.
+// Every join skip of the program, in branch order. A later skip sharing a
+// join or a target with an earlier one is nested inside it.
 const std::vector<ScJoinSkip>& ScJoinSkips(const ShaderCode& code);
 
 // True when a forward conditional is a structured loop exit (jumps past a
@@ -105,6 +107,9 @@ bool ScJoinIsLoopExitEdge(const ShaderCode& code, const ShaderInstruction& exit_
 // True when a forward conditional outside every loop targets S_ENDPGM. Such an
 // edge ends the wave and is emitted as a local early return, never as a join.
 bool ScJoinIsProgramExitEdge(const ShaderCode& code, const ShaderInstruction& inst);
+
+// True when an S_BARRIER follows the instruction in program order.
+bool ScJoinExitPrecedesBarrier(const ShaderCode& code, const ShaderInstruction& inst);
 
 // Guest label at a join PC that is the structured OpLoopMerge target (not an
 // sc_join). Used by WriteLabel to emit loop merges before selection sc_joins.

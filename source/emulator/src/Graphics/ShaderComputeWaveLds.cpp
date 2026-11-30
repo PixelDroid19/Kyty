@@ -185,6 +185,12 @@ bool ShaderLdsMemoryInstructionSupported(const ShaderInstruction& instruction)
 				default: return false;
 			}
 			break;
+		case ShaderInstructionType::DsReadI8: opcode = 0x39u; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
+		case ShaderInstructionType::DsReadU8: opcode = 0x3au; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
+		case ShaderInstructionType::DsReadI16: opcode = 0x3bu; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
+		case ShaderInstructionType::DsReadU16: opcode = 0x3cu; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
+		case ShaderInstructionType::DsWriteB8: opcode = 0x1eu; break;
+		case ShaderInstructionType::DsWriteB16: opcode = 0x1fu; break;
 		case ShaderInstructionType::DsRead2B32:
 		case ShaderInstructionType::DsRead2St64B32:
 			opcode = instruction.type == ShaderInstructionType::DsRead2B32 ? 0x37u : 0x38u;
@@ -239,6 +245,8 @@ bool ShaderLdsMemoryInstructionSupported(const ShaderInstruction& instruction)
 		case ShaderInstructionType::DsMaxI32: opcode = 0x06u; break;
 		case ShaderInstructionType::DsMinU32: opcode = 0x07u; break;
 		case ShaderInstructionType::DsMaxU32: opcode = 0x08u; break;
+		case ShaderInstructionType::DsMinF32: opcode = 0x12u; break;
+		case ShaderInstructionType::DsMaxF32: opcode = 0x13u; break;
 		case ShaderInstructionType::DsAndB32: opcode = 0x09u; break;
 		case ShaderInstructionType::DsOrB32: opcode = 0x0au; break;
 		case ShaderInstructionType::DsXorB32: opcode = 0x0bu; break;

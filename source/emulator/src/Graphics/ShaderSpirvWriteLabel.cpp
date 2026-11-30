@@ -204,22 +204,27 @@ void Spirv::WriteLabel(int index)
 	bool skip_branch_to_next = false;
 	int  labels_num          = 0;
 
-	// Join skips: the skipping arm reconverges before the join; the head they
-	// skip ends at the guard merge, which clears the flag for the next pass.
-	for (const auto& skip: ScJoinSkips(m_code))
+	// Join skips: the skipping arms reconverge before the join, then the heads
+	// they skip end at their guard merges, which clear the flags for the next
+	// pass. Both close innermost (latest branch) first.
+	const auto& join_skips = ScJoinSkips(m_code);
+	for (auto skip = join_skips.rbegin(); skip != join_skips.rend(); ++skip)
 	{
-		if (skip.join == inst.pc)
+		if (skip->join == inst.pc)
 		{
 			m_source += String8::FromPrintf("               OpBranch %%join_skip_arm_%04" PRIx32 "\n"
 			                                "       %%join_skip_arm_%04" PRIx32 " = OpLabel\n",
-			                                skip.branch, skip.branch);
+			                                skip->branch, skip->branch);
 		}
-		if (skip.target == inst.pc)
+	}
+	for (auto skip = join_skips.rbegin(); skip != join_skips.rend(); ++skip)
+	{
+		if (skip->target == inst.pc)
 		{
 			m_source += String8::FromPrintf("               OpBranch %%join_skip_guard_%04" PRIx32 "\n"
 			                                "       %%join_skip_guard_%04" PRIx32 " = OpLabel\n"
 			                                "               OpStore %%join_skip_%04" PRIx32 " %%false\n",
-			                                skip.branch, skip.branch, skip.branch);
+			                                skip->branch, skip->branch, skip->branch);
 		}
 	}
 
@@ -339,10 +344,8 @@ void Spirv::WriteLabel(int index)
 		{
 			if (g == 0)
 			{
-				m_source += String8::FromPrintf("OpLoopMerge %%%s %%loop_continue_%04" PRIx32 " None\n"
-				                                "OpBranch %%loop_body_%04" PRIx32 "\n"
-				                                "%%loop_body_%04" PRIx32 " = OpLabel\n",
-				                                loop.MergeName().c_str(), loop.latch, loop.latch, loop.latch);
+				m_source += LoopHeaderBranch(loop.MergeName(), String8::FromPrintf("loop_continue_%04" PRIx32, loop.latch),
+				                             String8::FromPrintf("loop_body_%04" PRIx32, loop.latch), loop.latch);
 			}
 			continue;
 		}
@@ -365,11 +368,7 @@ void Spirv::WriteLabel(int index)
 			const String8 continue_label = String8::FromPrintf("loop_continue_%04" PRIx32, label.GetSrc());
 			const String8 merge_label    = String8::FromPrintf("loop_merge_%04" PRIx32, label.GetSrc());
 			const String8 body_label     = String8::FromPrintf("loop_body_%04" PRIx32, label.GetSrc());
-			m_source += String8::FromPrintf("               OpLoopMerge %%%s %%%s None\n"
-			                                "               OpBranch %%%s\n"
-			                                "       %%%s = OpLabel\n",
-			                                merge_label.c_str(), continue_label.c_str(), body_label.c_str(),
-			                                body_label.c_str());
+			m_source += LoopHeaderBranch(merge_label, continue_label, body_label, label.GetSrc());
 		}
 
 		if (discard)

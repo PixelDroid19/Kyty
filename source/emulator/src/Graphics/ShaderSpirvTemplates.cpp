@@ -555,6 +555,57 @@ const char BUFFER_LOAD_UBYTE[] = R"(
                OpFunctionEnd
 )";
 
+// The halfword at an odd byte 3 continues in the next dword.
+const char BUFFER_LOAD_USHORT[] = R"(
+             ; void buffer_load_ushort(out uint p1, in int index, in int offset, in int stride, in int buffer_index)
+             ; {
+             ; 	int byte_addr = offset + index * stride;
+             ; 	int word_addr = byte_addr / 4;
+             ; 	uint byte_shift = uint(byte_addr & 3) * 8;
+             ; 	uint value = floatBitsToUint(buf[buffer_index].data[word_addr]) >> byte_shift;
+             ; 	if (byte_shift == 24) value |= floatBitsToUint(buf[buffer_index].data[word_addr + 1]) << 8;
+             ; 	p1 = value & 0xffff;
+             ; }
+%buffer_load_ushort = OpFunction %void None %function_buffer_load_store_ubyte
+         %buf_l_us_11 = OpFunctionParameter %_ptr_Function_uint
+         %buf_l_us_12 = OpFunctionParameter %_ptr_Function_int
+         %buf_l_us_13 = OpFunctionParameter %_ptr_Function_int
+         %buf_l_us_14 = OpFunctionParameter %_ptr_Function_int
+         %buf_l_us_15 = OpFunctionParameter %_ptr_Function_int
+         %buf_l_us_17 = OpLabel
+         %buf_l_us_43 = OpLoad %int %buf_l_us_12
+         %buf_l_us_44 = OpLoad %int %buf_l_us_13
+         %buf_l_us_45 = OpLoad %int %buf_l_us_14
+         %buf_l_us_46 = OpIMul %int %buf_l_us_43 %buf_l_us_45
+         %buf_l_us_47 = OpIAdd %int %buf_l_us_44 %buf_l_us_46
+         %buf_l_us_49 = OpSDiv %int %buf_l_us_47 %int_4
+         %buf_l_us_50 = OpBitcast %uint %buf_l_us_47
+         %buf_l_us_51 = OpBitwiseAnd %uint %buf_l_us_50 %uint_3
+         %buf_l_us_52 = OpShiftLeftLogical %uint %buf_l_us_51 %uint_3
+         %buf_l_us_57 = OpLoad %int %buf_l_us_15
+         %buf_l_us_62 = OpAccessChain %_ptr_StorageBuffer_float %buf %buf_l_us_57 %int_0 %buf_l_us_49
+         %buf_l_us_63 = OpLoad %float %buf_l_us_62
+         %buf_l_us_64 = OpBitcast %uint %buf_l_us_63
+         %buf_l_us_65 = OpShiftRightLogical %uint %buf_l_us_64 %buf_l_us_52
+         %buf_l_us_70 = OpIEqual %bool %buf_l_us_52 %uint_24
+               OpSelectionMerge %buf_l_us_merge None
+               OpBranchConditional %buf_l_us_70 %buf_l_us_cross %buf_l_us_merge
+      %buf_l_us_cross = OpLabel
+         %buf_l_us_71 = OpIAdd %int %buf_l_us_49 %int_1
+         %buf_l_us_72 = OpAccessChain %_ptr_StorageBuffer_float %buf %buf_l_us_57 %int_0 %buf_l_us_71
+         %buf_l_us_73 = OpLoad %float %buf_l_us_72
+         %buf_l_us_74 = OpBitcast %uint %buf_l_us_73
+         %buf_l_us_75 = OpShiftLeftLogical %uint %buf_l_us_74 %uint_8
+         %buf_l_us_76 = OpBitwiseOr %uint %buf_l_us_65 %buf_l_us_75
+               OpBranch %buf_l_us_merge
+      %buf_l_us_merge = OpLabel
+         %buf_l_us_77 = OpPhi %uint %buf_l_us_65 %buf_l_us_17 %buf_l_us_76 %buf_l_us_cross
+         %buf_l_us_66 = OpBitwiseAnd %uint %buf_l_us_77 %uint_0x0000ffff
+               OpStore %buf_l_us_11 %buf_l_us_66
+               OpReturn
+               OpFunctionEnd
+)";
+
 // GFX10 buffer descriptors can swizzle the (index * stride + offset) part of
 // an address and optionally add the current 6-bit wave lane to index. Keep
 // S_OFFSET as a separate input: the hardware adds it after either the linear

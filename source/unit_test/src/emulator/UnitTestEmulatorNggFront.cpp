@@ -1803,6 +1803,16 @@ TEST(EmulatorNggFront, AWaveMaximumOfPositiveValuesStoredByAtomicIsLaneLocal)
 		input.bind.push_constant_size                = 16;
 		input.bind.storage_buffers.buffers_num       = 1;  // the atomic's target
 		input.bind.storage_buffers.start_register[0] = -1; // no user-SGPR home: the body writes its resource
+		// The binding of a V# the body writes: its registers take the resource's metadata at the atomic.
+		input.bind.storage_buffers.dynamic_sload[0] = true;
+		for (const auto& inst: code.GetInstructions())
+		{
+			if (inst.type == ShaderInstructionType::BufferAtomicUmax)
+			{
+				input.bind.assembled_descriptors.Add({inst.pc, inst.src[1].register_id, 0});
+			}
+		}
+		Check(input.bind.assembled_descriptors.Size() == 1, "one atomic consumes the assembled V#");
 		const auto stages = Stages(kNggPassthroughStages);
 		const ShaderNggFrontVerdict verdict;
 		Check(!ShaderApplyNggFrontProof(&input.native_wave, code, &stages, verdict) &&

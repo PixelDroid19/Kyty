@@ -8,6 +8,7 @@
 
 #include "ShaderDebugInternal.h"
 
+#include <array>
 #include <bitset>
 #include <cstdint>
 #include <map>
@@ -128,7 +129,8 @@ struct ShaderInstructionIndices
 [[nodiscard]] ShaderInstructionIndices ShaderIndexInstructions(const ShaderCode& code);
 
 // An image read whose S# SGPRs hold the same constant words on every path to
-// it (an inline sampler the program assembles with scalar moves).
+// it (an inline sampler the program assembles with scalar moves). Word 3 may
+// vary in bits the sampler decode does not read (a shifted quad mask).
 struct ShaderConstantSamplerRead
 {
 	uint32_t              instruction = 0;
@@ -255,6 +257,8 @@ struct ShaderDescriptorBlock
 	ShaderInstruction     load;
 	int                   first_dword = 0;
 	ShaderDynamicSLoadUse use;
+	// Other words of the load are read-only V#s read at run time, so the load stays a guest read.
+	bool                  guest_load = false;
 };
 
 // Pre-partitioned SRT pointer-table load with at least one bound descriptor block.
@@ -291,6 +295,32 @@ struct ShaderSplitPointerTexture
 	std::vector<ShaderSplitPointerTexturePiece> pieces;
 };
 [[nodiscard]] std::vector<ShaderSplitPointerTexture> ShaderFindSplitPointerTextures(const ShaderCode& code);
+
+// Written MUBUF/MTBUF consumers of one V# the program composes on every CFG
+// path: each word is a word an S_LOAD reads at a constant offset through one
+// 64-bit pointer pair, a constant, or an S_MOV_B32 copy of another SGPR, under
+// constant S_BITSET0/1 operations. The binding accepts a copy only when the
+// copied SGPR holds a user-data word there. Word 0 is the first word of a load
+// narrower than a V#, which the binding rewrites into the descriptor slot, and
+// no other instruction reads a word those definitions leave.
+struct ShaderComposedPointerBuffer
+{
+	uint32_t                word0_load       = 0;
+	// The V# register: word 0's write is a copy or an inner load dword when it differs from that write's dst.
+	int                     base_register    = 0;
+	uint32_t                last_consumer_pc = 0;
+	int                     pointer_register = 0;
+	std::array<int, 4>      table_dw {};
+	// Table dword an S_ADD adds to the word's table dword, or -1.
+	std::array<int, 4>      addend_dw {-1, -1, -1, -1};
+	std::array<uint32_t, 4> constant {};
+	std::array<uint32_t, 4> and_mask {};
+	std::array<uint32_t, 4> or_mask {};
+	// Instruction index of the S_MOV_B32 a word copies, or UINT32_MAX.
+	std::array<uint32_t, 4> entry_copy {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+	std::vector<uint32_t>   loads;
+};
+[[nodiscard]] std::vector<ShaderComposedPointerBuffer> ShaderFindComposedPointerBuffers(const ShaderCode& code);
 
 // Code-only eligibility hints for storage-image tile-coverage proofs, computed once per compute program.
 struct ShaderComputeTileCoverageHints
@@ -342,11 +372,14 @@ public:
 	[[nodiscard]] const std::vector<ShaderHeapDescriptorRead>&  HeapDescriptorReads(const ShaderCode& code) const;
 	[[nodiscard]] const std::vector<ShaderPointerTableLoadEntry>& PointerTableLoads(const ShaderCode& code) const;
 	[[nodiscard]] const std::vector<ShaderSplitPointerTexture>&   SplitPointerTextures(const ShaderCode& code) const;
+	[[nodiscard]] const std::vector<ShaderComposedPointerBuffer>& ComposedPointerBuffers(const ShaderCode& code) const;
 	// Descriptor blocks of the pointer-table load at index; empty when a part
 	// of it has no consumer it alone defines.
 	[[nodiscard]] const std::vector<ShaderDescriptorBlock>& TableLoadBlocks(const ShaderCode& code, uint32_t index) const;
 	// One write of the SGPR reaches the instruction at index on every path.
 	[[nodiscard]] bool SgprWrittenOnEveryPath(const ShaderCode& code, uint32_t index, int reg) const;
+	// That write's instruction index, or UINT32_MAX.
+	[[nodiscard]] uint32_t UniqueSgprWrite(const ShaderCode& code, uint32_t index, int reg) const;
 	[[nodiscard]] ShaderDynamicSLoadSpan DynamicSLoadScalarSpan(const ShaderCode& code, const ShaderDynamicSLoadMapping& mapping) const;
 	// Copy-flow reads for the binding layout of `bind` (ShaderImageCopyLayout).
 	[[nodiscard]] std::shared_ptr<const std::vector<ShaderImageCopyRead>> ImageCopyReads(const ShaderCode& code,
@@ -378,9 +411,11 @@ private:
 	mutable std::vector<ShaderPointerTableLoadEntry>                m_pointer_table_loads;
 	mutable std::once_flag                                          m_split_pointer_textures_once;
 	mutable std::vector<ShaderSplitPointerTexture>                  m_split_pointer_textures;
+	mutable std::once_flag                                          m_composed_pointer_buffers_once;
+	mutable std::vector<ShaderComposedPointerBuffer>                m_composed_pointer_buffers;
 	mutable std::shared_ptr<const ShaderControlFlowGraph>           m_cfg;
 	mutable std::map<uint32_t, std::vector<ShaderDescriptorBlock>>  m_table_load_blocks;
-	mutable std::map<std::pair<uint32_t, int>, bool>                m_written_on_every_path;
+	mutable std::map<std::pair<uint32_t, int>, uint32_t>            m_unique_sgpr_write;
 	// Keyed by load PC, last consumer PC, destination register and dword count.
 	mutable std::map<std::tuple<uint32_t, uint32_t, int, int>, ShaderDynamicSLoadSpan> m_dynamic_sload_spans;
 	struct LayoutHash
@@ -457,8 +492,9 @@ void ShaderCollectNestedCopiedBufferDescriptors(const ShaderCode& code, ShaderBi
                                                 uint16_t srt_size_dw, int user_data_register_base, const ShaderScalarFlow& scalar_flow,
                                                 const ShaderCodeResourceMemo* memo);
 void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResources* bind, const HW::UserSgprInfo& user_sgpr,
-                                        ShaderParsedUsage* info, uint16_t srt_size_dw, int user_data_register_base,
-                                        const ShaderScalarFlow& scalar_flow, const ShaderCodeResourceMemo* memo);
+                                        int user_sgpr_num, ShaderParsedUsage* info, uint16_t srt_size_dw, int user_data_register_base,
+                                        const ShaderScalarFlow& scalar_flow, const ShaderCodeResourceMemo* memo,
+                                        bool images_only = false);
 // Binds each S# the shader assembles from constants right before its image read.
 void ShaderCollectConstantSamplers(const ShaderCode& code, ShaderBindResources* bind, ShaderParsedUsage* info,
                                    int user_data_register_base, const ShaderCodeResourceMemo* memo);

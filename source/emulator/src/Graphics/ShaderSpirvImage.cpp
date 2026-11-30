@@ -862,9 +862,16 @@ ShaderStorageImagePlan ShaderPlanStorageImages(const ShaderCode& code, const Sha
 	for (uint32_t index = 0; index < code.GetInstructions().Size(); ++index)
 	{
 		const auto& inst = code.GetInstructions().At(index);
-		if (ShaderIsImageAtomic(inst.type) && !ShaderImageAtomicResourceSupported(code, index, *bind))
+		if (ShaderIsImageAtomic(inst.type) && !ShaderImageWriteTargetsZeroResource(*bind, inst) &&
+		    !ShaderImageAtomicResourceSupported(code, index, *bind))
 		{
-			return reject("image atomic requires a proven 1D or 2D R32_UINT writable descriptor", -1, 0u, inst.pc);
+			const int descriptor = ShaderFindImageStorageTextureDescriptor(code, index, *bind, 0);
+			if (descriptor < 0)
+			{
+				return reject("image atomic has no proven writable descriptor", -1, 0u, inst.pc);
+			}
+			return reject("image atomic requires a 1D or 2D R32_UINT image", descriptor,
+			              static_cast<uint16_t>(bind->textures2D.desc[descriptor].texture.Format()), inst.pc);
 		}
 		if (inst.type == ShaderInstructionType::ImageStoreMip && (has_array || has_volume))
 		{
@@ -897,8 +904,10 @@ static ShaderStorageImagePlan RequireStorageImagePlan(const ShaderCode& code, co
 	const auto plan = ShaderPlanStorageImages(code, bind);
 	if (!plan.supported)
 	{
-		EXIT("unsupported storage image declaration: descriptor=%d format=%u pc=0x%08" PRIx32 " reason=%s\n",
-		     plan.descriptor_index, plan.guest_format, plan.instruction_pc, plan.reason);
+		const uint32_t type = plan.descriptor_index >= 0 && bind != nullptr ? bind->textures2D.desc[plan.descriptor_index].texture.Type() : 0u;
+		EXIT("unsupported storage image declaration: shader=0x%08" PRIx32 " descriptor=%d format=%u type=%u pc=0x%08" PRIx32
+		     " reason=%s\n",
+		     code.GetCrc32(), plan.descriptor_index, plan.guest_format, type, plan.instruction_pc, plan.reason);
 	}
 	return plan;
 }

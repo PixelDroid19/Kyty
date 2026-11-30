@@ -160,9 +160,28 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
 %tbfe_remaining_<index> = OpISub %uint %uint_32 %to_<index>
 %tbfe_count_<index> = OpExtInst %uint %GLSL_std_450 UMin %ts_<index> %tbfe_remaining_<index>
 )";
+
+// Part k of a SAD: %sd<k> = |src0[offset +: width] - src1[offset +: width]|, the src1 part kept in %sb<k>.
+#define KYTY_SAD_PART(k, offset, width)                                                                     \
+	"%sa" #k "_<index> = OpBitFieldUExtract %uint %t0_<index> %uint_" #offset " %uint_" #width "\n"          \
+	"%sb" #k "_<index> = OpBitFieldUExtract %uint %t1_<index> %uint_" #offset " %uint_" #width "\n"          \
+	"%sd" #k "_<index> = OpFunctionCall %uint %abs_diff %sa" #k "_<index> %sb" #k "_<index>\n"
+// %sm<k> = %sd<k>, or 0 when the src1 byte is zero (v_msad_u8).
+#define KYTY_SAD_MASK(k)                                                                                    \
+	"%sz" #k "_<index> = OpIEqual %bool %sb" #k "_<index> %uint_0\n"                                       \
+	"%sm" #k "_<index> = OpSelect %uint %sz" #k "_<index> %uint_0 %sd" #k "_<index>\n"
+// %ss = sum of the four parts %<d>0..%<d>3.
+#define KYTY_SAD_SUM4(d)                                                                                    \
+	"%ss01_<index> = OpIAdd %uint %" d "0_<index> %" d "1_<index>\n"                                       \
+	"%ss23_<index> = OpIAdd %uint %" d "2_<index> %" d "3_<index>\n"                                       \
+	"%ss_<index> = OpIAdd %uint %ss01_<index> %ss23_<index>"
+
 	static const RecompilerFunc g_recomp_func[] = {
 	    // clang-format off
     {Recompile_BufferLoadUbyte_Vdata1VaddrSvSoffsIdxen,  ShaderInstructionType::BufferLoadUbyte,     ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
+    {Recompile_BufferLoadUbyte_Vdata1VaddrSvSoffsIdxen,  ShaderInstructionType::BufferLoadSbyte,     ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
+    {Recompile_BufferLoadUshort_Vdata1VaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadUshort,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
+    {Recompile_BufferLoadUshort_Vdata1VaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadSshort,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferLoadDword,                             ShaderInstructionType::BufferLoadDword,      ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferLoadDword,                             ShaderInstructionType::BufferLoadDword,      ShaderInstructionFormat::Vdata1Vaddr2SvSoffsOffenIdxen, {""}},
     {Recompile_BufferLoadDwordx2_Vdata2VaddrSvSoffsIdxen,   ShaderInstructionType::BufferLoadDwordx2,    ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,        {""}},
@@ -180,10 +199,14 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_GlobalLoadD16Hi,                             ShaderInstructionType::GlobalLoadUbyteD16Hi, ShaderInstructionFormat::VdataVaddrSaddr2, {""}},
     {Recompile_GlobalLoadD16Hi,                             ShaderInstructionType::GlobalLoadSbyteD16Hi, ShaderInstructionFormat::VdataVaddr2Off, {""}},
     {Recompile_GlobalLoadD16Hi,                             ShaderInstructionType::GlobalLoadSbyteD16Hi, ShaderInstructionFormat::VdataVaddrSaddr2, {""}},
+    {Recompile_ScratchLoadDword,                            ShaderInstructionType::ScratchLoadDword, ShaderInstructionFormat::VdataVaddrOff, {""}},
+    {Recompile_FlatStoreDword,                              ShaderInstructionType::FlatStoreDword, ShaderInstructionFormat::Vaddr2VdataOff, {""}},
 	{Recompile_BufferAtomicAdd_Vdata1VaddrSvSoffsIdxen,     ShaderInstructionType::BufferAtomicAdd,     ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicSub,     ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicISub"}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicSmin,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicSMin"}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicUmin,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicUMin"}},
+    {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicFmin,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpFOrdLessThan"}},
+    {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicFmax,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpFOrdGreaterThan"}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicSmax,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicSMax"}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicUmax,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicUMax"}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicAnd,     ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicAnd"}},
@@ -191,10 +214,29 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicXor,     ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicXor"}},
     {Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferAtomicSwap,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {"OpAtomicExchange"}},
     {Recompile_BufferAtomicCmpswap_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicCmpswap, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,        {""}},
+    {Recompile_BufferAtomicBitwiseX2_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicAndX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,      {"OpAtomicAnd"}},
+    {Recompile_BufferAtomicBitwiseX2_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicOrX2,  ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,      {"OpAtomicOr"}},
+    {Recompile_BufferAtomicBitwiseX2_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicXorX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,      {"OpAtomicXor"}},
+    {Recompile_BufferAtomic64_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicSwapX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {"OpAtomicExchange"}},
+    {Recompile_BufferAtomic64_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicAddX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {"OpAtomicIAdd"}},
+    {Recompile_BufferAtomic64_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicSubX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {"OpAtomicISub"}},
+    {Recompile_BufferAtomic64_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicSminX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {"OpAtomicSMin"}},
+    {Recompile_BufferAtomic64_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicUminX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {"OpAtomicUMin"}},
+    {Recompile_BufferAtomic64_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicSmaxX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {"OpAtomicSMax"}},
+    {Recompile_BufferAtomic64_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferAtomicUmaxX2, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {"OpAtomicUMax"}},
     {Recompile_BufferLoadFormatX_Vdata1VaddrSvSoffsIdxen,   ShaderInstructionType::BufferLoadFormatX,    ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferLoadFormatXy_Vdata2VaddrSvSoffsIdxen,  ShaderInstructionType::BufferLoadFormatXy,   ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferLoadFormatXyz_Vdata3VaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadFormatXyz,  ShaderInstructionFormat::Vdata3VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferLoadFormatXyzw_Vdata4VaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadFormatXyzw, ShaderInstructionFormat::Vdata4VaddrSvSoffsIdxen,        {""}},
+    {Recompile_BufferLoadFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadFormatD16X, ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferLoadFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadFormatD16HiX, ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferLoadFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadFormatD16Xy, ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferLoadFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadFormatD16Xyz, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferLoadFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferLoadFormatD16Xyzw, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferStoreByte_Vdata1VaddrSvSoffsIdxen,     ShaderInstructionType::BufferStoreByte, ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferStoreByte_Vdata1VaddrSvSoffsIdxen,     ShaderInstructionType::BufferStoreByte, ShaderInstructionFormat::Vdata1VaddrSvSoffsOffen, {""}},
+    {Recompile_BufferStoreByte_Vdata1VaddrSvSoffsIdxen,     ShaderInstructionType::BufferStoreShort, ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferStoreByte_Vdata1VaddrSvSoffsIdxen,     ShaderInstructionType::BufferStoreShort, ShaderInstructionFormat::Vdata1VaddrSvSoffsOffen, {""}},
     {Recompile_BufferStoreDword_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferStoreDword,     ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferStoreDword_Vdata1VaddrSvSoffsIdxen,    ShaderInstructionType::BufferStoreDword,     ShaderInstructionFormat::Vdata1VaddrSvSoffsOffen,        {""}},
     {Recompile_BufferStoreDwordx2_Vdata2VaddrSvSoffsIdxen,  ShaderInstructionType::BufferStoreDwordx2,   ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,        {""}},
@@ -203,6 +245,11 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_BufferStoreFormatX_Vdata1VaddrSvSoffsIdxen,  ShaderInstructionType::BufferStoreFormatX,   ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferStoreFormatXy_Vdata2VaddrSvSoffsIdxen, ShaderInstructionType::BufferStoreFormatXy,  ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,        {""}},
     {Recompile_BufferStoreFormatXyzw_Vdata4VaddrSvSoffsIdxen, ShaderInstructionType::BufferStoreFormatXyzw, ShaderInstructionFormat::Vdata4VaddrSvSoffsIdxen,      {""}},
+    {Recompile_BufferStoreFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferStoreFormatD16X, ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferStoreFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferStoreFormatD16HiX, ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferStoreFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferStoreFormatD16Xy, ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferStoreFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferStoreFormatD16Xyz, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {""}},
+    {Recompile_BufferStoreFormatD16_VdataVaddrSvSoffsIdxen, ShaderInstructionType::BufferStoreFormatD16Xyzw, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen, {""}},
 
     {Recompile_Fetch,                                       ShaderInstructionType::FetchX,               ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen,        {""}},
     {Recompile_Fetch,                                       ShaderInstructionType::FetchXy,              ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen,        {""}},
@@ -219,12 +266,20 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_DsAtomic_XXX_VaddrVdataOffset,              ShaderInstructionType::DsSubU32,            ShaderInstructionFormat::VaddrVdataOffset,               {"OpAtomicISub"}},
     {Recompile_DsAtomic_XXX_VaddrVdataOffset,              ShaderInstructionType::DsMinU32,            ShaderInstructionFormat::VaddrVdataOffset,               {"OpAtomicUMin"}},
     {Recompile_DsAtomic_XXX_VaddrVdataOffset,              ShaderInstructionType::DsMaxU32,            ShaderInstructionFormat::VaddrVdataOffset,               {"OpAtomicUMax"}},
+    {Recompile_DsAtomicFloat_VaddrVdataOffset,              ShaderInstructionType::DsMinF32,            ShaderInstructionFormat::VaddrVdataOffset,               {"NMin"}},
+    {Recompile_DsAtomicFloat_VaddrVdataOffset,              ShaderInstructionType::DsMaxF32,            ShaderInstructionFormat::VaddrVdataOffset,               {"NMax"}},
     {Recompile_DsAtomic_XXX_VaddrVdataOffset,              ShaderInstructionType::DsMinI32,            ShaderInstructionFormat::VaddrVdataOffset,               {"OpAtomicSMin"}},
     {Recompile_DsAtomic_XXX_VaddrVdataOffset,              ShaderInstructionType::DsMaxI32,            ShaderInstructionFormat::VaddrVdataOffset,               {"OpAtomicSMax"}},
     {Recompile_DsAtomic_XXX_VaddrVdataOffset,              ShaderInstructionType::DsAndB32,            ShaderInstructionFormat::VaddrVdataOffset,               {"OpAtomicAnd"}},
     {Recompile_DsAtomic_XXX_VaddrVdataOffset,              ShaderInstructionType::DsOrB32,             ShaderInstructionFormat::VaddrVdataOffset,               {"OpAtomicOr"}},
     {Recompile_DsAtomic_XXX_VaddrVdataOffset,              ShaderInstructionType::DsXorB32,            ShaderInstructionFormat::VaddrVdataOffset,               {"OpAtomicXor"}},
 	{Recompile_DsReadB32_VdstVaddrOffset,                  ShaderInstructionType::DsReadB32,           ShaderInstructionFormat::VdstVaddrOffset,                {""}},
+	{Recompile_DsReadNarrow_VdstVaddrOffset,               ShaderInstructionType::DsReadI8, ShaderInstructionFormat::VdstVaddrOffset, {""}},
+	{Recompile_DsReadNarrow_VdstVaddrOffset,               ShaderInstructionType::DsReadU8, ShaderInstructionFormat::VdstVaddrOffset, {""}},
+	{Recompile_DsReadNarrow_VdstVaddrOffset,               ShaderInstructionType::DsReadI16, ShaderInstructionFormat::VdstVaddrOffset, {""}},
+	{Recompile_DsReadNarrow_VdstVaddrOffset,               ShaderInstructionType::DsReadU16, ShaderInstructionFormat::VdstVaddrOffset, {""}},
+	{Recompile_DsWriteNarrow_VaddrVdataOffset,             ShaderInstructionType::DsWriteB8, ShaderInstructionFormat::VaddrVdataOffset, {""}},
+	{Recompile_DsWriteNarrow_VaddrVdataOffset,             ShaderInstructionType::DsWriteB16, ShaderInstructionFormat::VaddrVdataOffset, {""}},
     {Recompile_DsBpermuteB32_VdstVsrc0Vsrc1,          ShaderInstructionType::DsBpermuteB32,       ShaderInstructionFormat::SVdstSVsrc0SVsrc1,             {""}},
     {Recompile_DsSwizzleB32_VdstVsrc0,                ShaderInstructionType::DsSwizzleB32,        ShaderInstructionFormat::SVdstSVsrc0,                   {""}},
     {Recompile_DsWriteB32_VaddrVdataOffset,                ShaderInstructionType::DsWriteB32,          ShaderInstructionFormat::VaddrVdataOffset,                {""}},
@@ -436,6 +491,8 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_S_Bfe_U64_Sdst2Ssrc02Ssrc1,  ShaderInstructionType::SBfeU64,     ShaderInstructionFormat::Sdst2Ssrc02Ssrc1,  {"", ""} , SccCheck::NonZero},
     {Recompile_S_Bfe_I64_Sdst2Ssrc02Ssrc1,  ShaderInstructionType::SBfeI64,     ShaderInstructionFormat::Sdst2Ssrc02Ssrc1,  {"", ""} , SccCheck::NonZero},
     {Recompile_S_Bfm_B64_Sdst2Ssrc0Ssrc1,   ShaderInstructionType::SBfmB64,     ShaderInstructionFormat::SmaskVsrc0Vsrc1, {"", ""}, SccCheck::None},
+    {Recompile_S_Bitreplicate_B64_B32_Sdst2Ssrc0, ShaderInstructionType::SBitreplicateB64B32, ShaderInstructionFormat::Sdst2Ssrc0, {""}, SccCheck::None},
+    {Recompile_S_Quadmask_B64_Sdst2Ssrc02, ShaderInstructionType::SQuadmaskB64, ShaderInstructionFormat::Sdst2Ssrc02, {""}, SccCheck::NonZero},
     {Recompile_S_Lshl_B64_Sdst2Ssrc02Ssrc1, ShaderInstructionType::SLshlB64,    ShaderInstructionFormat::Sdst2Ssrc02Ssrc1,  {"", ""} , SccCheck::NonZero},
     {Recompile_S_Lshr_B64_Sdst2Ssrc02Ssrc1, ShaderInstructionType::SLshrB64,    ShaderInstructionFormat::Sdst2Ssrc02Ssrc1,  {"", ""} , SccCheck::NonZero},
     {Recompile_SAshrI64_Sdst2Ssrc02Ssrc1,   ShaderInstructionType::SAshrI64,     ShaderInstructionFormat::Sdst2Ssrc02Ssrc1,  {"", ""}},
@@ -696,6 +753,9 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_V_XXX_U32_VdstSdst2Vsrc0Vsrc1Ssrc2, ShaderInstructionType::VSubrevCoCiU32, ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2, {""}},
     {Recompile_V_XXX_U32_VdstSdst2Vsrc0Vsrc1Ssrc2, ShaderInstructionType::VSubCoCiU32, ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2, {""}},
     {Recompile_VMadU64U32_Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair, ShaderInstructionType::VMadU64U32, ShaderInstructionFormat::Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair, {""}},
+    {Recompile_VShiftB64_Vdst2Vsrc0Vsrc1Pair, ShaderInstructionType::VLshlrevB64, ShaderInstructionFormat::Vdst2Vsrc0Vsrc1Pair, {""}},
+    {Recompile_VShiftB64_Vdst2Vsrc0Vsrc1Pair, ShaderInstructionType::VLshrrevB64, ShaderInstructionFormat::Vdst2Vsrc0Vsrc1Pair, {""}},
+    {Recompile_VShiftB64_Vdst2Vsrc0Vsrc1Pair, ShaderInstructionType::VAshrrevI64, ShaderInstructionFormat::Vdst2Vsrc0Vsrc1Pair, {""}},
 
     {Recompile_VCmp_XXX_F32_SmaskVsrc0Vsrc1,  ShaderInstructionType::VCmpEqF32,    ShaderInstructionFormat::SmaskVsrc0Vsrc1,      {"OpFOrdEqual"}},
     {Recompile_VCmp_XXX_F32_SmaskVsrc0Vsrc1,  ShaderInstructionType::VCmpFF32,     ShaderInstructionFormat::SmaskVsrc0Vsrc1,      {"OpIEqual %bool %uint_0 %uint_1 ; "}},
@@ -898,6 +958,9 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_VInterpP2F32_VdstVsrcAttrChan,      ShaderInstructionType::VInterpP2F32, ShaderInstructionFormat::VdstVsrcAttrChan,     {""}},
 
     {Recompile_V_XXX_F32_VdstVsrc0Vsrc1Vsrc2,  ShaderInstructionType::VMadF32,    ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2,  {"%t_<index> = OpExtInst %float %GLSL_std_450 Fma %t0_<index> %t1_<index> %t2_<index>"}},
+    {Recompile_VDiv_F32_VdstVsrc0Vsrc1Vsrc2, ShaderInstructionType::VDivScaleF32, ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Vsrc2, {""}},
+    {Recompile_VDiv_F32_VdstVsrc0Vsrc1Vsrc2, ShaderInstructionType::VDivFmasF32, ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2, {""}},
+    {Recompile_VDiv_F32_VdstVsrc0Vsrc1Vsrc2, ShaderInstructionType::VDivFixupF32, ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2, {""}},
     {Recompile_V_XXX_F32_VdstVsrc0Vsrc1Vsrc2,  ShaderInstructionType::VFmaF32,    ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2,  {"%t_<index> = OpExtInst %float %GLSL_std_450 Fma %t0_<index> %t1_<index> %t2_<index>"}},
     {Recompile_VFmaMixF32, ShaderInstructionType::VFmaMixF32, ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2, {}},
     {Recompile_VFmaMixLoF16, ShaderInstructionType::VFmaMixLoF16, ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2, {}},
@@ -955,6 +1018,22 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
 	  "%t_<index> = OpExtInst %uint %GLSL_std_450 UMax %tm_<index> %t2_<index>"}},
     {Recompile_V_XXX_U32_VdstVsrc0Vsrc1Vsrc2,  ShaderInstructionType::VSadU32,    ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2,  {"%td_<index> = OpFunctionCall %uint %abs_diff %t0_<index> %t1_<index>",
                                                                                                                                   "%t_<index> = OpIAdd %uint %td_<index> %t2_<index>"}},
+	// SAD family (RDNA2 ISA 12.12): unsigned absolute differences of the bytes or halves of src0 and src1,
+	// summed and accumulated into src2; v_msad_u8 drops the bytes whose src1 (reference) byte is zero.
+	{Recompile_V_XXX_U32_VdstVsrc0Vsrc1Vsrc2, ShaderInstructionType::VSadU8, ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2,
+	 {KYTY_SAD_PART(0, 0, 8) KYTY_SAD_PART(1, 8, 8), KYTY_SAD_PART(2, 16, 8) KYTY_SAD_PART(3, 24, 8), KYTY_SAD_SUM4("sd"),
+	  "%t_<index> = OpIAdd %uint %ss_<index> %t2_<index>"}},
+	{Recompile_V_XXX_U32_VdstVsrc0Vsrc1Vsrc2, ShaderInstructionType::VSadHiU8, ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2,
+	 {KYTY_SAD_PART(0, 0, 8) KYTY_SAD_PART(1, 8, 8), KYTY_SAD_PART(2, 16, 8) KYTY_SAD_PART(3, 24, 8), KYTY_SAD_SUM4("sd"),
+	  "%sh_<index> = OpShiftLeftLogical %uint %ss_<index> %uint_16\n"
+	  "%t_<index> = OpIAdd %uint %sh_<index> %t2_<index>"}},
+	{Recompile_V_XXX_U32_VdstVsrc0Vsrc1Vsrc2, ShaderInstructionType::VMsadU8, ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2,
+	 {KYTY_SAD_PART(0, 0, 8) KYTY_SAD_MASK(0) KYTY_SAD_PART(1, 8, 8) KYTY_SAD_MASK(1),
+	  KYTY_SAD_PART(2, 16, 8) KYTY_SAD_MASK(2) KYTY_SAD_PART(3, 24, 8) KYTY_SAD_MASK(3), KYTY_SAD_SUM4("sm"),
+	  "%t_<index> = OpIAdd %uint %ss_<index> %t2_<index>"}},
+	{Recompile_V_XXX_U32_VdstVsrc0Vsrc1Vsrc2, ShaderInstructionType::VSadU16, ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2,
+	 {KYTY_SAD_PART(0, 0, 16) KYTY_SAD_PART(1, 16, 16), "%ss_<index> = OpIAdd %uint %sd0_<index> %sd1_<index>",
+	  "%t_<index> = OpIAdd %uint %ss_<index> %t2_<index>"}},
     {RecompileBitfieldExtract32,             ShaderInstructionType::VBfeU32,    ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2,  {"%to_<index> = OpBitwiseAnd %uint %t1_<index> %uint_31",
                                                                                                                                    "%ts_<index> = OpBitwiseAnd %uint %t2_<index> %uint_31",
                                                                                                                                    bitfield_extract_limit_b32,

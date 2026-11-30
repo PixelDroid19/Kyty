@@ -125,6 +125,21 @@ String8 Spirv::NativeExecAllLanes()
 	return "OpStore %exec_lane_lo %uint_1\nOpStore %exec_lane_hi %uint_0\nOpStore %execz %uint_0\n";
 }
 
+String8 Spirv::EndedWaveExecClear(const String8& tag)
+{
+	return String8(R"(
+%wave_ended_<tag> = OpLoad %uint %wave_ended
+%wave_ended_b_<tag> = OpINotEqual %bool %wave_ended_<tag> %uint_0
+%wave_ended_lo_<tag> = OpLoad %uint %exec_lo
+%wave_ended_lo_m_<tag> = OpSelect %uint %wave_ended_b_<tag> %uint_0 %wave_ended_lo_<tag>
+OpStore %exec_lo %wave_ended_lo_m_<tag>
+%wave_ended_hi_<tag> = OpLoad %uint %exec_hi
+%wave_ended_hi_m_<tag> = OpSelect %uint %wave_ended_b_<tag> %uint_0 %wave_ended_hi_<tag>
+OpStore %exec_hi %wave_ended_hi_m_<tag>
+)")
+	    .ReplaceStr("<tag>", tag);
+}
+
 String8 Spirv::NativeExecRefresh(const String8& tag) const
 {
 	if (UsesLanePrivateMasks())
@@ -348,6 +363,18 @@ String8 Spirv::ResolveMaskAccesses(const ShaderInstruction& inst, uint32_t index
 		EXIT_IF(!result.ContainsStr(lane_old));
 		result = result.ReplaceStr(lane_old, bit);
 	}
+	if (inst.type == ShaderInstructionType::VDivFmasF32)
+	{
+		// V_DIV_FMAS_F32 reads this lane's VCC bit implicitly.
+		ShaderOperand vcc {};
+		vcc.type = ShaderOperandType::VccLo;
+		vcc.size = 2;
+		String8 bit;
+		EXIT_IF(!EmitNativeMaskBit(vcc, "t22_" + tag, &bit));
+		const auto old = "%t22_" + tag + " = OpLoad %uint %vcc_lo";
+		EXIT_IF(!result.ContainsStr(old));
+		result = result.ReplaceStr(old, bit);
+	}
 
 	ShaderOperand mask {};
 	const bool    cmpx = name.StartsWith("VCmpx");
@@ -359,6 +386,7 @@ String8 Spirv::ResolveMaskAccesses(const ShaderInstruction& inst, uint32_t index
 	{
 		mask = inst.dst;
 	} else if (inst.format == ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1 ||
+	           inst.format == ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Vsrc2 ||
 	           inst.format == ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2 ||
 	           inst.format == ShaderInstructionFormat::Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair)
 	{
@@ -474,7 +502,13 @@ OpStore %<lo> %mask_out_lo_<tag>
 	}
 	if (cmpx || result.ContainsStr("OpStore %exec_lo ") || result.ContainsStr("OpStore %exec_hi "))
 	{
-		result += WritesFullExec(inst, NativeWave32()) || ExecFullAfter(index) ? NativeExecAllLanes() : NativeExecRefresh(tag);
+		if (KeepsEndedWavesAtBarriers())
+		{
+			result += EndedWaveExecClear(tag) + NativeExecRefresh(tag);
+		} else
+		{
+			result += WritesFullExec(inst, NativeWave32()) || ExecFullAfter(index) ? NativeExecAllLanes() : NativeExecRefresh(tag);
+		}
 	}
 	return result.ReplaceStr("%packed_exec_", "%exec_");
 }
@@ -873,11 +907,17 @@ static String8 sdwa_swizzle_uint(const String8& input_id, const String8& result_
 
 // DPP transforms the source before the ALU operation for every operand type:
 // the lane permutation is bit-level and does not depend on float or integer
-// interpretation. Only the full-mask quad-permutation subset is admitted.
-static bool operand_dpp_supported(const ShaderOperand& op)
+// interpretation. Only the quad-permutation subset is admitted, with full masks
+// unless the instruction's caller applies them (Spirv::DppWriteMaskApplied).
+static bool operand_dpp_masks_admitted(const Spirv& spirv, const ShaderOperand& op)
 {
-	return op.type == ShaderOperandType::Vgpr && op.dpp_ctrl <= 0xffu && op.dpp_row_mask == 0xfu &&
-	       op.dpp_bank_mask == 0xfu && !op.dpp_fetch_inactive && op.swizzle == 6u;
+	return (op.dpp_row_mask == 0xfu && op.dpp_bank_mask == 0xfu) || spirv.DppWriteMaskApplied();
+}
+
+static bool operand_dpp_supported(const Spirv& spirv, const ShaderOperand& op)
+{
+	return op.type == ShaderOperandType::Vgpr && op.dpp_ctrl <= 0xffu && operand_dpp_masks_admitted(spirv, op) &&
+	       !op.dpp_fetch_inactive && op.swizzle == 6u;
 }
 
 // Row-class DPP controls (ISA table 91) the neutral-region tier lowers to an
@@ -990,7 +1030,7 @@ static bool fragment_row_dpp_wave32_keeps_dst(const ShaderCode& code, uint32_t i
 
 static RowDppMode row_dpp_mode(const Spirv& spirv, const ShaderOperand& op, const String8& index)
 {
-	if (op.type != ShaderOperandType::Vgpr || op.dpp_row_mask != 0xfu || op.dpp_bank_mask != 0xfu || op.swizzle != 6u)
+	if (op.type != ShaderOperandType::Vgpr || !operand_dpp_masks_admitted(spirv, op) || op.swizzle != 6u)
 	{
 		return RowDppMode::Unsupported;
 	}
@@ -1143,7 +1183,7 @@ static bool operand_dpp_row_permute_uint(Spirv* spirv, const ShaderOperand& op, 
 static bool operand_dpp_permute_uint(Spirv* spirv, const ShaderOperand& op, const String8& result_id,
                                      const String8& input_id, bool input_is_uint, const String8& index, String8* text)
 {
-	if (!operand_dpp_supported(op))
+	if (!operand_dpp_supported(*spirv, op))
 	{
 		const RowDppMode mode = row_dpp_mode(*spirv, op, index);
 		if (mode == RowDppMode::Unsupported)
@@ -1236,7 +1276,7 @@ bool operand_load_int(Spirv* spirv, ShaderOperand op, const String8& result_id, 
 
 	if (op.dpp)
 	{
-		if (!operand_dpp_supported(op) && row_dpp_mode(*spirv, op, index) == RowDppMode::Unsupported)
+		if (!operand_dpp_supported(*spirv, op) && row_dpp_mode(*spirv, op, index) == RowDppMode::Unsupported)
 		{
 			return false;
 		}
@@ -1307,7 +1347,7 @@ bool operand_load_uint(Spirv* spirv, ShaderOperand op, const String8& result_id,
 	EXIT_IF(load == nullptr);
 	if (op.dpp)
 	{
-		if (!operand_dpp_supported(op) && row_dpp_mode(*spirv, op, index) == RowDppMode::Unsupported)
+		if (!operand_dpp_supported(*spirv, op) && row_dpp_mode(*spirv, op, index) == RowDppMode::Unsupported)
 		{
 			return false;
 		}
@@ -1327,6 +1367,13 @@ bool operand_load_uint(Spirv* spirv, ShaderOperand op, const String8& result_id,
 	if (op.type == ShaderOperandType::Null)
 	{
 		*load = String8("%<result_id> = OpCopyObject %uint %uint_0").ReplaceStr("<result_id>", result_id);
+		return true;
+	}
+	if (op.type == ShaderOperandType::MemoryAperture)
+	{
+		*load = String8("%<result_id> = OpCopyObject %uint %<id>")
+		            .ReplaceStr("<id>", spirv->GetConstantUint(ShaderApertureBaseDword(op, shift)))
+		            .ReplaceStr("<result_id>", result_id);
 		return true;
 	}
 	const bool scalar_special = op.type == ShaderOperandType::VccZ || op.type == ShaderOperandType::ExecZ ||
@@ -1503,7 +1550,7 @@ bool operand_load_float(Spirv* spirv, ShaderOperand op, const String8& result_id
 	{
 		// DPP transforms source zero before the ALU operation, not only V_MOV.
 		// Keep the full-mask quad-permutation subset shared by all consumers.
-		if (!operand_dpp_supported(op) && row_dpp_mode(*spirv, op, index) == RowDppMode::Unsupported)
+		if (!operand_dpp_supported(*spirv, op) && row_dpp_mode(*spirv, op, index) == RowDppMode::Unsupported)
 		{
 			return false;
 		}

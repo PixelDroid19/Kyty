@@ -28,11 +28,14 @@ static const FloatClassMasks& FloatClassMasksFor(int width)
 KYTY_RECOMPILER_FUNC(Recompile_VCmpClass)
 {
 	const auto& instruction = code.GetInstructions().At(index);
-	if (!ShaderFloatClassComparisonSupported(instruction)) { return false; }
+	const bool wave32 = spirv->NativeWave32();
+	if (!ShaderFloatClassComparisonSupported(instruction, wave32)) { return false; }
 	const int  width        = ShaderFloatClassWidth(instruction.type);
 	const bool exec_compare = ShaderInstructionTypeStartsWith(instruction.type, "VCmpx");
-	const auto dst0 = operand_variable_to_str(instruction.dst, 0);
-	const auto dst1 = operand_variable_to_str(instruction.dst, 1);
+	// A wave32 mask is the destination's first dword; the next register is not written.
+	const bool single_dword = instruction.dst.size == 1 || wave32;
+	const auto dst0         = operand_variable_to_str(instruction.dst, 0);
+	const auto dst1         = single_dword ? dst0 : operand_variable_to_str(instruction.dst, 1);
 	const auto i = String8::FromPrintf("%u", index);
 	ShaderOperand source = instruction.src[0];
 	source.absolute      = false;
@@ -86,8 +89,7 @@ KYTY_RECOMPILER_FUNC(Recompile_VCmpClass)
 	static const char* vcc_store = R"(%class_exec_<index> = OpLoad %uint %exec_lo
 %class_active_<index> = OpINotEqual %bool %class_exec_<index> %uint_0
 %class_result_<index> = OpSelect %uint %class_active_<index> %t3_<index> %uint_0
-OpStore %<dst0> %class_result_<index>
-OpStore %<dst1> %uint_0)";
+OpStore %<dst0> %class_result_<index>)";
 	// Input modifiers only rewrite the sign bit; NaN payloads are kept.
 	const auto& src0     = instruction.src[0];
 	String8     modifier = "OpCopyObject %uint %class_raw_<index>";
@@ -99,7 +101,9 @@ OpStore %<dst1> %uint_0)";
 	const auto  fraction_low =
 	    width == 64 ? String8("%class_fraction_any_<index> = OpBitwiseOr %uint %class_fraction_<index> %class_low_<index>") : String8 {};
 	const auto  fraction_word = width == 64 ? String8("class_fraction_any_<index>") : String8("class_fraction_<index>");
-	const auto  store         = exec_compare ? String8(CMPX_EXEC_STORE).ReplaceStr("<execz>", EXECZ) : String8(vcc_store);
+	const auto  store         = exec_compare   ? String8(CMPX_EXEC_STORE).ReplaceStr("<execz>", EXECZ)
+	                            : single_dword ? String8(vcc_store)
+	                                           : String8(vcc_store) + "\nOpStore %<dst1> %uint_0";
 	*dst_source += String8(text).ReplaceStr("<store>", store).ReplaceStr("<fraction_low>", fraction_low)
 	                           .ReplaceStr("<fraction_word>", fraction_word).ReplaceStr("<modifier>", modifier)
 	                           .ReplaceStr("<value>", value).ReplaceStr("<mask>", mask)
