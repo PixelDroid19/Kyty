@@ -114,16 +114,6 @@ static bool buffer_reads_by_address(const Spirv* spirv, const ShaderInstruction&
 // and the Gen5 swizzle equation cannot drift between loads and stores.
 static bool buffer_descriptor_is_runtime(const Spirv* spirv, const ShaderInstruction& inst);
 
-// The record of a consumer whose V# registers take an assembled row's metadata, or nullptr.
-static const ShaderAssembledDescriptor* buffer_assembled_record(const ShaderBindResources* bind, const ShaderInstruction& inst)
-{
-	if (bind == nullptr) { return nullptr; }
-	const auto* record = std::find_if(bind->assembled_descriptors.begin(), bind->assembled_descriptors.end(),
-	                                  [&](const auto& candidate)
-	                                  { return candidate.consumer_pc == inst.pc && candidate.register_id == inst.src[1].register_id; });
-	return record == bind->assembled_descriptors.end() ? nullptr : &*record;
-}
-
 static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& inst, int instruction_index,
                                       uint32_t component_byte_offset, uint32_t access_size_bytes,
                                       BufferAddressRangeCheck range_check, BufferAddressSetup* setup,
@@ -143,12 +133,10 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
 		EXIT("instruction %d (type %d) reads a V# row that holds a device address\n", instruction_index,
 		     static_cast<int>(inst.type));
 	}
-	// Word 0 of a V# that no binding describes is a guest base, an out-of-range slot index. An assembled V#
-	// takes its slot right before the consumer; only the vertex stream resolve below handles any other.
+	// Word 0 of a V# that no binding describes is a guest base, an out-of-range slot index; only the vertex
+	// stream resolve below handles one.
 	const auto* stream_input = spirv->GetVsInputInfo();
-	const auto* bind         = spirv->GetBindInfo();
-	if (!(resolve_streams && stream_input != nullptr && stream_input->fetch_embedded) && buffer_assembled_record(bind, inst) == nullptr &&
-	    buffer_descriptor_is_runtime(spirv, inst))
+	if (!(resolve_streams && stream_input != nullptr && stream_input->fetch_embedded) && buffer_descriptor_is_runtime(spirv, inst))
 	{
 		return false;
 	}
@@ -886,11 +874,7 @@ static bool buffer_descriptor_is_runtime(const Spirv* spirv, const ShaderInstruc
 	const auto* bind = spirv->GetBindInfo();
 	const auto* vertex = spirv->GetVsInputInfo();
 	const int user_data_base = vertex != nullptr && vertex->gs_prolog ? 8 : 0;
-	// A load through an assembled row the program also writes reads that row, so it observes those stores; a
-	// read-only row keeps reading guest memory.
-	const auto* assembled   = buffer_assembled_record(bind, inst);
-	const bool  written_row = assembled != nullptr && bind->storage_buffers.usages[assembled->resource_index] == ShaderStorageUsage::ReadWrite;
-	return bind != nullptr && !written_row && ShaderVectorBufferUsesRuntimeDescriptor(*bind, inst, user_data_base);
+	return bind != nullptr && ShaderVectorBufferUsesRuntimeDescriptor(*bind, inst, user_data_base);
 }
 
 // Address of a MUBUF access through a V# that no binding describes: the

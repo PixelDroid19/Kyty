@@ -65,10 +65,20 @@ bool ShaderIsDynamicVectorStorageConsumer(const ShaderBindResources& bind, const
 	return false;
 }
 
+// The consumer's V# registers take an assembled resource's row right before it. Word 0 of that row is the
+// resource's slot index, never a guest base, so the consumer reads through its bound slot.
+static bool ShaderConsumerTakesAssembledDescriptor(const ShaderBindResources& bind, const ShaderInstruction& inst)
+{
+	return std::any_of(bind.assembled_descriptors.begin(), bind.assembled_descriptors.end(),
+	                   [&](const auto& record)
+	                   { return record.consumer_pc == inst.pc && record.register_id == inst.src[1].register_id; });
+}
+
 bool ShaderVectorBufferUsesRuntimeDescriptor(const ShaderBindResources& bind, const ShaderInstruction& inst,
                                              int user_data_register_base)
 {
-	if (inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr || ShaderIsDynamicVectorStorageConsumer(bind, inst))
+	if (inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr || ShaderIsDynamicVectorStorageConsumer(bind, inst) ||
+	    ShaderConsumerTakesAssembledDescriptor(bind, inst))
 	{
 		return false;
 	}
@@ -106,10 +116,7 @@ bool ShaderBufferStoreUsesGuestAddress(const ShaderBindResources& bind, const Sh
 		case ShaderInstructionType::BufferAtomicSwap: break;
 		default: return false;
 	}
-	const bool assembled = std::any_of(bind.assembled_descriptors.begin(), bind.assembled_descriptors.end(),
-	                                   [&](const auto& record)
-	                                   { return record.consumer_pc == inst.pc && record.register_id == inst.src[1].register_id; });
-	return !assembled && ShaderVectorBufferUsesRuntimeDescriptor(bind, inst, 0);
+	return ShaderVectorBufferUsesRuntimeDescriptor(bind, inst, 0);
 }
 
 bool ShaderIsGen5FourComponent32BitBufferFormat(uint8_t format)

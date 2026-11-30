@@ -1815,10 +1815,10 @@ TEST(EmulatorShaderResourcePointers, InPlaceUserVsharpWithoutStaticBindingBindsA
 }
 
 // A spin on a status word: the program rebuilds the statically bound V# at
-// s[0:3] from other user words, polls it with a GLC load and stores to it.
-// With guest device addressing on, the load must read the row the store
-// writes; without the store the row is read-only and the load keeps reading
-// guest memory, where other programs' results land.
+// s[0:3] from other user words, polls it with a GLC load and may store to it.
+// With guest device addressing on, the load reads its bound slot whether or not
+// the program writes it: word 0 of the row its V# registers take is the slot
+// index, so a guest address read through it would miss and return zeros.
 TEST(EmulatorShaderResourcePointers, GlcLoadThroughAnAssembledVsharpReadsTheRowItsStoresWrite)
 {
 	for (const bool with_store: {true, false})
@@ -1905,7 +1905,8 @@ TEST(EmulatorShaderResourcePointers, GlcLoadThroughAnAssembledVsharpReadsTheRowI
 		ShaderCalcBindingIndices(&cs.bind);
 		const auto source = SpirvGenerateSource(code, nullptr, nullptr, &cs);
 		ASSERT_FALSE(source.IsEmpty());
-		EXPECT_EQ(source.ContainsStr("OpFunctionCall %ulong %guest_device_address"), !with_store) << "the load reads guest memory";
+		EXPECT_FALSE(source.ContainsStr("OpFunctionCall %ulong %guest_device_address")) << "no guest address read";
+		EXPECT_TRUE(source.ContainsStr("OpFunctionCall %void %buffer_load_float1")) << "the load reads its bound slot";
 		EXPECT_TRUE(source.ContainsStr("OpMemberDecorate %BufferObject 0 Coherent")) << "the GLC load rereads the row";
 		Kyty::Vector<uint32_t> binary;
 		String8                error;
