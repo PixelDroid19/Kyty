@@ -8526,8 +8526,9 @@ runs with `KYTY_PRESENT_FPS_LIMIT=60`; the counters were temporary and are not i
   - `v_dot*` (VOP3P 0x13-0x19): whether gfx1013 has them is not established.
 - **Remaining, in suggested order.** First, stops seen in strict runs, starting with the intermittent `SLoadDwordx4` refusal if it returns.
   Then undecoded forms: VOP3 24-bit `mul_hi`, `min3/max3/med3` on 16-bit integers,
-  64-bit shifts and `v_mad_i64_i32`; `div_scale`, `div_fmas`, `div_fixup` and the F64 ALU; MUBUF sub-dword and D16
-  loads and stores and the remaining atomics; MTBUF stores; DS `_rtn` atomics and sub-dword reads and writes;
+  64-bit shifts and `v_mad_i64_i32`; the F64 ALU; MUBUF D16 loads and stores and the remaining atomics; MTBUF
+  stores; DS `_rtn` atomics; (the F32 divide helpers and the sub-dword MUBUF and DS forms: see "Divide helpers, SAD
+  and sub-dword memory forms" below);
   GLOBAL stores and atomics; MIMG `_c`, `_cl`, `_o`, `gather4`, `get_lod` and `msaa_load`; `s_getreg` and
   `s_setreg`; DPP wave shifts, `row_bcast`, `row_share` and DPP8.
 
@@ -9296,3 +9297,186 @@ was priced on 2026-11-22 (above), and its cheap lowerings were excluded there.
   passes inside the full suite (316/316). `StorageTextureObject::Equal` reads the global Gen5 flag
   (`GuestIsGen5`), and only earlier tests in the suite call `Config::SetNextGen(true)`.
 - **Direction:** set the guest generation inside the test, as the neighbouring Gen5 tests do.
+
+## Divide helpers, SAD and sub-dword memory forms (2026-11-29, implemented, translator 305)
+
+Decoded and lowered without a title that needs them: `v_div_scale_f32`, `v_div_fmas_f32`, `v_div_fixup_f32`,
+`v_sad_u8`, `v_sad_hi_u8`, `v_sad_u16`, `v_msad_u8`, `ds_read_i8/u8/i16/u16`, `ds_write_b8/b16`,
+`buffer_load_sbyte/sshort` and `buffer_store_byte/short`. The tests in
+`source/unit_test/src/emulator/UnitTestEmulatorShaderNarrowOps.cpp` check decoding, lowering and SPIR-V validation.
+They check no values. None of these ran on the GPU in a title.
+
+- **Divide helpers.** The RDNA2 text contradicts itself in three places. Each fix is inferred, not checked on hardware.
+  An exact float32 model of the compiled divide sequence (two pre-scales, the reciprocal, five FMAs, `div_fmas`,
+  `div_fixup`) was compared with correctly rounded division. It gives the exact result on 25 cases, one for each
+  pre-scale branch plus 0/0, inf/inf, x/0, x/inf and NaN. It also gives the exact result on 39958 of 40000 random
+  operand pairs, with and without a reciprocal 1 ulp off.
+  - `div_fmas`: the text scales by 2^32. The pre-scale moves one operand by 2^64 in either direction, so the result
+    is scaled by 2^64 when the scaled quotient (S2) is at least 1.0 and by 2^-64 otherwise. A fixed 2^32 is wrong in
+    both scaled cases.
+  - `div_scale`: when 1/S1 and S2/S1 are both denormal, the text scales the denominator by 2^64. That overflows,
+    since |S1| > 2^126, so it is scaled by 2^-64.
+  - `div_fixup`: the overflow test reads `exponent(S1) == 255`, which the infinity and NaN cases before it make
+    unreachable. It is applied to S0 instead. Quotients of 2^192 or more otherwise end as NaN (inf - inf in the
+    refinement).
+  - **Known limit:** the 42 remaining pairs are denormal quotients one unit off. Fma followed by Ldexp rounds twice,
+    where the hardware rounds once. Clamp and output modifiers on the three helpers are refused.
+- **DS sub-dword writes** merge through a compare-exchange loop. A separate atomic clear and set would leave the OR of
+  two lanes that write the same byte, a value neither lane stored. `ds_write_b8` therefore leaves the decoder's
+  refused list (`UnitTestEmulatorShaderLdsBounds.cpp`).
+- **Defect, found and not fixed:** `FormatWriter::StoreWords`
+  (`source/emulator/src/Graphics/ShaderSpirvBufferFormat.cpp:631`) merges a partial dword with OpAtomicAnd and then
+  OpAtomicOr. It is used by format stores narrower than a dword, and now by `buffer_store_byte/short`. Two lanes of
+  one dispatch that store different values to the same byte leave their OR. Direction: the compare-exchange merge
+  used for DS sub-dword writes.
+
+
+## Vector-memory and LDS loads wrote inactive lanes (2026-11-29, fixed, translator 314)
+
+- **Trigger:** `PPSA38500 - Grand Theft Auto VI` hung the GPU in a 64-lane compute program that runs a decoupled
+  look-back scan. Each group takes a ticket with a buffer atomic, publishes its aggregate in a 20-byte entry (four
+  payload dwords, then a status dword), and lane `l` reads entry `ticket - 64 + l` until no status is zero. Lanes whose
+  entry index is negative leave the read under EXEC and keep their earlier value, 1. In the decoded device hang
+  (`xe` devcoredump, the walker before the active head), the program spun in that loop.
+- **Cause:** RDNA2 applies EXEC to vector-memory and LDS instructions ("Vector memory instructions ... are also
+  subject to the EXEC mask"). Kyty's stores and atomics already gated on EXEC, but every buffer, typed, global and
+  `ds_read*` load wrote its destination VGPRs in all lanes. The masked-off lanes loaded zero over the value they had
+  to keep, so the wait never ended.
+- **Change (`ShaderSpirvBuffer.cpp`, `GuardVectorLoadDestinations`):** a vector-memory or DS load reads its
+  destination VGPRs first, and after the load writes each register back as the loaded value where EXEC is set and
+  the earlier value elsewhere. The generator applies it after the image destination guard and before the EXEC
+  token is resolved to the lane's bit (`ResolveMaskAccesses`).
+- **Verification:** on the title, the scan program then completed dispatches of 10 to 168 groups with no device hang,
+  and the run reached the next missing emitter (a store through a runtime buffer descriptor). Unit suite: 2915 ran,
+  2904 passed, 11 skipped.
+- **Not reviewed:** DS atomics with a return value and the lane-exchange ops (`ds_swizzle`, `ds_permute`) follow
+  their own emitters and were not checked against EXEC.
+
+## Assembled buffer descriptors took their count from the parameter table (2026-11-29, fixed, translator 315)
+
+- **Trigger:** on `PPSA38500 - Grand Theft Auto VI` a compute program stored through `s[4:7]`, a buffer descriptor it
+  builds in SGPRs before the store. The base and stride words come from user data, but the record count is an
+  `s_mov_b32` copy of an `s_load_dword` read through a user-data pointer at a constant offset. The assembled
+  descriptor collector accepted only user words and constants, so the store had no binding and the translator
+  stopped with "shader emitter missing".
+- **Change (`ShaderResources.cpp`, `ShaderUserTableLoadWord`):** a descriptor word may also be the dword an S_LOAD
+  reads through a user-data pointer at a constant offset, read from guest memory when the draw binds, or an
+  `s_mov_b32` copy of such a load whose source has one reaching write. Test
+  `EmulatorShaderResourcePointers.ComposedVsharpTakesItsCountFromTheUserTable`.
+- **Verification:** the title ran past that program for 170 s with no translator stop. Unit suite: 2916 ran, 2905
+  passed, 11 skipped.
+- **Open, not fixed:** a descriptor with a zero record count and a mapped base reaches the bind's exit "storage buffer
+  range is not materialized" (`GraphicsRenderBind.cpp`, the declared-size check near line 3390), because the mapped
+  prefix of a zero-byte range is zero. The defect predates this change. Direction: bind the empty carrier when the
+  descriptor's range check already covers every access (robust buffer access is enabled).
+
+## Gen5 typed buffer loads decode every buffer format (2026-11-29, fixed, translator 316)
+
+- **Trigger:** `PPSA38500 - Grand Theft Auto VI` stopped at 130 s with "unsupported mtbuf format/component tuple:
+  dfmt = 8, nfmt = 3, opcode = 0x03": `tbuffer_load_format_xyzw` of format 56, `8_8_8_8_UNORM`. The MTBUF parser and
+  emitters accepted only 32-bit float formats at least as wide as the load.
+- **Contract:** an MTBUF instruction takes its data format from the instruction and uses identity DST_SEL: X000,
+  XY00, XYZ0 or XYZW by the format's component count (RDNA2 ISA 8.1.4, table 31).
+- **Change:** the Gen5 parser accepts every value of the buffer format table (`ShaderParseMTBUF.cpp`). Loads that the
+  raw float emitters do not serve go through `emit_tbuffer_format_load` (`ShaderSpirvBuffer.cpp`), which reuses the
+  BUFFER_LOAD_FORMAT decoders (bound and guest-address) with the instruction's format and the identity select in
+  place of the V#'s. The raw float path is unchanged.
+- **Tests:** `EmulatorShaderLdsBounds.NativeMtbufPreservesHintsAndRejectsTfeAndD16Aliases` now also lowers the title's
+  instruction word and X of `8_8_8_8_UNORM` and XY of `32_FLOAT` through the decoder;
+  `MtbufRejectsEveryUnimplementedOpcodeAndFormatComponentAlias` now expects Gen5 to reject only INVALID and values
+  outside the format table, since a load wider than its format is defined by table 31. Unit suite: 2916 ran,
+  2905 passed, 11 skipped.
+
+## Crossing branches out of nested arms reconverge through join skips (2026-11-29, fixed, translators 331 and 332)
+
+- **Trigger:** on `PPSA38500 - Grand Theft Auto VI` compute `0x37fff068` failed pipeline creation (-13). Its two
+  early-exit ladders have arm-exit branches that jump past the end of the rung they sit in to a shared head, and from
+  the last rung past that head. The join-skip lowering recognized only a branch leaving a diamond's arm, so these
+  branches opened selections whose merges lay outside their enclosing constructs.
+- **Change (`ShaderSpirvScJoin.cpp`, `FindJoinSkip`, `CollectJoinSkips`; `ShaderSpirvWriteLabel.cpp`):** a forward
+  conditional is a join skip when its target lies past the end of the innermost forward region (a forward
+  conditional or `s_branch` that is not a loop or program exit) around it. The branch's arm reconverges at that end
+  and a flag skips the head up to the target. The arm and the head must be entered only from within, the arm must
+  not branch to the join itself, and the three points sit in the same loops. Edges must close with the constructs
+  they leave (checked to a fixed point, since dropping a skip turns its branch into a structured edge): onto the
+  target, only edges from before the branch, skips in the head, and skips in the arm that share its join; past the
+  target, only loop or program exits, and from the head, skips whose join is this target (translator 332; 331
+  checked only the entries). At one address the arms
+  close innermost first, then the head guards. The rule also covers a short-circuit (`s_cbranch` to T, then
+  `s_cbranch` past T). Tests `EarlyExitLadderOverSharedHeadIsStructured`,
+  `ShortCircuitBranchPastAnEnclosingSkipIsStructured`, `JoinSkipRefusesAnArmExitPastItsTarget`;
+  `ConditionalSkippingDiamondJoinHeadIsStructured` still holds.
+- **Verification:** unit suite passed (2913 before the last two tests). On the title, the program builds and
+  dispatches, and `spirv-val` over the run's 611 cached modules finds no structured-control-flow error (the
+  translator 330 cache had two, both this program). Other titles: not yet re-run on this rule.
+- **Open, not fixed:** the structured-control-flow acceptance check (`ShaderBuildControlFlowGraph`,
+  `ShaderSpirvGenerator.cpp` near line 553) accepted this program, so an unstructurable emission reached the driver
+  as invalid SPIR-V instead of a named refusal. Direction: check the emitted constructs' nesting (or validate the
+  module) before pipeline creation and refuse by name.
+
+## Bound buffer accesses follow OOB_SELECT (2026-11-29, changed, present at translator 330)
+
+- **Contract:** RDNA2 ISA table 35: word 3 bits 29:28 of a V# select the range test. 0 and 3 test the index against
+  NUM_RECORDS and the offset against the stride, 1 the index only, 2 the byte range. An out-of-range read returns
+  zero and an out-of-range write is dropped.
+- **Change (`ShaderSpirvBuffer.cpp`, the range guard of `emit_buffer_address_setup`):** bound-slot accesses read the
+  select from the slot's word 3 and apply that test. Slots keep the guest's NUM_RECORDS and word 3; only the address
+  is rewritten.
+- **Verification:** `PPSA38500 - Grand Theft Auto VI` compute `0x168e0fa1` still hangs the GPU with the guard, so
+  out-of-bounds bound accesses are excluded as that hang's cause (three runs).
+- **Open, not fixed:**
+  - Loads by guest device address (`emit_guest_buffer_access_begin`, `ShaderSpirvBuffer.cpp:931`) test index <
+    NUM_RECORDS for structured and offset + size <= NUM_RECORDS for raw access, whatever the select. That matches
+    select 1 and the raw case only. Direction: share the guard's select decode.
+  - `BUFFER_LOAD_FORMAT` and `TBUFFER` loads set up their address with `BufferAddressRangeCheck::None`
+    (`ShaderSpirvBuffer.cpp:2202`, `2264`). Direction: apply the same guard.
+  - By-address rows (`WriteStorageAddressRow`, `GraphicsRenderBind.cpp:3201`) store the backed byte count in word 2,
+    where the guard reads NUM_RECORDS. No observed program reaches both. Direction: keep the guest's word 2 and carry
+    the backed size elsewhere.
+  - `OpImageSampleImplicitLod` is emitted in compute programs that declare no derivative group
+    (`ShaderSpirvImage.cpp:464`, `490`, `580`; observed in compute `0xb6e41de7` and `0xce862cc5` of the same title).
+    SPIR-V requires a derivative execution mode for implicit-LOD sampling outside fragment shaders. Direction: sample
+    with an explicit LOD 0 in compute unless the program declares a derivative group. `spirv-val` over the
+    title's module cache reports six such modules.
+  - One fragment module of the title's cache, on the fragment transport path (its entry point lists the transport,
+    control, record and reference buffers), declares nine inputs at locations 0 to 8 and a two-component input at
+    location 0 (`spirv-val`: conflicting input location assignment at location 0). The two-component input matches
+    the custom barycentric declaration (`ShaderSpirvInterpolation.cpp`), whose location comes from the custom layout
+    (`ShaderPixelInterpolator.cpp:227`, after `location_count`). Which numbering is wrong is not established.
+    Direction: find the pixel program, compare the layout's `location_count` with the transport's input
+    declarations (`FragmentTransportCapture.cpp:220` reads the same barycentric locations).
+
+## Storage upload of the 64 KiB depth tiling for every element size (2026-11-29, fixed)
+
+- **Trigger:** `PPSA38500 - Grand Theft Auto VI` stopped with "unsupported storage texture tile: tile=24 format=7".
+- **Change (`StorageTexture.cpp`):** a storage image in tile 24 detiles with the depth equation of its format's
+  element size (1, 2 or 4 bytes, `ShaderGen5TextureBytesPerElement`); the 4-byte-only helper is removed.
+- **Verification:** three later runs of the title no longer report it.
+
+## Compute waves that end before a barrier stay empty and leave loops without barriers (2026-11-30, fixed, translator 338)
+
+- **Rule:** a guest `s_barrier` waits only for the waves still running; a host `OpControlBarrier` waits for every
+  invocation of the workgroup. A compute wave that takes a program exit edge ahead of a barrier (or any exit edge of
+  a split wave64 part) therefore stays alive with EXEC empty: the edge stores `wave_ended` and every later EXEC
+  write keeps EXEC empty for that wave (`ShaderSpirvComputeWave.cpp`, `ExitEdgeKeepsWaveAtBarriers`).
+- **Trigger for the rule:** on `PPSA38500 - Grand Theft Auto VI` compute `0x9e9be295` (256x2x1, one barrier, no
+  loops) returned on EXEC == 0 before its barrier. The xe devcoredump on the Arc A770 showed the kernel reaching
+  end of thread ahead of that barrier, and the render engine hung.
+- **Defect in the rule, now fixed:** the ended wave went on through the rest of the program, loops included. A loop
+  whose exit waits on values the masked vector work no longer produces never ends. On `PPSA21567 - ASTRO BOT` the
+  device was lost in the first minute: the devcoredump stopped behind a `COMPUTE_WALKER` whose kernel holds the
+  constant `0x39808081` (1/4080), present only in the title's four large BVH traversal programs (256 invocations,
+  workgroup memory, 7 or 8 loops, none with a barrier inside). Same build: guest walk planning off still lost the
+  device, and so did a warm rerun of the same cache; with the keep rule disabled the run held 60 s (1010 presents).
+- **Change (`EndedWaveLeavesLoop`, `LoopHeaderBranch`; `ShaderSpirvWriteLabel.cpp`, `ShaderSpirvControlFlow.cpp`):**
+  at the header of a loop whose guest range holds no `s_barrier`, an ended wave branches to the loop's merge; a loop
+  that holds a barrier keeps running, so the wave still meets every barrier the workgroup runs there. An ended wave
+  returns at the merge of a loop that has no exit. Programs without a keep edge emit the same SPIR-V as before.
+  Test `EndedWaveLeavesOnlyLoopsWithoutBarriers`.
+- **Verification:** unit suite 2927 passed. `PPSA21567 - ASTRO BOT`, 60 s bounded runs on fresh caches: no device
+  loss, 930 presents at 50 s on the first build and 1073 on the committed one (intro rendering).
+- **Excluded for `PPSA38500 - Grand Theft Auto VI` compute `0x168e0fa1`:** its SPIR-V is byte-identical on
+  translators 334 and 338 (it has no keep edge), and a run on 338 still lost the device about 6 s after
+  translating it.
+- **Open:** an ended wave still runs a loop that holds a barrier with EXEC empty; a barrier loop whose exit
+  depends on masked vector values would still spin.

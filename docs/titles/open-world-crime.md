@@ -544,6 +544,201 @@ every record.
   - **A run with every missing emitter skipped** (a temporary diagnostic,
     localization only) reached 106 s. It stopped on a guest write to
     address 0. Its programs were wrong, so the fault is not attributed.
+- **90 to 140 s, open (2026-11-29): the watchdog is cured, a GPU hang follows.**
+  - **Watchdog (changed).** The watchdog thread above sleeps with
+    `sceKernelUsleep(1000000)` and crashes after 30 passes without a heartbeat
+    change. Shader translation and pipeline builds held the command threads
+    for seconds, which the console never does, while the guest's sleeps kept
+    running. Now the guest clock is held while a command thread waits on that
+    host-only work (`GuestClockHold`, `Kernel/TimePort.cpp`). Every monotonic
+    guest clock reads the host counter less the held time. Guest sleeps and
+    timed waits measure their duration on that clock: pthread sleeps,
+    semaphores, event flags and event queues. Run `gta6-gs-0033`
+    (translator 304) had no SIGSEGV. It stopped at about 130 s on a GPU hang.
+  - **Decoupled look-back (coherent load in place, not the cause).** One
+    split-wave64 compute dispatch (43, 57, 59 or 70 groups of 256) is a radix
+    sort. It takes a partition id from `buffer_atomic_add`, then spins on
+    `buffer_load_dword` of the predecessor's status word (flag bits 31:29).
+    GLC and DLC buffer loads through the guest device address read through a
+    coherent, volatile pointer (RDNA2 ISA 8.1.10; translator 304; test
+    `CoherentGuestBufferLoadRereadsMemory`). Run `gta6-hm-0134` (translator
+    305) hung with that load compiled `Volatile`, so a stale read is excluded
+    as the cause of the hang.
+  - **GPU hang at 129 to 168 s (cause found, fix open).** The xe devcoredump
+    of `gta6-hm-0134` stops behind the last compute walker: 43 groups of 256
+    lanes, SIMD16, one kernel of 89,488 bytes with 16 loops, the shape of
+    the sort's split-wave64 program. The sort builds the V# of its status
+    buffer itself (`s_load_dwordx2 s[8:9]` plus `s10 = s7` and a constant
+    word 3), so no binding describes it. The look-back load reads through the
+    guest device address, which is correct. The two status stores
+    (`buffer_store_dword ... s[8:11] offen`) do not test for a runtime V#:
+    they take the bound-slot path and index the storage descriptor array with
+    word 0 of the V#, which holds the guest address (the cached SPIR-V uses
+    the same variable as the load's address base and as the store's slot).
+    The stores land out of bounds, the predecessor's status never appears and
+    the look-back spins until the engine reset. The same missing feature
+    makes the store of `0x6f7054f5` (`buffer_store_dwordx4 ... s[4:7]`, no
+    binding at all) refuse to translate. The two large modules `0xff462916`
+    and `0x9d1ee337` are not the hung kernel (the second has local size 64;
+    the walker has 256).
+  - **Composed V# with a user-data word (changed, translator 306).** Every
+    word of the sort's status V# is known at bind time: words 0 and 1 from
+    the SRT table, word 2 a copy of user SGPR `s7`, word 3 a constant. The
+    existing composed-descriptor binding (a written V# built from SRT table
+    words) refused it for two reasons: it did not follow an `s_mov_b32` copy
+    of a user SGPR, and it took the reads of `s8` before the load (its entry
+    value, unaffected by the slot rewrite) as other readers of the slot. Now
+    a word may copy an SGPR that holds a user-data word at the copy, and a
+    read of a V# register's entry value is not a read of the slot. The V#
+    binds as a storage row, so loads and stores use the same buffer (test
+    `ComposesADescriptorWordCopiedFromUserData`). GLC and DLC loads on the
+    bound path now read through a `Coherent` storage block, as they already
+    did by device address. Run `gta6-cv3-0306` (translator 306): the sort
+    dispatched with 55, 57 and 59 groups of 256, and its writable rows bound
+    at eight sizes up to 95 x 1024 bytes. The run exited at 147 s on the
+    wave64 refusal below, about 35 log lines after the first sort dispatch,
+    so "no devcoredump" does not separate a fixed sort from an early exit.
+    The fix is not verified until presents continue past the sort. The store
+    path by device address came later (translator 322, below).
+  - **Stores through a runtime V# (changed, translator 322).** Three compute
+    shaders stopped translation with "shader emitter missing" and the run
+    exited (rc 65) at about 82 to 89 s: `0x50892434` (`buffer_store_format_x`),
+    `0x0391a1a6` (`buffer_store_dwordx4`, V# from user words, an
+    `s_buffer_load` and a literal) and `0xc4d8bd0f` (a waterfall loop that
+    loads each lane's V# with `s_buffer_load_dwordx4` from a CPU-written heap
+    of 196608 16-byte entries, then `buffer_store_format_x`). No binding
+    describes these V#s, so a compute MUBUF store through one now writes by
+    guest device address:
+    - The table marks each entry that imports the guest's own direct-memory
+      pages (store flags after the radix pool, header word 3). Snapshot
+      copies and storage-result overlays are not writable.
+    - The access follows the bound path's range rule (RDNA2 ISA 8.1.5): an
+      inactive lane, a null V# or an access out of range writes nothing.
+    - A store that no writable entry holds whole writes nothing, sets a fault
+      bit and records its address in the dispatch's store report. The
+      runtime then stops the run, naming the shader and the address.
+    - Every store records its pages per entry in the report. The dispatch is
+      an ordered point: the command processor submits it, waits, and marks
+      the pages as written by the host (`GpuMemoryNotifyHostWrite`) before it
+      records anything else. If a GPU object holds a result in one of those
+      pages, the run stops: a later write-back would overwrite the store.
+    - Test: `VulkanStoreWritesOnlyTheGuestsOwnPagesAndReportsThem` (an
+      unaligned 2-byte store, a store across two pages, a snapshot entry, an
+      unmapped address and a store across two entries).
+    - Limits:
+      - Only compute stages store this way; pixel and vertex stores through
+        such a V# still refuse to translate, as do atomics and D16 format
+        stores.
+      - A raw store writes at its exact byte address; the bound raw path
+        drops the low two bits.
+      - On Arc, the partial-cache-line revert hazard of GPU writes into
+        imported pages (`DeviceMayWriteGuestRange`) applies to these dword
+        stores too.
+- **Two blockers past the load (2026-11-29, translator 330 to 331).** Runs
+  on translator 330 stopped on one of two failures, alternating between runs:
+  - **Storage upload of tile 24 (fixed).** A storage image of format 7 in the
+    64 KiB depth tiling (tile 24) stopped the run with "unsupported storage
+    texture tile". The upload detiled tile 24 only for one element size. It
+    now uses the depth equation of the format's element size (1, 2 or 4
+    bytes), the same equation the depth path already used. Runs on 330 after
+    the change no longer report it.
+  - **Compute `0x37fff068`: invalid SPIR-V (fixed in translation, translator
+    331).** Pipeline creation failed with `VK_ERROR_UNKNOWN` (-13). The
+    program has two early-exit ladders. A conditional opens the ladder and
+    jumps to its end. Each rung skips its arm (`s_cbranch_vccnz` to the next
+    rung), and the arm's last instruction jumps past the remaining rungs to a
+    one-instruction head (`v_or_b32 v1, 8, v1`). The last rung's two branches
+    skip that head too. Every arm-exit branch leaves a construct before its
+    target, so the structured emission placed its merge outside the enclosing
+    selection. The join-skip lowering already handled one such branch out of
+    a diamond's arm. It now applies to any forward conditional whose target
+    lies past the end of the innermost forward region around it: the branch's
+    arm reconverges at that region's end, and a flag set by the branch skips
+    the head up to the target. Arms close innermost first, then head guards.
+    A structured edge onto the same target must open before the skipping
+    branch, otherwise the skip is dropped. Test
+    `EarlyExitLadderOverSharedHeadIsStructured` builds the ladder's shape
+    and validates the module. Run `gta6-r331` (translator 331, cold cache):
+    the program built and dispatched (920 groups of 32). `spirv-val` over
+    the run's whole module cache found no structured-control-flow error; the
+    translator 330 cache had two, both this program.
+  - **Compute `0x849920ba`: image atomic without a traced T# (open).** Runs
+    `gta6-r331` (119 s) and `gta6-s331` (142 s) stopped translating it: the
+    image atomic at pc `0xa38` has no descriptor that the storage-image
+    analysis can trace (`ShaderPlanStorageImages`, refusal "image atomic has
+    no proven writable descriptor"; the refusal now names the shader and the
+    T#). Run `gta6-t331` did not reach it in 160 s; its present count did
+    not move between two samples a second apart at 110 s, which does not
+    establish a stall.
+  - **Compute `0x168e0fa1`: GPU hang on the render engine (open).** The xe
+    devcoredump stops behind its walker. Every bound buffer access in the
+    program now follows the V#'s OOB_SELECT rule (RDNA2 ISA table 35, word 3
+    bits 29:28): selects 0 and 3 test the index and the offset, 1 the index
+    only, 2 the byte range. Out-of-range reads return zero and writes are
+    dropped. Three runs on 330 with that guard still hung, so out-of-bounds
+    accesses through bound slots are not the cause of this hang. A CPU model
+    of one of its three loops, run on buffer bytes copied when it was bound,
+    reached 19 iterations at most, but those bytes predate the GPU work
+    queued before it, so the model does not bound the loop on the GPU.
+    The first loop walks a list: each pass loads two dwords at the next
+    index of the V# in `s[16:19]` and a lane leaves only when the second
+    dword is negative. A read past the V#'s range returns zero, so the loop
+    ends only if the bytes the GPU sees hold that terminator. The bind-time
+    copy above did, which points at the bytes the dispatch reads rather than
+    at the loop's translation; which earlier work writes them is not
+    established. Two cold-cache runs on translator 334 (2026-11-30) lost the
+    device about 140 s in, right after creating this pipeline. On translator
+    338 a warm-cache run lost it at 139 s, about 6 s after the module was
+    written (xe job timeout, IPEHR `0x7a000a04`). The ended-wave loop exit of
+    translator 338 does not touch this program: its SPIR-V is byte-identical
+    on 334 and 338. Which kernel the walker held, and whether a loop or a
+    barrier is waiting, is not yet established.
+- **Second precompile stall (open, 2026-11-30, translator 334).** The
+  command processor waits on the precompile of one compute recipe
+  (`2f0da01967e62695`, module crc `0x9167efae`, 1,026,789 SPIR-V words, guest
+  wave64 split on an 8-lane subgroup) with the guest clock held. On the Arc
+  A770 (Mesa ANV 26.3 development build) the time goes to register
+  allocation. The module inlines 1213 copies of the guest device address
+  walk: 1052 from scalar loads (695 first-page, 357 next-page) and 161 from
+  vector loads (89 and 72). One walk alone compiles to 145 instructions and
+  12 sends.
+  - **Compile time against walk copies kept.** Offline, the same recipe with
+    the extra walk calls replaced by their address, no pipeline cache:
+
+    | Copies kept | Pipeline creation | Instructions | Spills |
+    | --- | --- | --- | --- |
+    | 0 | 44.7 s | 190,322 | 3,872 |
+    | 256 | 69.2 s | 247,057 | 4,160 |
+    | 289 | 76.0 s | 247,434 | 4,017 |
+    | 350 | 85.8 s | 263,499 | 4,412 |
+    | 420 | 180.2 s | 334,375 | 9,172 |
+    | 510 | 721 s | 486,684 | 21,134 |
+    | 1213 (as emitted) | not finished in 1800 s (about 12 GB resident) | | |
+
+    In-game compiles of the same pipeline with copies stubbed agree: 0
+    copies 43.6 s, 152 copies 58.4 s, 256 copies 71.5 s. The guest clock is
+    held while the command processor waits, so the title survives a compile
+    of that length.
+  - **Measured costs of the reductions (each one alone):**
+    - Loops cost compile time, and the cost depends on the module: 289
+      copies take 76.1 s straight and 105.7 s with each copy inside its own
+      loop (about 0.1 s per loop), while the combination below pays about
+      0.5 s per loop.
+    - Translating the five busiest scalar bases once per definition instead
+      of at every load removes 717 walk calls (7 definitions). The 510 calls
+      left compile in 721 s, so this alone is not enough.
+  - **Combined:** with those bases removed and each remaining load's
+    next-page walk folded into its first walk (one loop of one or two
+    passes per load), 338 walk calls and 172 loops remain. The module
+    compiles in 166.3 s (333,685 instructions, 9,793 spills, max live 477).
+  - **Excluded:** rewriting the walk with 32-bit index arithmetic and vector
+    bitcasts. In a module with one walk call it compiles to the same 145
+    instructions, 12 sends and 1910 cycles: the driver already narrows it.
+    The same rewrite on the 510-call module hit the 600 s limit and gave no
+    number.
+  - **Open:** the driver cache would serve later runs, but the module as
+    emitted did not finish its first compile in 1800 s. The measurements put
+    the target at about 350 walk copies or fewer in this module.
 - **Visual defect (open): vertical bands.** From the legal-notices screen on,
   several captures of a static menu show dark vertical bands over the
   background and the selection bar, changing from one capture to the next
