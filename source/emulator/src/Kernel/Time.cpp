@@ -130,6 +130,16 @@ int KYTY_SYSV_ABI KernelClockGettime(KernelClockid clock_id, KernelTimespec* tp)
 		return KERNEL_ERROR_EINVAL;
 	}
 
+	if (source == KernelClockSource::Monotonic)
+	{
+		// The held guest clock: monotonic deadlines and deltas the guest builds from it skip held host time.
+		const uint64_t counter   = TimePort::GetGuestHostCounter();
+		const uint64_t frequency = Core::Timer::QueryPerformanceFrequency();
+		tp->tv_sec               = static_cast<int64_t>(counter / frequency);
+		tp->tv_nsec              = static_cast<int64_t>(counter % frequency * 1000000000u / frequency);
+		return OK;
+	}
+
 	timespec t {};
 	int      result = clock_gettime(pclock_id, &t);
 	tp->tv_sec      = t.tv_sec;
@@ -257,7 +267,7 @@ uint64_t KYTY_SYSV_ABI KernelGetTscFrequency()
 
 uint64_t KYTY_SYSV_ABI KernelReadTsc()
 {
-	return Core::Timer::QueryPerformanceCounter();
+	return TimePort::GetGuestHostCounter();
 }
 
 uint64_t KYTY_SYSV_ABI KernelGetProcessTime()

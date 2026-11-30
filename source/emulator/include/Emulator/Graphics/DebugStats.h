@@ -438,6 +438,8 @@ struct DebugStatsPerformanceSnapshot
 	// Gauges: compiles running now, and how long the oldest current wait has lasted.
 	uint64_t compute_precompile_running         = 0;
 	uint64_t compute_precompile_waiting_ns      = 0;
+	// Gauge: host time the guest clock has been held for synchronous builds since boot.
+	uint64_t guest_clock_held_ns                = 0;
 	uint64_t shader_translation_cache_hits      = 0;
 	uint64_t shader_translation_cache_misses    = 0;
 	uint64_t shader_translation_cache_evictions = 0;

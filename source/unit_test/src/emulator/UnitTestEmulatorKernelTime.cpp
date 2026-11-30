@@ -3,7 +3,9 @@
 #include "Emulator/Kernel/HostTime.h"
 #include "Emulator/Kernel/TimePort.h"
 
+#include <chrono>
 #include <ctime>
+#include <thread>
 
 UT_BEGIN(EmulatorKernelTime);
 
@@ -58,6 +60,33 @@ TEST(EmulatorKernelTime, TimePortUsesInstalledProviderAndRestoresFallback)
 
 	Kyty::Kernel::TimePort::Install({});
 	EXPECT_GT(Kyty::Kernel::TimePort::GetFrequency(), 0u);
+}
+
+// A held guest clock stands still until the last nested hold ends, then
+// resumes from where it stopped: the held span never becomes guest time.
+TEST(EmulatorKernelTime, HeldGuestClockStandsStillAndResumesWhereItStopped)
+{
+	namespace TimePort = Kyty::Kernel::TimePort;
+	TimePort::Install({});
+	const uint64_t held_before = TimePort::GetGuestClockHeldNs();
+	const uint64_t slept_ticks = TimePort::GetFrequency() / 50u;
+	uint64_t       frozen      = 0;
+	uint64_t       frozen_process = 0;
+	{
+		const TimePort::GuestClockHold outer;
+		frozen         = TimePort::GetGuestHostCounter();
+		frozen_process = TimePort::GetCounter();
+		{
+			const TimePort::GuestClockHold inner;
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+		EXPECT_EQ(TimePort::GetGuestHostCounter(), frozen);
+		EXPECT_EQ(TimePort::GetCounter(), frozen_process);
+	}
+	const uint64_t resumed = TimePort::GetGuestHostCounter();
+	EXPECT_GE(resumed, frozen);
+	EXPECT_LT(resumed - frozen, slept_ticks);
+	EXPECT_GE(TimePort::GetGuestClockHeldNs() - held_before, 20000000u);
 }
 
 UT_END();

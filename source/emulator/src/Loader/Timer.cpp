@@ -11,7 +11,8 @@
 
 namespace Kyty::Loader::Timer {
 
-static Core::Timer g_timer;
+// Guest process time starts here and runs on the held guest clock.
+static uint64_t g_start = 0;
 
 void TimerSubsystem::Init([[maybe_unused]] Core::SubsystemsList* parent)
 {
@@ -25,12 +26,12 @@ void TimerSubsystem::Destroy([[maybe_unused]] Core::SubsystemsList* parent) {}
 
 void Start()
 {
-	g_timer.Start();
+	g_start = Kernel::TimePort::GetGuestHostCounter();
 }
 
 double GetTimeMs()
 {
-	return g_timer.GetTimeMs();
+	return 1000.0 * static_cast<double>(GetCounter()) / static_cast<double>(GetFrequency());
 }
 
 Core::Time GetTime()
@@ -40,12 +41,12 @@ Core::Time GetTime()
 
 uint64_t GetCounter()
 {
-	return g_timer.GetTicks();
+	return Kernel::TimePort::GetGuestHostCounter() - g_start;
 }
 
 uint64_t GetFrequency()
 {
-	return g_timer.GetFrequency();
+	return Core::Timer::QueryPerformanceFrequency();
 }
 
 } // namespace Kyty::Loader::Timer

@@ -1,6 +1,7 @@
 #include "Emulator/Kernel/Pthread.h"
 #include "PthreadInternal.h"
 #include "Emulator/Kernel/Errors.h"
+#include "Emulator/Kernel/TimePort.h"
 
 #include "Kyty/Core/Common.h"
 #include "Kyty/Core/DateTime.h"
@@ -918,11 +919,25 @@ void PthreadSetHostThreadDtors(host_thread_dtors_func_t dtors)
 	g_pthread_context->SetHostThreadDtors(dtors);
 }
 
+// Sleeps `nanos` of guest time. Time the guest clock is held (host-only work such as a pipeline build) does
+// not count toward the sleep, as it counts toward no guest clock: a guest watchdog that sleeps one second and
+// then compares heartbeats sees one second pass, as on the console.
+static void SleepGuestNanos(uint64_t nanos)
+{
+	PthreadInterruptibleScope any_syscall;
+	const uint64_t            start = TimePort::GetGuestHostCounter();
+	uint64_t                  slept = 0;
+	do
+	{
+		Core::Thread::SleepNano(nanos - slept);
+		slept = TimePort::GuestNanosSince(start);
+	} while (slept < nanos);
+}
+
 int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds)
 {
 	KYTY_GUEST_WAIT(PthreadWaitKind::Sleep, nullptr);
-	PthreadInterruptibleScope any_syscall;
-	Core::Thread::SleepMicro(microseconds);
+	SleepGuestNanos(static_cast<uint64_t>(microseconds) * 1000u);
 	return OK;
 }
 
@@ -933,10 +948,7 @@ unsigned int KYTY_SYSV_ABI KernelSleep(unsigned int seconds)
 	KYTY_GUEST_WAIT(PthreadWaitKind::Sleep, nullptr);
 	Core::Timer t;
 	t.Start();
-	{
-		PthreadInterruptibleScope any_syscall;
-		Core::Thread::SleepNano(static_cast<uint64_t>(seconds) * 1000000000u);
-	}
+	SleepGuestNanos(static_cast<uint64_t>(seconds) * 1000000000u);
 	double ts = t.GetTimeS();
 	KYTY_LOG_DEBUG("\tactual: %g seconds\n", ts);
 	return OK;
@@ -963,10 +975,7 @@ int KYTY_SYSV_ABI KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rm
 
 	Core::Timer t;
 	t.Start();
-	{
-		PthreadInterruptibleScope any_syscall;
-		Core::Thread::SleepNano(nanos);
-	}
+	SleepGuestNanos(nanos);
 	double ts = t.GetTimeS();
 	KYTY_LOG_DEBUG("\tactual: %g nanoseconds\n", ts * 1000000000.0);
 

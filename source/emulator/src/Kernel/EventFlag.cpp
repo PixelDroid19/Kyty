@@ -4,10 +4,10 @@
 #include "Kyty/Core/DbgAssert.h"
 #include "Kyty/Core/String.h"
 #include "Kyty/Core/Threads.h"
-#include "Kyty/Core/Timer.h"
 
 #include "Emulator/Kernel/Errors.h"
 #include "Emulator/Kernel/Pthread.h"
+#include "Emulator/Kernel/TimePort.h"
 #include "Emulator/Kernel/Trace.h"
 #include "Emulator/Log.h"
 
@@ -213,8 +213,7 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 	}
 
 	uint32_t    elapsed = 0;
-	Core::Timer t;
-	t.Start();
+	const uint64_t wait_start = TimePort::GetGuestHostCounter();
 	const auto condition_satisfied = [this, bits, wait_mode]
 	{ return (wait_mode == WaitMode::And && (m_bits & bits) == bits) || (wait_mode == WaitMode::Or && (m_bits & bits) != 0); };
 	if (m_status == Status::Deleted)
@@ -252,7 +251,7 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		{
 			PthreadInterruptibleWaitFor(&m_cond_var, &m_mutex, micros - elapsed);
 		}
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		elapsed = static_cast<uint32_t>(TimePort::GuestNanosSince(wait_start) / 1000u);
 		if (m_status == Status::Deleted)
 		{
 			if (result != nullptr)
@@ -300,7 +299,7 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 			m_cond_var.SignalAll();
 		}
 
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		elapsed = static_cast<uint32_t>(TimePort::GuestNanosSince(wait_start) / 1000u);
 
 		if (m_status == Status::Canceled)
 		{
@@ -469,6 +468,7 @@ int KYTY_SYSV_ABI KernelDeleteEventFlag(KernelEventFlag ef)
 
 	return object->Delete() == KernelEventFlagPrivate::Result::Ok ? OK : KERNEL_ERROR_EACCES;
 }
+
 
 int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, uint32_t wait_mode, uint64_t* result_pat,
                                       KernelUseconds* timeout)
