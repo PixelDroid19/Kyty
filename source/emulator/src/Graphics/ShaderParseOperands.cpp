@@ -53,6 +53,11 @@ ShaderOperand operand_parse(uint32_t code)
 			case 251: ret.type = ShaderOperandType::VccZ; break;
 			case 252: ret.type = ShaderOperandType::ExecZ; break;
 			case 253: ret.type = ShaderOperandType::Scc; break;
+			case 235:
+			case 237:
+				ret.type        = ShaderOperandType::MemoryAperture;
+				ret.register_id = static_cast<int>(code);
+				break;
 			case 255:
 				ret.type = ShaderOperandType::LiteralConstant;
 				ret.size = 0;

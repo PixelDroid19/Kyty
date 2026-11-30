@@ -1,5 +1,8 @@
 #include "ShaderParseInternal.h"
 
+#include <algorithm>
+#include <iterator>
+
 #ifdef KYTY_EMU_ENABLED
 
 namespace Kyty::Libs::Graphics {
@@ -59,8 +62,20 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 	uint32_t d16   = next_gen ? (buffer[1] >> 31u) & 0x1u : 0u;
 
 	// BVH has a separate address tuple and a 128-bit resource, not a texture.
-	if (next_gen && opcode == 0xe6u) { return shader_parse_bvh(pc, src, buffer, dst, next_gen); }
-	if (next_gen && opcode == 0xe7u) { KYTY_NI("image_bvh64_intersect_ray"); }
+	if (next_gen && (opcode == 0xe6u || opcode == 0xe7u)) { return shader_parse_bvh(pc, src, buffer, dst, next_gen); }
+	// The *_a sample and gather4 variants (0xA0-0xDF) are the base opcode with bit 7 set
+	// and take the base opcode's operands; the first shaders seen with them pass exactly
+	// the base address VGPRs. What the bit changes is not established: it is set only on
+	// samples with implicit derivatives, and the guest ORs a quad mask into S# dword 3
+	// bits the sampler does not define, so the risk is LOD or anisotropy selection.
+	// They sample as the base opcode.
+	static constexpr uint32_t kAdjustVariants[] = {0xA0u, 0xA1u, 0xA5u, 0xA6u, 0xA8u, 0xA9u, 0xADu, 0xAEu, 0xB0u, 0xB1u, 0xB5u,
+	                                               0xB6u, 0xB8u, 0xB9u, 0xBDu, 0xBEu, 0xC0u, 0xC1u, 0xC5u, 0xC6u, 0xC8u, 0xC9u,
+	                                               0xCDu, 0xCEu, 0xD0u, 0xD1u, 0xD5u, 0xD6u, 0xD8u, 0xD9u, 0xDDu, 0xDEu};
+	if (next_gen && std::find(std::begin(kAdjustVariants), std::end(kAdjustVariants), opcode) != std::end(kAdjustVariants))
+	{
+		opcode -= 0x80u;
+	}
 
 	EXIT_NOT_IMPLEMENTED(da == 1);
 	EXIT_NOT_IMPLEMENTED(r128 == 1);
@@ -238,15 +253,6 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 		case 0x1D: KYTY_NI("image_atomic_fcmpswap"); break;
 		case 0x1E: KYTY_NI("image_atomic_fmin"); break;
 		case 0x1F: KYTY_NI("image_atomic_fmax"); break;
-		case 0xA0:
-			// image_sample_a: image_sample with opcode bit 7 set. Its operands are
-			// image_sample's: the first shader seen with it passes the two
-			// interpolated UV VGPRs of a 2D sample and no further operand or dword.
-			// What the bit changes is not established; it is set only on samples
-			// with implicit derivatives, so the risk is LOD or anisotropy selection.
-			// It samples as image_sample.
-			EXIT_NOT_IMPLEMENTED(!next_gen);
-			[[fallthrough]];
 		case 0x20:
 			inst.type        = ShaderInstructionType::ImageSample;
 			inst.src[0].size = 3;
@@ -654,37 +660,6 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 		case 0x6F: KYTY_NI("image_sample_c_cd_cl_o"); break;
 		case 0x7E: KYTY_NI("image_rsrc256"); break;
 		case 0x7F: KYTY_NI("image_sampler"); break;
-		case 0xA1: KYTY_NI("image_sample_cl_a"); break;
-		case 0xA5: KYTY_NI("image_sample_b_a"); break;
-		case 0xA6: KYTY_NI("image_sample_b_cl_a"); break;
-		case 0xA8: KYTY_NI("image_sample_c_a"); break;
-		case 0xA9: KYTY_NI("image_sample_c_cl_a"); break;
-		case 0xAD: KYTY_NI("image_sample_c_b_a"); break;
-		case 0xAE: KYTY_NI("image_sample_c_b_cl_a"); break;
-		case 0xB0: KYTY_NI("image_sample_o_a"); break;
-		case 0xB1: KYTY_NI("image_sample_cl_o_a"); break;
-		case 0xB5: KYTY_NI("image_sample_b_o_a"); break;
-		case 0xB6: KYTY_NI("image_sample_b_cl_o_a"); break;
-		case 0xB8: KYTY_NI("image_sample_c_o_a"); break;
-		case 0xB9: KYTY_NI("image_sample_c_cl_o_a"); break;
-		case 0xBD: KYTY_NI("image_sample_c_b_o_a"); break;
-		case 0xBE: KYTY_NI("image_sample_c_b_cl_o_a"); break;
-		case 0xC0: KYTY_NI("image_gather4_a"); break;
-		case 0xC1: KYTY_NI("image_gather4_cl_a"); break;
-		case 0xC5: KYTY_NI("image_gather4_b_a"); break;
-		case 0xC6: KYTY_NI("image_gather4_b_cl_a"); break;
-		case 0xC8: KYTY_NI("image_gather4_c_a"); break;
-		case 0xC9: KYTY_NI("image_gather4_c_cl_a"); break;
-		case 0xCD: KYTY_NI("image_gather4_c_b_a"); break;
-		case 0xCE: KYTY_NI("image_gather4_c_b_cl_a"); break;
-		case 0xD0: KYTY_NI("image_gather4_o_a"); break;
-		case 0xD1: KYTY_NI("image_gather4_cl_o_a"); break;
-		case 0xD5: KYTY_NI("image_gather4_b_o_a"); break;
-		case 0xD6: KYTY_NI("image_gather4_b_cl_o_a"); break;
-		case 0xD8: KYTY_NI("image_gather4_c_o_a"); break;
-		case 0xD9: KYTY_NI("image_gather4_c_cl_o_a"); break;
-		case 0xDD: KYTY_NI("image_gather4_c_b_o_a"); break;
-		case 0xDE: KYTY_NI("image_gather4_c_b_cl_o_a"); break;
 
 		default: KYTY_UNKNOWN_OP();
 	}

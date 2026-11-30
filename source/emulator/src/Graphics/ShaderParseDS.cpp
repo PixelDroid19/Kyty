@@ -206,8 +206,18 @@ KYTY_SHADER_PARSER(shader_parse_ds)
 			inst.ds_offset = DsSingleOffset(offset0, offset1);
 			break;
 		case 0x11: KYTY_NI("ds_cmpst_f32"); break;
-		case 0x12: KYTY_NI("ds_min_f32"); break;
-		case 0x13: KYTY_NI("ds_max_f32"); break;
+		case 0x12:
+		case 0x13:
+			// One data operand (min/max against memory); a distinct DATA1 would be the
+			// compare-swap form the ISA pseudo-code describes, which is not decoded.
+			EXIT_NOT_IMPLEMENTED(gds != 0 || (data1 != 0 && data1 != data0));
+			inst.type      = opcode == 0x12 ? ShaderInstructionType::DsMinF32 : ShaderInstructionType::DsMaxF32;
+			inst.format    = ShaderInstructionFormat::VaddrVdataOffset;
+			inst.src[0]    = operand_parse(addr + 256);
+			inst.src[1]    = operand_parse(data0 + 256);
+			inst.src_num   = 2;
+			inst.ds_offset = DsSingleOffset(offset0, offset1);
+			break;
 		case 0x14: KYTY_NI("ds_nop"); break;
 		case 0x18: KYTY_NI("ds_gws_sema_release_all"); break;
 		case 0x19: KYTY_NI("ds_gws_init"); break;
@@ -215,8 +225,14 @@ KYTY_SHADER_PARSER(shader_parse_ds)
 		case 0x1B: KYTY_NI("ds_gws_sema_br"); break;
 		case 0x1C: KYTY_NI("ds_gws_sema_p"); break;
 		case 0x1D: KYTY_NI("ds_gws_barrier"); break;
-		case 0x1E: KYTY_NI("ds_write_b8"); break;
-		case 0x1F: KYTY_NI("ds_write_b16"); break;
+		case 0x1E:
+			DecodeDsWrite(&inst, addr, data0, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsWriteB8;
+			break;
+		case 0x1F:
+			DecodeDsWrite(&inst, addr, data0, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsWriteB16;
+			break;
 		case 0x20:
 			inst.type = ShaderInstructionType::DsAddRtnU32;
 			inst.format = ShaderInstructionFormat::VdstVaddrVdataOffset;
@@ -300,10 +316,22 @@ KYTY_SHADER_PARSER(shader_parse_ds)
 			inst.src_num   = 1;
 			inst.ds_offset = static_cast<uint16_t>((offset1 << 8u) | offset0);
 			break;
-		case 0x39: KYTY_NI("ds_read_i8"); break;
-		case 0x3A: KYTY_NI("ds_read_u8"); break;
-		case 0x3B: KYTY_NI("ds_read_i16"); break;
-		case 0x3C: KYTY_NI("ds_read_u16"); break;
+		case 0x39:
+			DecodeDsRead(&inst, vdst, addr, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsReadI8;
+			break;
+		case 0x3A:
+			DecodeDsRead(&inst, vdst, addr, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsReadU8;
+			break;
+		case 0x3B:
+			DecodeDsRead(&inst, vdst, addr, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsReadI16;
+			break;
+		case 0x3C:
+			DecodeDsRead(&inst, vdst, addr, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsReadU16;
+			break;
 		case 0x3d:
 		case 0x3e:
 			EXIT_NOT_IMPLEMENTED(gds == 0 || (offset0 & 3u) != 0);

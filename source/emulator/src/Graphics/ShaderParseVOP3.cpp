@@ -792,12 +792,12 @@ KYTY_SHADER_PARSER(shader_parse_vop3)
 		case 0x157: inst.type = ShaderInstructionType::VMed3F32; break;
 		case 0x158: inst.type = ShaderInstructionType::VMed3I32; break;
 		case 0x159: inst.type = ShaderInstructionType::VMed3U32; break;
-		case 0x15A: KYTY_NI("v_sad_u8"); break;
-		case 0x15B: KYTY_NI("v_sad_hi_u8"); break;
-		case 0x15C: KYTY_NI("v_sad_u16"); break;
+		case 0x15A: inst.type = ShaderInstructionType::VSadU8; break;
+		case 0x15B: inst.type = ShaderInstructionType::VSadHiU8; break;
+		case 0x15C: inst.type = ShaderInstructionType::VSadU16; break;
 		case 0x15d: inst.type = ShaderInstructionType::VSadU32; break;
 		case 0x15E: inst.type = ShaderInstructionType::VCvtPkU8F32; break;
-		case 0x15F: KYTY_NI("v_div_fixup_f32"); break;
+		case 0x15F: inst.type = ShaderInstructionType::VDivFixupF32; break;
 		case 0x160: KYTY_NI("v_div_fixup_f64"); break;
 		case 0x161: KYTY_NI("v_lshl_b64"); break;
 		case 0x162: KYTY_NI("v_lshr_b64"); break;
@@ -827,11 +827,17 @@ KYTY_SHADER_PARSER(shader_parse_vop3)
 			inst.format  = ShaderInstructionFormat::SVdstSVsrc0SVsrc1;
 			inst.src_num = 2;
 			break;
-		case 0x16D: KYTY_NI("v_div_scale_f32"); break;
+		case 0x16D:
+			// VOP3B: the scale-quotient flag goes to SDST (VCC in compiled divides).
+			inst.type      = ShaderInstructionType::VDivScaleF32;
+			inst.format    = ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Vsrc2;
+			inst.dst2      = operand_parse(sdst);
+			inst.dst2.size = inst.dst2.type == ShaderOperandType::VccHi ? 1 : 2;
+			break;
 		case 0x16E: KYTY_NI("v_div_scale_f64"); break;
-		case 0x16F: KYTY_NI("v_div_fmas_f32"); break;
+		case 0x16F: inst.type = ShaderInstructionType::VDivFmasF32; break;
 		case 0x170: KYTY_NI("v_div_fmas_f64"); break;
-		case 0x171: KYTY_NI("v_msad_u8"); break;
+		case 0x171: inst.type = ShaderInstructionType::VMsadU8; break;
 		case 0x174: KYTY_NI("v_trig_preop_f64"); break;
 		case 0x175: KYTY_NI("v_mqsad_u32_u8"); break;
 		case 0x176:
@@ -849,6 +855,16 @@ KYTY_SHADER_PARSER(shader_parse_vop3)
 				KYTY_NI("v_xor3_b32");
 			}
 			inst.type = ShaderInstructionType::VXor3B32;
+			break;
+		case 0x2FF:
+		case 0x300:
+		case 0x301:
+			inst.type = opcode == 0x2FF ? ShaderInstructionType::VLshlrevB64
+			                            : (opcode == 0x300 ? ShaderInstructionType::VLshrrevB64 : ShaderInstructionType::VAshrrevI64);
+			inst.format      = ShaderInstructionFormat::Vdst2Vsrc0Vsrc1Pair;
+			inst.src_num     = 2;
+			inst.dst.size    = 2;
+			inst.src[1].size = 2;
 			break;
 		case 0x303: binary16(ShaderInstructionType::VAddU16); break;
 		case 0x304: binary16(ShaderInstructionType::VSubU16); break;
@@ -871,7 +887,7 @@ KYTY_SHADER_PARSER(shader_parse_vop3)
 			inst.format    = ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1;
 			inst.src_num   = 2;
 			inst.dst2      = operand_parse(sdst);
-			inst.dst2.size = 2;
+			inst.dst2.size = inst.dst2.type == ShaderOperandType::VccHi ? 1 : 2;
 			break;
 		case 0x310:
 			// Gen5 v_sub_co_u32: D = S0 - S1, SDST = S1 > S0.
@@ -883,7 +899,7 @@ KYTY_SHADER_PARSER(shader_parse_vop3)
 			inst.format    = ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1;
 			inst.src_num   = 2;
 			inst.dst2      = operand_parse(sdst);
-			inst.dst2.size = 2;
+			inst.dst2.size = inst.dst2.type == ShaderOperandType::VccHi ? 1 : 2;
 			break;
 		case 0x311: binary16(ShaderInstructionType::VPackB32F16); break;
 		case 0x312: KYTY_NI("v_cvt_pknorm_i16_f16"); break;
@@ -900,7 +916,7 @@ KYTY_SHADER_PARSER(shader_parse_vop3)
 			inst.format    = ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1;
 			inst.src_num   = 2;
 			inst.dst2      = operand_parse(sdst);
-			inst.dst2.size = 2;
+			inst.dst2.size = inst.dst2.type == ShaderOperandType::VccHi ? 1 : 2;
 			break;
 		// Mixed-precision FMA has a separate VOP3P encoding and modifiers.
 		case 0x320:

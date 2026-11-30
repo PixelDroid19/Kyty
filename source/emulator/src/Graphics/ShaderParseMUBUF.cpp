@@ -4,6 +4,23 @@
 
 namespace Kyty::Libs::Graphics {
 
+static void SetBufferFormatD16(ShaderInstruction* inst, ShaderInstructionType type, int vgprs)
+{
+	inst->type        = type;
+	inst->format      = vgprs == 1 ? ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen : ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen;
+	inst->src[1].size = 4;
+	inst->dst.size    = vgprs;
+}
+
+// The 64-bit atomics take the data pair in vdata[0:1].
+static void SetBufferAtomicX2(ShaderInstruction* inst, ShaderInstructionType type)
+{
+	inst->type        = type;
+	inst->format      = ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen;
+	inst->src[1].size = 4;
+	inst->dst.size    = 2;
+}
+
 KYTY_SHADER_PARSER(shader_parse_mubuf)
 {
 	EXIT_IF(dst == nullptr);
@@ -123,9 +140,21 @@ KYTY_SHADER_PARSER(shader_parse_mubuf)
 			inst.format      = ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen;
 			inst.src[1].size = 4;
 			break;
-		case 0x09: KYTY_NI("buffer_load_sbyte"); break;
-		case 0x0A: KYTY_NI("buffer_load_ushort"); break;
-		case 0x0B: KYTY_NI("buffer_load_sshort"); break;
+		case 0x09:
+			inst.type        = ShaderInstructionType::BufferLoadSbyte;
+			inst.format      = ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen;
+			inst.src[1].size = 4;
+			break;
+		case 0x0A:
+			inst.type        = ShaderInstructionType::BufferLoadUshort;
+			inst.format      = ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen;
+			inst.src[1].size = 4;
+			break;
+		case 0x0B:
+			inst.type        = ShaderInstructionType::BufferLoadSshort;
+			inst.format      = ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen;
+			inst.src[1].size = 4;
+			break;
 		case 0x0c:
 			inst.type = ShaderInstructionType::BufferLoadDword;
 			inst.format =
@@ -155,8 +184,18 @@ KYTY_SHADER_PARSER(shader_parse_mubuf)
 			inst.src[1].size = 4;
 			inst.dst.size    = 3;
 			break;
-		case 0x18: KYTY_NI("buffer_store_byte"); break;
-		case 0x1A: KYTY_NI("buffer_store_short"); break;
+		case 0x18:
+			inst.type        = ShaderInstructionType::BufferStoreByte;
+			inst.format      = (offen == 1 ? ShaderInstructionFormat::Vdata1VaddrSvSoffsOffen
+			                              : ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen);
+			inst.src[1].size = 4;
+			break;
+		case 0x1A:
+			inst.type        = ShaderInstructionType::BufferStoreShort;
+			inst.format      = (offen == 1 ? ShaderInstructionFormat::Vdata1VaddrSvSoffsOffen
+			                              : ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen);
+			inst.src[1].size = 4;
+			break;
 		case 0x1c:
 			inst.type        = ShaderInstructionType::BufferStoreDword;
 			inst.format      = (offen == 1 ? ShaderInstructionFormat::Vdata1VaddrSvSoffsOffen
@@ -249,25 +288,31 @@ KYTY_SHADER_PARSER(shader_parse_mubuf)
 		case 0x3C: KYTY_NI("buffer_atomic_inc"); break;
 		case 0x3D: KYTY_NI("buffer_atomic_dec"); break;
 		case 0x3E: KYTY_NI("buffer_atomic_fcmpswap"); break;
-		case 0x3F: KYTY_NI("buffer_atomic_fmin"); break;
-		case 0x40: KYTY_NI("buffer_atomic_fmax"); break;
-		case 0x50: KYTY_NI("buffer_atomic_swap_x2"); break;
+		case 0x3F:
+		case 0x40:
+			inst.type        = opcode == 0x3F ? ShaderInstructionType::BufferAtomicFmin : ShaderInstructionType::BufferAtomicFmax;
+			inst.format      = ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen;
+			inst.src[1].size = 4;
+			break;
+		case 0x50: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicSwapX2); break;
 		case 0x51: KYTY_NI("buffer_atomic_cmpswap_x2"); break;
-		case 0x52: KYTY_NI("buffer_atomic_add_x2"); break;
-		case 0x53: KYTY_NI("buffer_atomic_sub_x2"); break;
+		case 0x52: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicAddX2); break;
+		case 0x53: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicSubX2); break;
 		case 0x54: KYTY_NI("buffer_atomic_rsub_x2"); break;
-		case 0x55: KYTY_NI("buffer_atomic_smin_x2"); break;
-		case 0x56: KYTY_NI("buffer_atomic_umin_x2"); break;
-		case 0x57: KYTY_NI("buffer_atomic_smax_x2"); break;
-		case 0x58: KYTY_NI("buffer_atomic_umax_x2"); break;
-		case 0x59: KYTY_NI("buffer_atomic_and_x2"); break;
-		case 0x5A: KYTY_NI("buffer_atomic_or_x2"); break;
-		case 0x5B: KYTY_NI("buffer_atomic_xor_x2"); break;
+		case 0x55: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicSminX2); break;
+		case 0x56: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicUminX2); break;
+		case 0x57: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicSmaxX2); break;
+		case 0x58: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicUmaxX2); break;
+		case 0x59: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicAndX2); break;
+		case 0x5A: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicOrX2); break;
+		case 0x5B: SetBufferAtomicX2(&inst, ShaderInstructionType::BufferAtomicXorX2); break;
 		case 0x5C: KYTY_NI("buffer_atomic_inc_x2"); break;
 		case 0x5D: KYTY_NI("buffer_atomic_dec_x2"); break;
 		case 0x5E: KYTY_NI("buffer_atomic_fcmpswap_x2"); break;
 		case 0x5F: KYTY_NI("buffer_atomic_fmin_x2"); break;
 		case 0x60: KYTY_NI("buffer_atomic_fmax_x2"); break;
+		case 0x26: SetBufferFormatD16(&inst, ShaderInstructionType::BufferLoadFormatD16HiX, 1); break;
+		case 0x27: SetBufferFormatD16(&inst, ShaderInstructionType::BufferStoreFormatD16HiX, 1); break;
 		case 0x71:
 			if (next_gen)
 			{
@@ -277,14 +322,15 @@ KYTY_SHADER_PARSER(shader_parse_mubuf)
 				KYTY_NI("buffer_wbinvl1");
 			}
 			break;
-		case 0x80: KYTY_NI("buffer_load_format_d16_x"); break;
-		case 0x81: KYTY_NI("buffer_load_format_d16_xy"); break;
-		case 0x82: KYTY_NI("buffer_load_format_d16_xyz"); break;
-		case 0x83: KYTY_NI("buffer_load_format_d16_xyzw"); break;
-		case 0x84: KYTY_NI("buffer_store_format_d16_x"); break;
-		case 0x85: KYTY_NI("buffer_store_format_d16_xy"); break;
-		case 0x86: KYTY_NI("buffer_store_format_d16_xyz"); break;
-		case 0x87: KYTY_NI("buffer_store_format_d16_xyzw"); break;
+		// D16 formats pack two 16-bit components per VGPR, low half first; an odd count uses the low half of the last.
+		case 0x80: SetBufferFormatD16(&inst, ShaderInstructionType::BufferLoadFormatD16X, 1); break;
+		case 0x81: SetBufferFormatD16(&inst, ShaderInstructionType::BufferLoadFormatD16Xy, 1); break;
+		case 0x82: SetBufferFormatD16(&inst, ShaderInstructionType::BufferLoadFormatD16Xyz, 2); break;
+		case 0x83: SetBufferFormatD16(&inst, ShaderInstructionType::BufferLoadFormatD16Xyzw, 2); break;
+		case 0x84: SetBufferFormatD16(&inst, ShaderInstructionType::BufferStoreFormatD16X, 1); break;
+		case 0x85: SetBufferFormatD16(&inst, ShaderInstructionType::BufferStoreFormatD16Xy, 1); break;
+		case 0x86: SetBufferFormatD16(&inst, ShaderInstructionType::BufferStoreFormatD16Xyz, 2); break;
+		case 0x87: SetBufferFormatD16(&inst, ShaderInstructionType::BufferStoreFormatD16Xyzw, 2); break;
 
 		default: KYTY_UNKNOWN_OP();
 	}

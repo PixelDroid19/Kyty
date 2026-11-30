@@ -206,7 +206,13 @@ KYTY_SHADER_PARSER(shader_parse_sop1)
 			inst.src[0].size = 2;
 			break;
 		case 0x2C: KYTY_NI("s_quadmask_b32"); break;
-		case 0x2D: KYTY_NI("s_quadmask_b64"); break;
+		case 0x2D:
+			if (!next_gen) { KYTY_UNKNOWN_OP(); }
+			inst.type        = ShaderInstructionType::SQuadmaskB64;
+			inst.format      = ShaderInstructionFormat::Sdst2Ssrc02;
+			inst.dst.size    = 2;
+			inst.src[0].size = 2;
+			break;
 		case 0x2E: KYTY_NI("s_movrels_b32"); break;
 		case 0x2F: KYTY_NI("s_movrels_b64"); break;
 		case 0x30: KYTY_NI("s_movreld_b32"); break;
@@ -223,6 +229,12 @@ KYTY_SHADER_PARSER(shader_parse_sop1)
 			inst.format      = ShaderInstructionFormat::Sdst2Ssrc02;
 			inst.dst.size    = 2;
 			inst.src[0].size = 2;
+			break;
+		case 0x3b:
+			if (!next_gen) { KYTY_UNKNOWN_OP(); }
+			inst.type     = ShaderInstructionType::SBitreplicateB64B32;
+			inst.format   = ShaderInstructionFormat::Sdst2Ssrc0;
+			inst.dst.size = 2;
 			break;
 		case 0x3c:
 		case 0x3d:

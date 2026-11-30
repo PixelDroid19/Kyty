@@ -41,11 +41,11 @@ KYTY_SHADER_PARSER(shader_parse_exp)
 	// color MRT forms other than the kill path.
 	if (target <= 0x07u)
 	{
-		if (done != 0 && compr != 0 && en == 0x0u)
+		if (done != 0 && en == 0x0u)
 		{
-			// Null export (no channels). Any MRT target may terminate a discard
-			// block when preceded by exec=0; outside that pattern MRT1-7 are
-			// no-ops that close the export sequence.
+			// Null export (no channels, so COMPR selects nothing). Any MRT target
+			// may terminate a discard block when preceded by exec=0; outside that
+			// pattern MRT1-7 are no-ops that close the export sequence.
 			static const ShaderInstructionFormat::Format k_null[] = {
 			    ShaderInstructionFormat::Mrt0OffOffComprVmDone,
 			    ShaderInstructionFormat::Mrt1OffOffComprVmDone,
