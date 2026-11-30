@@ -155,6 +155,7 @@ KYTY_HW_CTX_PARSER(hw_ctx_set_window_offset);
 KYTY_HW_SH_PARSER(hw_sh_set_cs_num_thread);
 KYTY_HW_SH_PARSER(hw_sh_set_cs_pgm);
 KYTY_HW_SH_PARSER(hw_sh_set_cs_resource_limits);
+KYTY_HW_SH_PARSER(hw_sh_set_user_accum);
 KYTY_HW_SH_PARSER(hw_sh_set_cs_rsrc);
 KYTY_HW_SH_PARSER(hw_sh_set_cs_shader);
 KYTY_HW_SH_PARSER(hw_sh_set_cs_user_sgpr);

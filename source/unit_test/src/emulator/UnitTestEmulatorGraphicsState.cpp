@@ -3954,6 +3954,15 @@ TEST(EmulatorGraphicsState, OneChannelAltRevSwapExportsWIntoTheChannel)
 	ctx.SetColorInfo(0, info);
 	EXPECT_EQ(ShaderColorExportSourceComponent(ctx.GetShaderRegisters().target_output_order[0], 0), 0u);
 	EXPECT_EQ(ResolveRenderTextureFormat(0x1u, 0x0u, 0x3u).format, RenderTextureFormat::R8Unorm);
+	EXPECT_EQ(ResolveRenderTextureFormat(0x2u, 0x0u, 0x3u).format, RenderTextureFormat::R16Unorm);
+}
+
+TEST(EmulatorGraphicsState, ResolvesSixteenBitUnormRenderTarget)
+{
+	const auto format = ResolveRenderTextureFormat(0x2u, 0x0u, 0x0u);
+	EXPECT_EQ(format.format, RenderTextureFormat::R16Unorm);
+	EXPECT_EQ(format.bytes_per_element, 2u);
+	EXPECT_EQ(RenderTextureBytesPerElement(RenderTextureFormat::R16Unorm), 2u);
 }
 
 TEST(EmulatorGraphicsState, ResolvesObservedTwoChannelFloatRenderTarget)
@@ -9105,7 +9114,7 @@ TEST(EmulatorGraphicsState, DiscardsStoresThroughLoadedAllZeroDescriptor)
 	parse(zero_eud, &zero_input);
 	EXPECT_EQ(zero_input.bind.textures2D.textures_num, 0);
 	EXPECT_EQ(zero_input.bind.zero_descriptor_loads.loads_num, 1);
-	EXPECT_TRUE(ShaderImageStoreTargetsZeroResource(zero_input.bind, store));
+	EXPECT_TRUE(ShaderImageWriteTargetsZeroResource(zero_input.bind, store));
 	ShaderCalcBindingIndices(&zero_input.bind);
 	EXPECT_FALSE(SpirvGenerateSource(code, nullptr, nullptr, &zero_input).ContainsStr("OpImageWrite"));
 
@@ -9116,7 +9125,54 @@ TEST(EmulatorGraphicsState, DiscardsStoresThroughLoadedAllZeroDescriptor)
 	ShaderComputeInputInfo image_input {};
 	parse(image_eud, &image_input);
 	EXPECT_EQ(image_input.bind.textures2D.textures_num, 1);
-	EXPECT_FALSE(ShaderImageStoreTargetsZeroResource(image_input.bind, store));
+	EXPECT_FALSE(ShaderImageWriteTargetsZeroResource(image_input.bind, store));
+
+	// image_atomic_or v12, v[2:3], s[4:11] through the all-zero T#: the write is discarded and,
+	// with GLC, the returned pre-op value is zero.
+	const auto atomic_source = [&](bool return_old_value)
+	{
+		ShaderInstruction atomic {};
+		atomic.pc                    = 0x10;
+		atomic.type                  = ShaderInstructionType::ImageAtomicOr;
+		atomic.format                = ShaderInstructionFormat::Vdata1Vaddr2StVsrc2Dmask1;
+		atomic.dst                   = {.type = ShaderOperandType::Vgpr, .register_id = 12, .size = 1};
+		atomic.src[0]                = {.type = ShaderOperandType::Vgpr, .register_id = 2, .size = 2};
+		atomic.src[1]                = {.type = ShaderOperandType::Sgpr, .register_id = 4, .size = 8};
+		atomic.src[2]                = {.type = ShaderOperandType::Vgpr, .register_id = 12, .size = 1};
+		atomic.src_num               = 3;
+		atomic.mimg_dimension        = 1;
+		atomic.mimg_dmask            = 1;
+		atomic.mimg_return_old_value = return_old_value;
+		ShaderCode atomic_code;
+		atomic_code.SetType(ShaderType::Compute);
+		atomic_code.GetInstructions().Add(texture_load);
+		atomic_code.GetInstructions().Add(atomic);
+		atomic_code.GetInstructions().Add(end);
+		EXPECT_TRUE(Core::VirtualMemory::CopyToGuest(eud_ptr, zero_eud, sizeof(zero_eud)));
+		ShaderComputeInputInfo atomic_input {};
+		atomic_input.threads_num[0] = 64u;
+		atomic_input.threads_num[1] = atomic_input.threads_num[2] = 1u;
+		ShaderParsedUsage atomic_usage {};
+		ShaderParseUsage2(&user_data, &atomic_usage, &atomic_input.bind, user_sgpr, 16, &atomic_code);
+		EXPECT_EQ(atomic_input.bind.textures2D.textures_num, 0);
+		EXPECT_TRUE(ShaderImageWriteTargetsZeroResource(atomic_input.bind, atomic));
+		ShaderCalcBindingIndices(&atomic_input.bind);
+		return std::string(SpirvGenerateSource(atomic_code, nullptr, nullptr, &atomic_input).c_str());
+	};
+	const auto count_stores = [](const std::string& source)
+	{
+		size_t count = 0;
+		for (size_t at = source.find("OpStore %v12 "); at != std::string::npos; at = source.find("OpStore %v12 ", at + 1))
+		{
+			++count;
+		}
+		return count;
+	};
+	const auto returning = atomic_source(true);
+	const auto discarding = atomic_source(false);
+	EXPECT_EQ(returning.find("OpAtomicOr"), std::string::npos);
+	EXPECT_EQ(discarding.find("OpAtomicOr"), std::string::npos);
+	EXPECT_GT(count_stores(returning), count_stores(discarding)) << "GLC writes the zero return to vdata";
 	EXPECT_TRUE(Core::VirtualMemory::Free(eud_ptr));
 }
 

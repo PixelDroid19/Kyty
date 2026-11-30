@@ -1184,6 +1184,29 @@ uint64_t TileGetStandard64KBOffset(uint32_t x, uint32_t y, uint32_t pitch_elems,
 
 static uint32_t Depth64KBWithinBlockOffset(uint32_t x, uint32_t y, uint32_t bytes_per_element)
 {
+	// The 8bpp equation (a stencil plane) shares the pipe terms of bits 8..11 with the
+	// 16 and 32bpp ones; with x3 at bit 6 those terms leave y3 only to bit 8, so the
+	// micro tile takes y4 at bit 7.
+	if (bytes_per_element == 1u)
+	{
+		uint32_t offset = 0;
+		offset ^= x & 0x0001u;
+		offset ^= (x << 1u) & 0x0004u;
+		offset ^= (x << 2u) & 0x0010u;
+		offset ^= (x << 3u) & 0x0040u;
+		offset ^= (x << 5u) & 0x0300u;
+		offset ^= (x << 4u) & 0x0400u;
+		offset ^= (x << 6u) & 0x0800u;
+		offset ^= (x << 7u) & 0x2000u;
+		offset ^= (x << 8u) & 0x8000u;
+		offset ^= (y << 1u) & 0x0002u;
+		offset ^= (y << 2u) & 0x0008u;
+		offset ^= (y << 3u) & 0x00a0u;
+		offset ^= (y << 5u) & 0x0f00u;
+		offset ^= (y << 6u) & 0x1000u;
+		offset ^= (y << 7u) & 0x4000u;
+		return offset;
+	}
 	if (bytes_per_element == 2u)
 	{
 		uint32_t offset = 0;
@@ -1223,18 +1246,18 @@ static uint32_t Depth64KBWithinBlockOffset(uint32_t x, uint32_t y, uint32_t byte
 uint64_t TileGetDepth64KBOffset(uint32_t x, uint32_t y, uint32_t pitch_elems, uint32_t bytes_per_element,
 	                            uint32_t layer)
 {
-	EXIT_IF(bytes_per_element != 2u && bytes_per_element != 4u);
-	const uint32_t block_width = bytes_per_element == 2u ? 256u : 128u;
+	EXIT_IF(bytes_per_element != 1u && bytes_per_element != 2u && bytes_per_element != 4u);
+	const uint32_t block_width = bytes_per_element <= 2u ? 256u : 128u;
 	if (pitch_elems == 0u || (pitch_elems % block_width) != 0u) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: unsupported condition ignored (continuing)\n"); }
 
-	static constexpr uint32_t k_block_height = 128u;
 	static constexpr uint32_t k_block_bytes = 65536u;
+	const uint32_t            block_height  = k_block_bytes / (block_width * bytes_per_element);
 	const uint32_t            blocks_x      = pitch_elems / block_width;
 	const uint32_t            xb            = x / block_width;
-	const uint32_t            yb            = y / k_block_height;
+	const uint32_t            yb            = y / block_height;
 	const uint64_t            block_index   = static_cast<uint64_t>(yb) * blocks_x + xb;
 	return (block_index * k_block_bytes) +
-	       (Depth64KBWithinBlockOffset(x % block_width, y % k_block_height, bytes_per_element) ^ Sw64kPipeSliceXor(layer));
+	       (Depth64KBWithinBlockOffset(x % block_width, y % block_height, bytes_per_element) ^ Sw64kPipeSliceXor(layer));
 }
 
 void TileGetDepth64KBSliceShift(uint32_t bytes_per_element, uint32_t from_slice, uint32_t to_slice, uint32_t* dx, uint32_t* dy)
@@ -1303,11 +1326,6 @@ void TileConvertDepth64KBToLinear(void* dst, const void* src, uint32_t width, ui
 uint64_t TileGetDepth64KB32Offset(uint32_t x, uint32_t y, uint32_t pitch_elems)
 {
 	return TileGetDepth64KBOffset(x, y, pitch_elems, 4u);
-}
-
-void TileConvertDepth64KB32ToLinear(void* dst, const void* src, uint32_t width, uint32_t height, uint32_t pitch_elems)
-{
-	TileConvertDepth64KBToLinear(dst, src, width, height, pitch_elems, 4u);
 }
 
 static uint32_t Standard4KB32WithinBlockOffset(uint32_t x, uint32_t y)
@@ -1575,10 +1593,10 @@ const StandardVolumePattern* FindStandardVolumePattern(uint32_t bytes_per_elemen
 	return nullptr;
 }
 
-// Address bits inside one block: 12 for 4 KiB, 16 for 64 KiB.
+// Address bits inside one block: 8 for 256 bytes, 12 for 4 KiB, 16 for 64 KiB.
 uint32_t StandardVolumeAddressBits(uint32_t block_bytes)
 {
-	return block_bytes == 4096u ? 12u : (block_bytes == 65536u ? 16u : 0u);
+	return block_bytes == 256u ? 8u : block_bytes == 4096u ? 12u : (block_bytes == 65536u ? 16u : 0u);
 }
 
 uint32_t AxisBits(const StandardVolumePattern& pattern, uint32_t address_bits, VolumeAxis axis)
@@ -2257,8 +2275,8 @@ void TileGetTextureSize(uint32_t dfmt, uint32_t nfmt, uint32_t width, uint32_t h
 	}
 }
 
-void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint32_t pitch, uint32_t levels, uint32_t tile,
-                         TileSizeAlign* total_size, TileSizeOffset* level_sizes, TilePaddedSize* padded_size)
+bool TileTryGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint32_t pitch, uint32_t levels, uint32_t tile,
+                            TileSizeAlign* total_size, TileSizeOffset* level_sizes, TilePaddedSize* padded_size)
 {
 	KYTY_PROFILER_FUNCTION();
 
@@ -2267,7 +2285,10 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 
 	bool pow2 = (IsPowerOfTwo(width) && IsPowerOfTwo(height) && IsPowerOfTwo(pitch));
 
-	EXIT_IF(levels == 0 || levels > 16);
+	if (levels == 0 || levels > 16)
+	{
+		return false;
+	}
 	// Render-target (27) chains share the 64 KiB block geometry and mip
 	// placement of the standard mode; only the in-block swizzle differs.
 	if ((tile == 9u && (ShaderGen5TextureIsBlockCompressed(format) || levels > 1u)) || (tile == 0x1bu && levels > 1u))
@@ -2275,8 +2296,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 		Gen5TextureMipLayout mip_layout {};
 		if (!Gen5GetStandard64KBTextureMipLayout(format, width, height, pitch, levels, &mip_layout))
 		{
-			EXIT("unsupported Gen5 64 KiB mip layout: tile=%u format=%u %ux%u pitch=%u levels=%u\n", tile,
-			     format, width, height, pitch, levels);
+			return false;
 		}
 		if (total_size != nullptr) { *total_size = mip_layout.tiled; }
 		for (uint32_t level = 0u; level < levels; ++level)
@@ -2294,15 +2314,14 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 				                            mip_layout.texels_per_element_y;
 			}
 		}
-		return;
+		return true;
 	}
 	if (tile == 0x18u && levels > 1u && (format == 7u || format == 22u))
 	{
 		Gen5TextureMipLayout mip_layout {};
 		if (!Gen5GetDepth64KBTextureMipLayout(format, width, height, pitch, levels, &mip_layout))
 		{
-			EXIT("unsupported Gen5 depth mip layout: format=%u %ux%u pitch=%u levels=%u\n", format, width, height, pitch,
-			     levels);
+			return false;
 		}
 		if (total_size != nullptr)
 		{
@@ -2322,7 +2341,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 				padded_size[level].height = mip.in_mip_tail ? 128u : ((mip.height + 127u) & ~127u);
 			}
 		}
-		return;
+		return true;
 	}
 
 	FindTextureInfo2(format, width, height, pitch, tile, levels, &infos, &num, pow2);
@@ -2362,7 +2381,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 					padded_size[l].height = i.padded[l].height;
 				}
 			}
-			return;
+			return true;
 		}
 	}
 
@@ -2384,7 +2403,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 			// 64 KiB block grid uses the same sizing math as the depth formats.
 			if (tile == 0x18u && format != 5u && format != 7u && format != 22u)
 			{
-				EXIT("unsupported Gen5 depth tile format: tile=%u format=%u\n", tile, format);
+				return false;
 			}
 
 			const bool     bc1          = (format == 169u || format == 170u);
@@ -2418,7 +2437,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 				padded_size[0].width    = bc1 ? padded_w * 4u : padded_w;
 				padded_size[0].height   = bc1 ? padded_h * 4u : padded_h;
 			}
-			return;
+			return true;
 		}
 
 		// kStandard4KB block dimensions depend on element size: 64x64 (8-bit),
@@ -2433,7 +2452,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 			Gen5TextureMipLayout chain {};
 			if (!Gen5GetStandard256BTextureMipLayout(format, width, height, pitch != 0u ? pitch : width, levels, &chain))
 			{
-				EXIT("unsupported Gen5 SW_256B_S mip chain: format=%u %ux%u levels=%u\n", format, width, height, levels);
+				return false;
 			}
 			if (total_size != nullptr)
 			{
@@ -2453,7 +2472,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 					padded_size[l].height = entry.tiled_size / (entry.tiled_pitch * chain.bytes_per_element) * chain.texels_per_element_y;
 				}
 			}
-			return;
+			return true;
 		}
 		if (tile == 0x05u || tile == 0x01u)
 		{
@@ -2467,14 +2486,19 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 			uint32_t       small_width    = 0;
 			uint32_t       small_height   = 0;
 			const bool     small_block    = tile == 0x01u && TileGetStandard256BBlock(bpp, &small_width, &small_height);
-			EXIT_IF(tile == 0x01u && !small_block);
+			if (tile == 0x01u && !small_block)
+			{
+				return false;
+			}
 			const uint64_t block_width    = small_block ? small_width : (bpp <= 2u ? 64u : (bpp <= 8u ? 32u : 16u));
 			const uint64_t block_height   = small_block ? small_height : (bpp == 1u ? 64u : (bpp <= 4u ? 32u : 16u));
 			const uint64_t padded_width   = (element_pitch + block_width - 1u) & ~(block_width - 1u);
 			const uint64_t padded_height  = (element_height + block_height - 1u) & ~(block_height - 1u);
 			const uint64_t bytes          = static_cast<uint64_t>(padded_width) * padded_height * bpp;
-			EXIT_IF(bytes == 0u || bytes > UINT32_MAX || padded_width > UINT32_MAX / texels_per_element ||
-			        padded_height > UINT32_MAX / texels_per_element);
+			if (bytes == 0u || bytes > UINT32_MAX || padded_width > UINT32_MAX / texels_per_element || padded_height > UINT32_MAX / texels_per_element)
+			{
+				return false;
+			}
 			if (total_size != nullptr)
 			{
 				total_size->size  = static_cast<uint32_t>(bytes);
@@ -2490,7 +2514,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 				padded_size[0].width  = static_cast<uint32_t>(padded_width * texels_per_element);
 				padded_size[0].height = static_cast<uint32_t>(padded_height * texels_per_element);
 			}
-			return;
+			return true;
 		}
 
 		// Linear fallback for tile 0 (and only tile 0).
@@ -2539,7 +2563,7 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 				total_size->size  = static_cast<uint32_t>(align_up(offset, 256));
 				total_size->align = 256;
 			}
-			return;
+			return true;
 		}
 		uint32_t       row                = (pitch != 0 ? pitch : width);
 		uint64_t       total              = 0;
@@ -2570,6 +2594,16 @@ void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint3
 				padded_size[l].height = (height >> l) == 0 ? 1 : (height >> l);
 			}
 		}
+	}
+	return true;
+}
+
+void TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint32_t pitch, uint32_t levels, uint32_t tile,
+                         TileSizeAlign* total_size, TileSizeOffset* level_sizes, TilePaddedSize* padded_size)
+{
+	if (!TileTryGetTextureSize2(format, width, height, pitch, levels, tile, total_size, level_sizes, padded_size))
+	{
+		EXIT("unsupported Gen5 texture layout: tile=%u format=%u %ux%u pitch=%u levels=%u\n", tile, format, width, height, pitch, levels);
 	}
 }
 

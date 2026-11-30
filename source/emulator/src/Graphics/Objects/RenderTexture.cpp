@@ -149,6 +149,10 @@ RenderTextureFormatInfo ResolveRenderTextureFormat(uint32_t format, uint32_t cha
 	{
 		return {RenderTextureFormat::R8Unorm, 1};
 	}
+	if (format == 0x1u && channel_type == 0x4u && (channel_order == 0x0u || channel_order == 0x3u))
+	{
+		return {RenderTextureFormat::R8Uint, 1};
+	}
 	if (format == 0x2u && channel_type == 0x7u && (channel_order == 0x0u || channel_order == 0x3u))
 	{
 		return {RenderTextureFormat::R16Sfloat, 2};
@@ -156,6 +160,10 @@ RenderTextureFormatInfo ResolveRenderTextureFormat(uint32_t format, uint32_t cha
 	if (format == 0x2u && channel_type == 0x4u && (channel_order == 0x0u || channel_order == 0x3u))
 	{
 		return {RenderTextureFormat::R16Uint, 2};
+	}
+	if (format == 0x2u && channel_type == 0x0u && (channel_order == 0x0u || channel_order == 0x3u))
+	{
+		return {RenderTextureFormat::R16Unorm, 2};
 	}
 	// COMP_SWAP ALT (1) on a two-channel format keeps the memory layout; the pixel
 	// export moves W into the second channel (HW::kColorExportOrderTwoChannelAlt).
@@ -253,10 +261,12 @@ uint32_t RenderTextureBytesPerElement(RenderTextureFormat format)
 {
 	switch (format)
 	{
-		case RenderTextureFormat::R8Unorm: return 1;
+		case RenderTextureFormat::R8Unorm:
+		case RenderTextureFormat::R8Uint: return 1;
 		case RenderTextureFormat::R8G8Unorm:
 		case RenderTextureFormat::R16Sfloat:
-		case RenderTextureFormat::R16Uint: return 2;
+		case RenderTextureFormat::R16Uint:
+		case RenderTextureFormat::R16Unorm: return 2;
 		case RenderTextureFormat::R8G8B8A8Unorm:
 		case RenderTextureFormat::R8G8B8A8Srgb:
 		case RenderTextureFormat::R8G8B8A8Snorm:
@@ -479,6 +489,7 @@ uint32_t VulkanResolveRenderTextureFormat(RenderTextureFormat format)
 	switch (format)
 	{
 		case RenderTextureFormat::R8Unorm: return VK_FORMAT_R8_UNORM;
+		case RenderTextureFormat::R8Uint: return VK_FORMAT_R8_UINT;
 		case RenderTextureFormat::R8G8Unorm: return VK_FORMAT_R8G8_UNORM;
 		case RenderTextureFormat::R8G8B8A8Unorm: return VK_FORMAT_R8G8B8A8_UNORM;
 		case RenderTextureFormat::R8G8B8A8Snorm: return VK_FORMAT_R8G8B8A8_SNORM;
@@ -488,6 +499,7 @@ uint32_t VulkanResolveRenderTextureFormat(RenderTextureFormat format)
 		case RenderTextureFormat::R16Sfloat: return VK_FORMAT_R16_SFLOAT;
 		case RenderTextureFormat::R16G16Sfloat: return VK_FORMAT_R16G16_SFLOAT;
 		case RenderTextureFormat::R16Uint: return VK_FORMAT_R16_UINT;
+		case RenderTextureFormat::R16Unorm: return VK_FORMAT_R16_UNORM;
 		case RenderTextureFormat::R16G16Uint: return VK_FORMAT_R16G16_UINT;
 		case RenderTextureFormat::R16G16Unorm: return VK_FORMAT_R16G16_UNORM;
 		case RenderTextureFormat::R32Sfloat: return VK_FORMAT_R32_SFLOAT;

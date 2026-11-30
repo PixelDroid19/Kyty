@@ -103,22 +103,27 @@ uint32_t GatherTailBits(uint32_t offset, uint32_t first_bit)
 
 // A SW_4KB_S or SW_64KB_S volume with a mip chain (see Gen5TextureVolumeLayout). Thick tails hold at most 5
 // levels in a 4 KiB block and 10 in a 64 KiB one, and the tail is half the block's height (4 KiB) or width
-// (64 KiB). Only the element sizes with evidence: 1 byte in 4 KiB blocks and 4 bytes in 64 KiB blocks, whose
-// 256-byte 3D blocks are 8x4x8 and 4x4x4. A title confirms the 64 KiB tail origins.
+// (64 KiB); levels in the tail start on a grid of the element size's 256-byte 3D block. A block-compressed
+// level is laid out in 4x4-texel blocks, each one element. Only the element sizes titles show: 1 and 16
+// (BC5) bytes in 4 KiB blocks, 4 bytes in 64 KiB blocks. A title confirms the 64 KiB tail origins.
 bool ThickMipChainLayout(uint32_t format, uint32_t width, uint32_t height, uint32_t depth, uint32_t levels, uint32_t block_bytes,
                          Gen5TextureVolumeLayout* layout)
 {
-	const bool     small_block = block_bytes == 4096u;
-	const uint32_t bytes       = ShaderGen5TextureBytesPerElement(format);
-	if (ShaderGen5TextureIsBlockCompressed(format) || bytes != (small_block ? 1u : 4u) || levels > layout->level.size())
+	const bool     small_block        = block_bytes == 4096u;
+	const uint32_t bytes              = ShaderGen5TextureBytesPerElement(format);
+	const uint32_t texels_per_element = ShaderGen5TextureIsBlockCompressed(format) ? 4u : 1u;
+	if (levels > layout->level.size() || (small_block ? bytes != 1u && bytes != 16u : bytes != 4u))
 	{
 		return false;
 	}
 	const uint32_t max_tail_levels = small_block ? 5u : 10u;
-	const uint32_t tail256_width   = small_block ? 8u : 4u;
-	const uint32_t tail256_height  = 4u;
 	uint32_t block_width = 0, block_height = 0, block_depth = 0;
-	if (!TileGetStandardVolumeBlock(bytes, block_bytes, &block_width, &block_height, &block_depth)) { return false; }
+	uint32_t tail256_width = 0, tail256_height = 0, tail256_depth = 0;
+	if (!TileGetStandardVolumeBlock(bytes, block_bytes, &block_width, &block_height, &block_depth) ||
+	    !TileGetStandardVolumeBlock(bytes, 256u, &tail256_width, &tail256_height, &tail256_depth))
+	{
+		return false;
+	}
 	const uint32_t tail_width  = small_block ? block_width : block_width / 2u;
 	const uint32_t tail_height = small_block ? block_height / 2u : block_height;
 	// A level joins the tail when it fits the tail and the tail has room for it and every smaller level.
@@ -126,8 +131,8 @@ bool ThickMipChainLayout(uint32_t format, uint32_t width, uint32_t height, uint3
 	for (uint32_t index = 0; index < levels; ++index)
 	{
 		auto& level  = layout->level[index];
-		level.width  = std::max(1u, width >> index);
-		level.height = std::max(1u, height >> index);
+		level.width  = (std::max(1u, width >> index) + texels_per_element - 1u) / texels_per_element;
+		level.height = (std::max(1u, height >> index) + texels_per_element - 1u) / texels_per_element;
 		level.depth  = std::max(1u, depth >> index);
 		if (first_tail == levels && level.width <= tail_width && level.height <= tail_height && levels - index <= max_tail_levels)
 		{
@@ -173,6 +178,7 @@ bool ThickMipChainLayout(uint32_t format, uint32_t width, uint32_t height, uint3
 	layout->slab_bytes        = slab_offset;
 	layout->levels            = levels;
 	layout->mip_chain         = true;
+	layout->texels_per_element = texels_per_element;
 	return true;
 }
 

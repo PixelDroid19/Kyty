@@ -101,8 +101,9 @@ struct Table
 {
 	VkDeviceMemory memory  = nullptr;
 	VkBuffer       buffer  = nullptr;
-	uint64_t       device  = 0;
-	uint32_t       entries = 0;
+	uint64_t       device   = 0;
+	uint64_t       capacity = 0; // bytes the buffer holds
+	uint32_t       entries  = 0;
 	std::shared_ptr<const std::vector<GuestDeviceAddressEntry>> host_entries;
 };
 
@@ -178,11 +179,14 @@ struct Registry
 	bool     refresh_clean          = false;
 	Table                     table;
 	std::vector<Table>        retired;
+	std::vector<Table>        spare; // retired tables no reader can see any more, reused by rebuilds
 	std::array<Reader, GraphicContext::QUEUES_NUM> readers {}; // Latest registered reader for each queue.
 	// The device table's entries, one per chunk, sorted by guest base. Kept in
 	// step with the chunks so a rebuild after a mapping change copies it
 	// instead of walking thousands of ranges.
 	std::vector<TableEntry> entries;
+	// Guest bases of the entries whose chunk imports the direct-memory pages themselves.
+	std::set<uint64_t> physical_entries;
 	// Disjoint. A dropped overlay's slot is reused only when its readers are done,
 	// like a retired table.
 	std::map<uint64_t, Overlay>                overlays;
@@ -283,6 +287,10 @@ void AddTableEntry(Registry* registry, const Chunk& chunk)
 	const auto at = EntryAtOrAfter(registry, chunk.guest);
 	EXIT_IF(at != registry->entries.end() && at->guest == chunk.guest);
 	registry->entries.insert(at, TableEntry {chunk.guest, chunk.size, chunk.device, chunk.span});
+	if (chunk.physical)
+	{
+		registry->physical_entries.insert(chunk.guest);
+	}
 }
 
 void RemoveTableEntry(Registry* registry, const Chunk& chunk)
@@ -291,6 +299,7 @@ void RemoveTableEntry(Registry* registry, const Chunk& chunk)
 	const auto at = EntryAtOrAfter(registry, chunk.guest);
 	EXIT_IF(at == registry->entries.end() || at->guest != chunk.guest);
 	registry->entries.erase(at);
+	registry->physical_entries.erase(chunk.guest);
 	g_chunk_removals.fetch_add(1, std::memory_order_release);
 }
 
@@ -471,11 +480,19 @@ void DropOverlaysOverlapping(Registry* registry, uint64_t vaddr, uint64_t size)
 
 void DestroyRetiredTables(VkDevice device, Registry* registry)
 {
-	for (const auto& table: registry->retired)
+	// A rebuild per mapping change would otherwise allocate a buffer of every entry each time.
+	for (auto& table: registry->retired)
 	{
-		DestroyTable(device, table);
+		table.host_entries.reset();
+		registry->spare.push_back(table);
 	}
 	registry->retired.clear();
+	std::sort(registry->spare.begin(), registry->spare.end(), [](const Table& a, const Table& b) { return a.capacity > b.capacity; });
+	while (registry->spare.size() > kMaxRetiredTables)
+	{
+		DestroyTable(device, registry->spare.back());
+		registry->spare.pop_back();
+	}
 	for (const auto& [offset, bytes]: registry->retired_slots)
 	{
 		FreeSlot(&registry->arena, offset, bytes);
@@ -1324,35 +1341,59 @@ std::vector<TableEntry> MergeOverlays(const Registry& registry)
 	return GuestDeviceAddressOverlayEntries(registry.entries, overlays);
 }
 
-bool RebuildTable(GraphicContext* ctx, Registry* registry)
+// The table's store flags (GuestDeviceAddress.h): an entry is writable when it
+// is a piece of a chunk that imports the direct-memory pages themselves, at
+// the device address the chunk gives it; an overlay piece translates into the
+// arena instead.
+// Entries, chunks and physical chunk bases are all sorted by guest base, so one
+// forward walk pairs each entry with the last chunk starting at or below it.
+std::vector<uint32_t> StoreFlags(const Registry& registry, const std::vector<TableEntry>& entries)
 {
-	// The device lookup binary-searches entries by guest base within one directory region.
-	static_assert(sizeof(TableEntry) == kGuestDeviceAddressEntryDwords * 4u);
-	const std::vector<TableEntry> entries = MergeOverlays(*registry);
-	std::vector<uint64_t>         bases(entries.size());
-	for (std::size_t i = 0; i < bases.size(); ++i)
+	std::vector<uint32_t> flags(entries.size() + 1u, 0u);
+	auto                  after    = registry.entries.begin();
+	auto                  physical = registry.physical_entries.begin();
+	for (std::size_t i = 0; i < entries.size(); i++)
 	{
-		bases[i] = entries[i].guest;
+		const auto& entry = entries[i];
+		while (after != registry.entries.end() && after->guest <= entry.guest)
+		{
+			++after;
+		}
+		if (after == registry.entries.begin())
+		{
+			continue;
+		}
+		const auto&    chunk  = *std::prev(after);
+		const uint64_t offset = entry.guest - chunk.guest;
+		const bool     piece  = offset < chunk.size && entry.device == chunk.device + offset;
+		while (physical != registry.physical_entries.end() && *physical < chunk.guest)
+		{
+			++physical;
+		}
+		flags[i + 1u] = piece && physical != registry.physical_entries.end() && *physical == chunk.guest ? 1u : 0u;
 	}
-	const auto     directory       = GuestDeviceAddressBuildDirectory(bases.data(), static_cast<uint32_t>(bases.size()));
-	const uint64_t entry_bytes     = entries.size() * sizeof(TableEntry);
-	const uint64_t directory_bytes = directory.words.size() * sizeof(uint32_t);
-	// The device clamps every entry index to the entry count, so one zeroed entry
-	// past the directory keeps a read at that index inside the table.
-	const uint64_t bytes = kGuestDeviceAddressNullBytes + entry_bytes + directory_bytes + sizeof(TableEntry);
-	Table          table;
-	table.buffer = CreateAddressBuffer(ctx, bytes, 0);
+	return flags;
+}
+
+// A device-addressable buffer of `bytes` in memory with `properties`, mapped.
+// On failure nothing stays allocated.
+bool CreateMappedAddressBuffer(GraphicContext* ctx, uint64_t bytes, VkMemoryPropertyFlags properties, VkBuffer* buffer,
+                               VkDeviceMemory* memory, void** mapped)
+{
+	*buffer = CreateAddressBuffer(ctx, bytes, 0);
+	*memory = nullptr;
+	*mapped = nullptr;
 	VkMemoryRequirements requirements {};
 	uint32_t             type_index = 0;
-	if (table.buffer == nullptr)
+	if (*buffer == nullptr)
 	{
 		return false;
 	}
-	vkGetBufferMemoryRequirements(ctx->device, table.buffer, &requirements);
-	if (!FindMemoryType(ctx->physical_device, requirements.memoryTypeBits,
-	                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &type_index))
+	vkGetBufferMemoryRequirements(ctx->device, *buffer, &requirements);
+	if (!FindMemoryType(ctx->physical_device, requirements.memoryTypeBits, properties, &type_index))
 	{
-		vkDestroyBuffer(ctx->device, table.buffer, nullptr);
+		vkDestroyBuffer(ctx->device, *buffer, nullptr);
+		*buffer = nullptr;
 		return false;
 	}
 	VkMemoryAllocateFlagsInfo flags {};
@@ -1363,26 +1404,69 @@ bool RebuildTable(GraphicContext* ctx, Registry* registry)
 	allocate.pNext           = &flags;
 	allocate.allocationSize  = requirements.size;
 	allocate.memoryTypeIndex = type_index;
-	void* mapped             = nullptr;
-	if (vkAllocateMemory(ctx->device, &allocate, nullptr, &table.memory) != VK_SUCCESS ||
-	    vkBindBufferMemory(ctx->device, table.buffer, table.memory, 0) != VK_SUCCESS ||
-	    vkMapMemory(ctx->device, table.memory, 0, bytes, 0, &mapped) != VK_SUCCESS)
+	if (vkAllocateMemory(ctx->device, &allocate, nullptr, memory) != VK_SUCCESS ||
+	    vkBindBufferMemory(ctx->device, *buffer, *memory, 0) != VK_SUCCESS ||
+	    vkMapMemory(ctx->device, *memory, 0, bytes, 0, mapped) != VK_SUCCESS)
 	{
-		DestroyTable(ctx->device, table);
+		vkDestroyBuffer(ctx->device, *buffer, nullptr);
+		vkFreeMemory(ctx->device, *memory, nullptr);
+		*buffer = nullptr;
+		*memory = nullptr;
 		return false;
 	}
-	// Each entry is the guest base, size, device address and span as
-	// little-endian 64-bit words, the layout TableEntry already has.
-	std::memset(mapped, 0, kGuestDeviceAddressNullBytes);
-	const uint32_t header[4] = {static_cast<uint32_t>(directory.base), static_cast<uint32_t>(directory.base >> 32u), directory.shift,
-	                            static_cast<uint32_t>(directory.words.size() - 2u)};
-	std::memcpy(static_cast<uint8_t*>(mapped) + kGuestDeviceAddressDirectoryHeaderOffset, header, sizeof(header));
-	if (entry_bytes != 0)
+	return true;
+}
+
+bool RebuildTable(GraphicContext* ctx, Registry* registry)
+{
+	// The device lookup walks a 4-level branchless radix table covering 48-bit
+	// guest space, then validates {guest, size, device, span} in 1-based entries.
+	static_assert(sizeof(TableEntry) == kGuestDeviceAddressEntryDwords * 4u);
+	const std::vector<TableEntry> entries     = MergeOverlays(*registry);
+	const std::vector<uint32_t>   radix       = GuestDeviceAddressBuildRadix(entries.data(), static_cast<uint32_t>(entries.size()));
+	const std::vector<uint32_t>   store_flags = StoreFlags(*registry, entries);
+	const uint64_t                entry_bytes = (entries.size() + 1u) * sizeof(TableEntry);
+	const uint64_t                radix_off   = kGuestDeviceAddressNullBytes + entry_bytes;
+	const uint64_t                radix_bytes = radix.size() * sizeof(uint32_t);
+	const uint64_t                flags_off   = radix_off + radix_bytes;
+	const uint64_t                bytes       = flags_off + store_flags.size() * sizeof(uint32_t);
+	EXIT_IF(flags_off > UINT32_MAX);
+	Table table;
+	void* mapped = nullptr;
+	// The spares are sorted by capacity, largest first: take the smallest that fits.
+	const auto fits = std::find_if(registry->spare.rbegin(), registry->spare.rend(), [&](const Table& spare) { return spare.capacity >= bytes; });
+	if (fits != registry->spare.rend())
 	{
-		std::memcpy(static_cast<uint8_t*>(mapped) + kGuestDeviceAddressNullBytes, entries.data(), entry_bytes);
+		table = *fits;
+		registry->spare.erase(std::next(fits).base());
+		if (vkMapMemory(ctx->device, table.memory, 0, bytes, 0, &mapped) != VK_SUCCESS)
+		{
+			DestroyTable(ctx->device, table);
+			return false;
+		}
+	} else
+	{
+		// Slack lets a later, larger table reuse this buffer.
+		table.capacity = bytes + bytes / 2u;
+		if (!CreateMappedAddressBuffer(ctx, table.capacity, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		                               &table.buffer, &table.memory, &mapped))
+		{
+			return false;
+		}
 	}
-	std::memcpy(static_cast<uint8_t*>(mapped) + kGuestDeviceAddressNullBytes + entry_bytes, directory.words.data(), directory_bytes);
-	std::memset(static_cast<uint8_t*>(mapped) + kGuestDeviceAddressNullBytes + entry_bytes + directory_bytes, 0, sizeof(TableEntry));
+	// Prefix zeros + radix header + entry 0 (zeros) + entries 1..N + radix pool + store flags.
+	std::memset(mapped, 0, kGuestDeviceAddressNullBytes + sizeof(TableEntry));
+	const uint32_t root_offset = entries.empty() ? 0u : kGuestDeviceAddressRadixRootOffset;
+	const uint32_t header[4]   = {static_cast<uint32_t>(radix_off), static_cast<uint32_t>(radix_off >> 32u), root_offset,
+	                              static_cast<uint32_t>(flags_off)};
+	std::memcpy(static_cast<uint8_t*>(mapped) + kGuestDeviceAddressDirectoryHeaderOffset, header, sizeof(header));
+	if (!entries.empty())
+	{
+		std::memcpy(static_cast<uint8_t*>(mapped) + kGuestDeviceAddressNullBytes + sizeof(TableEntry), entries.data(),
+		            entries.size() * sizeof(TableEntry));
+	}
+	std::memcpy(static_cast<uint8_t*>(mapped) + radix_off, radix.data(), radix_bytes);
+	std::memcpy(static_cast<uint8_t*>(mapped) + flags_off, store_flags.data(), store_flags.size() * sizeof(uint32_t));
 	vkUnmapMemory(ctx->device, table.memory);
 	table.device  = BufferDeviceAddress(ctx->device, table.buffer);
 	EXIT_IF((table.device & 15ull) != 0ull);
@@ -1426,36 +1510,189 @@ void GuestDeviceAddressWindow(const GuestDeviceAddressTable& table, uint64_t gue
 	*window_bytes = static_cast<uint32_t>(std::min<uint64_t>(limit - offset, std::numeric_limits<uint32_t>::max()));
 }
 
-GuestDeviceAddressDirectory GuestDeviceAddressBuildDirectory(const uint64_t* sorted_bases, uint32_t count)
+bool GuestDeviceStoreReportCreate(GraphicContext* ctx, const GuestDeviceAddressTable& table, uint32_t shader,
+                                  GuestDeviceStoreReport* report)
 {
-	// Few enough regions to rebuild with every table, fine enough that a region holds few entries.
-	constexpr uint32_t kMaxRegions = 16384;
-	constexpr uint32_t kMinShift   = 12;
-	GuestDeviceAddressDirectory directory;
-	directory.shift = kMinShift;
-	if (count != 0)
+	EXIT_IF(ctx == nullptr || report == nullptr || report->buffer != nullptr || table.entries == nullptr ||
+	        table.entries->size() != table.entry_count);
+	const uint64_t records = static_cast<uint64_t>(table.entry_count) + 1u;
+	const uint64_t bytes   = kGuestDeviceStoreReportHeaderBytes + records * 2u * sizeof(uint32_t);
+	VkBuffer       buffer  = nullptr;
+	VkDeviceMemory memory  = nullptr;
+	void*          mapped  = nullptr;
+	// The device updates the report with atomics, which host memory behind the
+	// bus does not guarantee; device-local memory the host maps does.
+	if (!CreateMappedAddressBuffer(ctx, bytes,
+	                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+	                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+	                               &buffer, &memory, &mapped))
 	{
-		const uint64_t extent = sorted_bases[count - 1u] - sorted_bases[0];
-		while ((extent >> directory.shift) >= kMaxRegions)
-		{
-			++directory.shift;
-		}
-		directory.base = sorted_bases[0] & ~((uint64_t {1} << directory.shift) - 1u);
+		return false;
 	}
-	const uint64_t regions = count == 0 ? 1u : ((sorted_bases[count - 1u] - directory.base) >> directory.shift) + 1u;
-	directory.words.resize(regions + 1u);
-	uint32_t entry = 0;
-	for (uint64_t region = 0; region < regions; ++region)
+	auto* words = static_cast<uint32_t*>(mapped);
+	std::memset(words, 0, kGuestDeviceStoreReportHeaderBytes);
+	for (uint64_t record = 0; record < records; record++)
 	{
-		const uint64_t start = directory.base + (region << directory.shift);
-		while (entry < count && sorted_bases[entry] <= start)
-		{
-			++entry;
-		}
-		directory.words[region] = entry;
+		words[kGuestDeviceStoreReportHeaderBytes / 4u + record * 2u]      = UINT32_MAX;
+		words[kGuestDeviceStoreReportHeaderBytes / 4u + record * 2u + 1u] = 0u;
 	}
-	directory.words[regions] = count;
-	return directory;
+	report->buffer  = buffer;
+	report->memory  = memory;
+	report->words   = words;
+	report->device  = BufferDeviceAddress(ctx->device, buffer);
+	report->shader  = shader;
+	report->entries = table.entries;
+	return true;
+}
+
+void GuestDeviceStoreReportDestroy(GraphicContext* ctx, GuestDeviceStoreReport* report)
+{
+	EXIT_IF(ctx == nullptr || report == nullptr);
+	if (report->buffer == nullptr)
+	{
+		return;
+	}
+	vkUnmapMemory(ctx->device, report->memory);
+	vkDestroyBuffer(ctx->device, report->buffer, nullptr);
+	vkFreeMemory(ctx->device, report->memory, nullptr);
+	*report = {};
+}
+
+void GuestDeviceStoreReportConsume(GraphicContext* ctx, GuestDeviceStoreReport* report)
+{
+	EXIT_IF(ctx == nullptr || report == nullptr || report->buffer == nullptr);
+	const auto&           entries = *report->entries;
+	std::vector<uint32_t> words(kGuestDeviceStoreReportHeaderBytes / 4u + (entries.size() + 1u) * 2u);
+	// One bulk read: the report lives in device memory, uncached for the host.
+	std::memcpy(words.data(), report->words, words.size() * sizeof(uint32_t));
+	if ((words[0] & kGuestDeviceStoreFault) != 0u)
+	{
+		EXIT("shader %08" PRIx32 " stored at guest 0x%012" PRIx64 ", which no import of the guest's own pages holds\n", report->shader,
+		     (static_cast<uint64_t>(words[3]) << 32u) | words[2]);
+	}
+	for (std::size_t i = 0; i < entries.size(); i++)
+	{
+		const uint32_t first = words[kGuestDeviceStoreReportHeaderBytes / 4u + (i + 1u) * 2u];
+		const uint32_t end   = words[kGuestDeviceStoreReportHeaderBytes / 4u + (i + 1u) * 2u + 1u];
+		if (first >= end)
+		{
+			continue;
+		}
+		const auto&    entry = entries[i];
+		const uint64_t begin = entry.guest + static_cast<uint64_t>(first) * kGuestDeviceAddressPageBytes;
+		const uint64_t limit = entry.guest + std::min<uint64_t>(static_cast<uint64_t>(end) * kGuestDeviceAddressPageBytes, entry.size);
+		EXIT_IF(begin >= limit);
+		// A later write-back of that result would overwrite what the dispatch stored.
+		if (!GpuMemoryRangeHoldsGuestBytes(begin, limit - begin))
+		{
+			EXIT("shader %08" PRIx32 " stored into guest [0x%012" PRIx64 ", 0x%012" PRIx64 "), where a GPU object holds a result\n",
+			     report->shader, begin, limit);
+		}
+		(void)GpuMemoryNotifyHostWrite(begin, limit - begin);
+	}
+	GuestDeviceStoreReportDestroy(ctx, report);
+}
+
+std::vector<uint32_t> GuestDeviceAddressBuildRadix(const GuestDeviceAddressEntry* entries, uint32_t count)
+{
+	constexpr uint64_t kAddrLimit = uint64_t {1} << 48u;
+	constexpr uint64_t kL0Step    = uint64_t {1} << 36u;
+	constexpr uint64_t kL1Step    = uint64_t {1} << 21u;
+	constexpr uint64_t kL2Step    = uint64_t {1} << 12u;
+	constexpr uint32_t kL0Size    = 4096u;
+	constexpr uint32_t kL1Size    = 32768u;
+	constexpr uint32_t kL2Size    = 512u;
+	constexpr uint32_t kL3Size    = 1024u;
+	constexpr uint32_t kLeafBit   = kGuestDeviceAddressRadixLeafBit;
+
+	if (entries == nullptr || count == 0u)
+	{
+		return std::vector<uint32_t>(kGuestDeviceAddressRadixRootOffset, 0u);
+	}
+
+	std::vector<uint32_t> words(kGuestDeviceAddressRadixRootOffset + kL0Size, 0u);
+	const auto alloc_node = [&words](uint32_t size, uint32_t fill) -> uint32_t
+	{
+		const uint64_t off = words.size();
+		EXIT_IF(off >= kLeafBit);
+		words.resize(static_cast<std::size_t>(off + size), fill);
+		return static_cast<uint32_t>(off);
+	};
+	const auto ensure_child = [&words, &alloc_node](uint32_t slot_index, uint32_t child_size, bool strip_leaf) -> uint32_t
+	{
+		const uint32_t w = words[slot_index];
+		if (w == 0u)
+		{
+			const uint32_t child = alloc_node(child_size, 0u);
+			words[slot_index]    = child;
+			return child;
+		}
+		if ((w & kLeafBit) != 0u)
+		{
+			const uint32_t child = alloc_node(child_size, strip_leaf ? (w & ~kLeafBit) : w);
+			words[slot_index]    = child;
+			return child;
+		}
+		return w;
+	};
+
+	for (uint32_t idx = 0; idx < count; ++idx)
+	{
+		const uint32_t id1  = idx + 1u;
+		uint64_t       cur  = entries[idx].guest;
+		const uint64_t size = entries[idx].size;
+		if (size == 0u || cur >= kAddrLimit)
+		{
+			continue;
+		}
+		const uint64_t end = (size > kAddrLimit - cur) ? kAddrLimit : (cur + size);
+		while (cur < end)
+		{
+			const uint32_t i0 = static_cast<uint32_t>(cur >> 36u);
+			if ((cur & (kL0Step - 1u)) == 0u && end - cur >= kL0Step)
+			{
+				words[kGuestDeviceAddressRadixRootOffset + i0] = kLeafBit | id1;
+				cur += kL0Step;
+				continue;
+			}
+			const uint32_t l1 = ensure_child(kGuestDeviceAddressRadixRootOffset + i0, kL1Size, false);
+			if ((cur & (kL1Step - 1u)) == 0u && end - cur >= kL1Step)
+			{
+				const uint64_t l0_end = std::min(end, (cur & ~(kL0Step - 1u)) + kL0Step);
+				while (cur + kL1Step <= l0_end)
+				{
+					const uint32_t i1 = static_cast<uint32_t>((cur >> 21u) & (kL1Size - 1u));
+					words[l1 + i1]    = kLeafBit | id1;
+					cur += kL1Step;
+				}
+				continue;
+			}
+			const uint32_t i1 = static_cast<uint32_t>((cur >> 21u) & (kL1Size - 1u));
+			const uint32_t l2 = ensure_child(l1 + i1, kL2Size, false);
+			if ((cur & (kL2Step - 1u)) == 0u && end - cur >= kL2Step)
+			{
+				const uint64_t l1_end = std::min(end, (cur & ~(kL1Step - 1u)) + kL1Step);
+				while (cur + kL2Step <= l1_end)
+				{
+					const uint32_t i2 = static_cast<uint32_t>((cur >> 12u) & (kL2Size - 1u));
+					words[l2 + i2]    = kLeafBit | id1;
+					cur += kL2Step;
+				}
+				continue;
+			}
+			const uint32_t i2       = static_cast<uint32_t>((cur >> 12u) & (kL2Size - 1u));
+			const uint32_t l3       = ensure_child(l2 + i2, kL3Size, true);
+			const uint64_t page_end = std::min(end, (cur & ~(kL2Step - 1u)) + kL2Step);
+			const uint32_t first_dw = static_cast<uint32_t>((cur & (kL2Step - 1u)) >> 2u);
+			const uint32_t last_dw  = static_cast<uint32_t>(((page_end - 1u) & (kL2Step - 1u)) >> 2u);
+			for (uint32_t dw = first_dw; dw <= last_dw; ++dw)
+			{
+				words[l3 + dw] = id1;
+			}
+			cur = page_end;
+		}
+	}
+	return words;
 }
 
 std::vector<GuestDeviceAddressEntry> GuestDeviceAddressOverlayEntries(const std::vector<GuestDeviceAddressEntry>& entries,
@@ -2367,6 +2604,7 @@ static GuestDeviceAddressPrepareResult PrepareLocked(GraphicContext* ctx, Regist
 	return GuestDeviceAddressPrepareResult::Ready;
 }
 
+
 bool GuestDeviceAddressPrepare(GraphicContext* ctx, uint64_t* table_address, uint32_t* entry_count)
 {
 	if (ctx == nullptr || table_address == nullptr || entry_count == nullptr || !ctx->guest_device_address_supported)
@@ -2425,6 +2663,7 @@ bool GuestDeviceAddressAcknowledgeReader(SubmissionId completed)
 	reader = {};
 	return true;
 }
+
 
 } // namespace Kyty::Libs::Graphics
 

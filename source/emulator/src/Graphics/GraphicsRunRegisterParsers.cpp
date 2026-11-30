@@ -801,6 +801,36 @@ KYTY_HW_SH_PARSER(hw_sh_set_cs_resource_limits)
 	return reg_num;
 }
 
+// Each stage has four USER_ACCUM registers holding one 7-bit CONTRIBUTION weight for
+// the SPI user accumulators. The host GPU has no such accumulator and no guest-visible
+// result depends on it, so a write is validated and not stored.
+KYTY_HW_SH_PARSER(hw_sh_set_user_accum)
+{
+	const uint32_t reg_num = (cmd_id >> 16u) & 0x3fffu;
+	uint32_t       first   = 4u;
+	for (const uint32_t base: {Pm4::SPI_SHADER_USER_ACCUM_PS_0, Pm4::SPI_SHADER_USER_ACCUM_ESGS_0, Pm4::SPI_SHADER_USER_ACCUM_LSHS_0,
+	                           Pm4::COMPUTE_USER_ACCUM_0})
+	{
+		if (cmd_offset >= base && cmd_offset - base < 4u)
+		{
+			first = cmd_offset - base;
+		}
+	}
+	if (reg_num == 0u || reg_num > dw || first + reg_num > 4u)
+	{
+		EXIT("user accumulator write out of range: offset=0x%08" PRIx32 " count=%" PRIu32 "\n", cmd_offset, reg_num);
+	}
+	for (uint32_t i = 0; i < reg_num; i++)
+	{
+		if ((buffer[i] & ~0x7fu) != 0u)
+		{
+			EXIT("user accumulator write sets bits outside CONTRIBUTION: offset=0x%08" PRIx32 " value=0x%08" PRIx32 "\n",
+			     cmd_offset + i, buffer[i]);
+		}
+	}
+	return reg_num;
+}
+
 KYTY_HW_SH_PARSER(hw_sh_set_cs_user_sgpr)
 {
 	if (!(cmd_offset >= Pm4::COMPUTE_USER_DATA_0 && cmd_offset <= Pm4::COMPUTE_USER_DATA_15)) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: !(cmd_offset >= Pm4::COMPUTE_USER_DATA_0 && cmd_offset <= Pm4::COMPUTE_USER_DATA_15) condition ignored (continuing)\n"); }

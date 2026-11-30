@@ -304,10 +304,12 @@ int PageBoundaryLoadProbe()
 		return 10;
 	}
 	Buffer first, second, table, output;
-	if (!first.Init(device, 4096) || !second.Init(device, 4096) || !table.Init(device, 336) || !output.Init(device, 128)) { return 11; }
+	if (!first.Init(device, 4096) || !second.Init(device, 4096) || !table.Init(device, 262144) || !output.Init(device, 128)) { return 11; }
 	for (unsigned word = 0; word < 1024; ++word) { first.words[word] = 1000 + word; second.words[word] = 3000 + word; }
-	const uint64_t entries[] = {0x100000, 4096, first.address, 4096, 0x101000, 4096, second.address, 4096};
-	std::memcpy(table.words + 64, entries, sizeof(entries));
+	const GuestDeviceAddressEntry entries[2] = {
+	    {0x100000, 4096, first.address, 4096},
+	    {0x101000, 4096, second.address, 4096},
+	};
 	VkShaderModuleCreateInfo module_info {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
 	module_info.codeSize = binary.Size() * sizeof(uint32_t);
 	module_info.pCode = binary.GetDataConst();
@@ -343,14 +345,18 @@ int PageBoundaryLoadProbe()
 	if (vkCreateFence(device.context.device, &fence_info, nullptr, &fence) != VK_SUCCESS) { return 17; }
 	for (unsigned test = 0; test < 3; ++test)
 	{
-		const uint64_t guest = test == 2 ? 0x100f80 : 0x100fc0;
-		const uint32_t count = test == 1 ? 1u : 2u;
-		const uint64_t bases[] = {entries[0], entries[4]};
-		const auto     directory = GuestDeviceAddressBuildDirectory(bases, count);
-		const uint32_t header[]  = {static_cast<uint32_t>(directory.base), static_cast<uint32_t>(directory.base >> 32u), directory.shift,
-		                            static_cast<uint32_t>(directory.words.size() - 2u)};
+		const uint64_t guest     = test == 2 ? 0x100f80 : 0x100fc0;
+		const uint32_t count     = test == 1 ? 1u : 2u;
+		const auto     radix     = GuestDeviceAddressBuildRadix(entries, count);
+		const uint64_t radix_off = kGuestDeviceAddressNullBytes + (count + 1u) * sizeof(GuestDeviceAddressEntry);
+		if (radix_off + radix.size() * sizeof(uint32_t) > 262144u) { return 17; }
+		std::memset(table.words, 0, kGuestDeviceAddressNullBytes + sizeof(GuestDeviceAddressEntry));
+		const uint32_t header[] = {static_cast<uint32_t>(radix_off), static_cast<uint32_t>(radix_off >> 32u),
+		                           kGuestDeviceAddressRadixRootOffset, 0u};
 		std::memcpy(table.words + kGuestDeviceAddressDirectoryHeaderOffset / 4u, header, sizeof(header));
-		std::memcpy(table.words + 64 + count * kGuestDeviceAddressEntryDwords, directory.words.data(), directory.words.size() * sizeof(uint32_t));
+		std::memcpy(table.words + (kGuestDeviceAddressNullBytes + sizeof(GuestDeviceAddressEntry)) / 4u, entries,
+		            count * sizeof(GuestDeviceAddressEntry));
+		std::memcpy(table.words + radix_off / 4u, radix.data(), radix.size() * sizeof(uint32_t));
 		const uint32_t push[] = {static_cast<uint32_t>(table.address), static_cast<uint32_t>(table.address >> 32), count, 0,
 		                         static_cast<uint32_t>(guest), 0, static_cast<uint32_t>(output.address), static_cast<uint32_t>(output.address >> 32)};
 		std::fill(output.words, output.words + 32, 0xdeadbeefu);
@@ -377,6 +383,255 @@ int PageBoundaryLoadProbe()
 				std::fprintf(stderr, "case=%u word=%u actual=%u expected=%u\n", test, word, output.words[word], expected);
 				return 21;
 			}
+		}
+		vkResetFences(device.context.device, 1, &fence);
+		vkResetCommandBuffer(command, 0);
+	}
+	return 0;
+}
+
+// Stores the low `bytes` bytes of {value, value + 1, value + 2, value + 3} at a
+// guest address through guest_device_store and gen5_guest_store_words, with the
+// table in push block 0, the store report in block 1 and {guest, bytes, value} in block 2.
+String8 StoreProbeSource()
+{
+	if (!Config::IsInitialized()) { Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance()); }
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+	const uint32_t end[] = {0xbf810000u};
+	ShaderParse(end, sizeof(end), &code);
+	ShaderComputeInputInfo input {};
+	input.threads_num[0] = input.threads_num[1] = input.threads_num[2] = 1;
+	input.bind.device_address_used = true;
+	input.bind.device_store_used   = true;
+	ShaderCalcBindingIndices(&input.bind);
+	Spirv spirv;
+	spirv.SetCode(code);
+	spirv.SetCsInputInfo(&input);
+	spirv.GenerateSource();
+	String8 source = R"(
+OpCapability Shader
+OpCapability Int64
+OpCapability PhysicalStorageBufferAddresses
+OpExtension "SPV_KHR_physical_storage_buffer"
+%GLSL_std_450 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint GLCompute %main "main" %vsharp
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %push_array ArrayStride 16
+OpMemberDecorate %push_block 0 Offset 0
+OpDecorate %push_block Block
+%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%uint_0 = OpConstant %uint 0
+%uint_1 = OpConstant %uint 1
+%uint_2 = OpConstant %uint 2
+%uint_3 = OpConstant %uint 3
+%uint_4 = OpConstant %uint 4
+%uint_8 = OpConstant %uint 8
+%uint_12 = OpConstant %uint 12
+%uint_16 = OpConstant %uint 16
+%uint_32 = OpConstant %uint 32
+%uint_0xffffffff = OpConstant %uint 4294967295
+%int_0 = OpConstant %int 0
+%int_1 = OpConstant %int 1
+%int_2 = OpConstant %int 2
+%int_3 = OpConstant %int 3
+%v4uint = OpTypeVector %uint 4
+%push_array = OpTypeArray %v4uint %uint_3
+%push_block = OpTypeStruct %push_array
+%ptr_push_block = OpTypePointer PushConstant %push_block
+%_ptr_PushConstant_uint = OpTypePointer PushConstant %uint
+%vsharp = OpVariable %ptr_push_block PushConstant
+%fn_main = OpTypeFunction %void
+)";
+	source += spirv.GuestDeviceAddressTypes(false);
+	source += R"(
+%main = OpFunction %void None %fn_main
+%entry = OpLabel
+%guest_lo_p = OpAccessChain %_ptr_PushConstant_uint %vsharp %int_0 %int_2 %int_0
+%guest_hi_p = OpAccessChain %_ptr_PushConstant_uint %vsharp %int_0 %int_2 %int_1
+%bytes_p = OpAccessChain %_ptr_PushConstant_uint %vsharp %int_0 %int_2 %int_2
+%value_p = OpAccessChain %_ptr_PushConstant_uint %vsharp %int_0 %int_2 %int_3
+%guest_lo = OpLoad %uint %guest_lo_p
+%guest_hi = OpLoad %uint %guest_hi_p
+%bytes = OpLoad %uint %bytes_p
+%value = OpLoad %uint %value_p
+%guest_lo64 = OpUConvert %ulong %guest_lo
+%guest_hi64 = OpUConvert %ulong %guest_hi
+%guest_high = OpShiftLeftLogical %ulong %guest_hi64 %uint_32
+%guest = OpBitwiseOr %ulong %guest_high %guest_lo64
+%bytes64 = OpUConvert %ulong %bytes
+%value1 = OpIAdd %uint %value %uint_1
+%value2 = OpIAdd %uint %value %uint_2
+%value3 = OpIAdd %uint %value %uint_3
+%words = OpCompositeConstruct %v4uint %value %value1 %value2 %value3
+%device = OpFunctionCall %ulong %guest_device_store %guest %bytes64
+%hit = OpINotEqual %bool %device %gda_u64_0
+OpSelectionMerge %done None
+OpBranchConditional %hit %store %done
+%store = OpLabel
+%call = OpFunctionCall %void %gen5_guest_store_words %device %bytes %words
+OpBranch %done
+%done = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+	source += spirv.GuestDeviceStoreFunction();
+	source += SpirvGen5GuestStoreWords(spirv);
+	return source;
+}
+
+// A store lands only in an entry the store flags mark writable and reports the
+// pages it wrote; a store into an unwritable entry, outside every entry or
+// across two entries writes nothing and reports the fault and its address.
+int GuestStoreReportProbe()
+{
+	Device device;
+	if (!device.Init()) { return 77; }
+	Vector<uint32_t> binary;
+	String8 error;
+	if (!ShaderToolchain::Run(StoreProbeSource(), &binary, &error))
+	{
+		std::fprintf(stderr, "%s\n", error.c_str());
+		return 10;
+	}
+	constexpr uint32_t kWritableWords = 2048;
+	constexpr uint32_t kSnapshotWords = 1024;
+	constexpr uint32_t kRecordWords   = kGuestDeviceStoreReportHeaderBytes / 4u;
+	Buffer writable, snapshot, table, report;
+	if (!writable.Init(device, kWritableWords * 4u) || !snapshot.Init(device, kSnapshotWords * 4u) || !table.Init(device, 262144) ||
+	    !report.Init(device, kGuestDeviceStoreReportHeaderBytes + 3u * 8u)) { return 11; }
+	const GuestDeviceAddressEntry entries[2] = {
+	    {0x200000, kWritableWords * 4u, writable.address, kWritableWords * 4u},
+	    {0x202000, kSnapshotWords * 4u, snapshot.address, kSnapshotWords * 4u},
+	};
+	const auto     radix     = GuestDeviceAddressBuildRadix(entries, 2);
+	const uint64_t radix_off = kGuestDeviceAddressNullBytes + 3u * sizeof(GuestDeviceAddressEntry);
+	const uint64_t flags_off = radix_off + radix.size() * sizeof(uint32_t);
+	if (flags_off + 3u * sizeof(uint32_t) > 262144u) { return 11; }
+	std::memset(table.words, 0, kGuestDeviceAddressNullBytes + sizeof(GuestDeviceAddressEntry));
+	const uint32_t header[] = {static_cast<uint32_t>(radix_off), static_cast<uint32_t>(radix_off >> 32u), kGuestDeviceAddressRadixRootOffset,
+	                           static_cast<uint32_t>(flags_off)};
+	std::memcpy(table.words + kGuestDeviceAddressDirectoryHeaderOffset / 4u, header, sizeof(header));
+	std::memcpy(table.words + (kGuestDeviceAddressNullBytes + sizeof(GuestDeviceAddressEntry)) / 4u, entries, sizeof(entries));
+	std::memcpy(table.words + radix_off / 4u, radix.data(), radix.size() * sizeof(uint32_t));
+	const uint32_t flags[] = {0u, 1u, 0u}; // the null entry, a direct-memory import, a snapshot
+	std::memcpy(table.words + flags_off / 4u, flags, sizeof(flags));
+	VkShaderModuleCreateInfo module_info {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+	module_info.codeSize = binary.Size() * sizeof(uint32_t);
+	module_info.pCode = binary.GetDataConst();
+	VkShaderModule module = VK_NULL_HANDLE;
+	if (vkCreateShaderModule(device.context.device, &module_info, nullptr, &module) != VK_SUCCESS) { return 12; }
+	VkPushConstantRange push_range {VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
+	VkPipelineLayoutCreateInfo layout_info {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	layout_info.pushConstantRangeCount = 1;
+	layout_info.pPushConstantRanges = &push_range;
+	VkPipelineLayout layout = VK_NULL_HANDLE;
+	if (vkCreatePipelineLayout(device.context.device, &layout_info, nullptr, &layout) != VK_SUCCESS) { return 13; }
+	VkComputePipelineCreateInfo pipeline_info {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+	pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipeline_info.stage.module = module;
+	pipeline_info.stage.pName = "main";
+	pipeline_info.layout = layout;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	if (vkCreateComputePipelines(device.context.device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline) != VK_SUCCESS) { return 14; }
+	VkCommandPoolCreateInfo pool_info {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+	pool_info.queueFamilyIndex = device.family;
+	pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	VkCommandPool pool = VK_NULL_HANDLE;
+	if (vkCreateCommandPool(device.context.device, &pool_info, nullptr, &pool) != VK_SUCCESS) { return 15; }
+	VkCommandBufferAllocateInfo command_info {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+	command_info.commandPool = pool;
+	command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	command_info.commandBufferCount = 1;
+	VkCommandBuffer command = VK_NULL_HANDLE;
+	if (vkAllocateCommandBuffers(device.context.device, &command_info, &command) != VK_SUCCESS) { return 16; }
+	VkFenceCreateInfo fence_info {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	VkFence fence = VK_NULL_HANDLE;
+	if (vkCreateFence(device.context.device, &fence_info, nullptr, &fence) != VK_SUCCESS) { return 17; }
+	struct Case
+	{
+		uint64_t guest;
+		uint32_t bytes;
+		uint32_t value;
+		bool     fault;
+		uint32_t first_page; // reported pages of the writable entry
+		uint32_t end_page;
+	};
+	const Case cases[] = {
+	    {0x200101, 2, 0x1234beefu, false, 0, 1},  // partial dwords keep their neighbouring bytes
+	    {0x200ff8, 16, 0x50000000u, false, 0, 2}, // spans both pages of the entry
+	    {0x201004, 4, 0x99u, false, 1, 2},
+	    {0x202010, 4, 0x77u, true, 0, 0},         // a snapshot of the guest's pages
+	    {0x300000, 4, 0x66u, true, 0, 0},         // no entry
+	    {0x201ffc, 8, 0x55u, true, 0, 0},         // runs from the writable entry into the snapshot
+	};
+	for (const auto& test: cases)
+	{
+		std::vector<uint8_t> expected(kWritableWords * 4u, 0xaa);
+		std::memset(writable.words, 0xaa, kWritableWords * 4u);
+		std::memset(snapshot.words, 0xcc, kSnapshotWords * 4u);
+		std::memset(report.words, 0, kGuestDeviceStoreReportHeaderBytes);
+		for (uint32_t record = 0; record < 3; record++)
+		{
+			report.words[kRecordWords + record * 2u]      = UINT32_MAX;
+			report.words[kRecordWords + record * 2u + 1u] = 0;
+		}
+		if (!test.fault)
+		{
+			const uint32_t words[] = {test.value, test.value + 1u, test.value + 2u, test.value + 3u};
+			std::memcpy(expected.data() + (test.guest - entries[0].guest), words, test.bytes);
+		}
+		const uint32_t push[] = {static_cast<uint32_t>(table.address), static_cast<uint32_t>(table.address >> 32), 2u, 0u,
+		                         static_cast<uint32_t>(report.address), static_cast<uint32_t>(report.address >> 32), 0u, 0u,
+		                         static_cast<uint32_t>(test.guest), static_cast<uint32_t>(test.guest >> 32), test.bytes, test.value};
+		VkCommandBufferBeginInfo begin {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+		if (vkBeginCommandBuffer(command, &begin) != VK_SUCCESS) { return 18; }
+		vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+		vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+		vkCmdDispatch(command, 1, 1, 1);
+		VkMemoryBarrier barrier {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+		if (vkEndCommandBuffer(command) != VK_SUCCESS) { return 19; }
+		VkSubmitInfo submit {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+		submit.commandBufferCount = 1;
+		submit.pCommandBuffers = &command;
+		if (vkQueueSubmit(device.queue, 1, &submit, fence) != VK_SUCCESS ||
+		    vkWaitForFences(device.context.device, 1, &fence, VK_TRUE, 5000000000ull) != VK_SUCCESS) { return 20; }
+		const auto* stored = reinterpret_cast<const uint8_t*>(writable.words);
+		for (uint32_t byte = 0; byte < kWritableWords * 4u; byte++)
+		{
+			if (stored[byte] != expected[byte])
+			{
+				std::fprintf(stderr, "guest=0x%" PRIx64 " byte=%u actual=0x%02x expected=0x%02x\n", test.guest, byte, stored[byte], expected[byte]);
+				return 21;
+			}
+		}
+		for (uint32_t word = 0; word < kSnapshotWords; word++)
+		{
+			if (snapshot.words[word] != 0xccccccccu) { return 22; }
+		}
+		const uint32_t first = test.fault ? UINT32_MAX : test.first_page;
+		const uint32_t end_page = test.fault ? 0u : test.end_page;
+		const bool fault_ok = test.fault ? report.words[0] == kGuestDeviceStoreFault && report.words[2] == static_cast<uint32_t>(test.guest) &&
+		                                       report.words[3] == static_cast<uint32_t>(test.guest >> 32)
+		                                 : report.words[0] == 0u;
+		if (!fault_ok || report.words[kRecordWords] != UINT32_MAX || report.words[kRecordWords + 1u] != 0u ||
+		    report.words[kRecordWords + 2u] != first || report.words[kRecordWords + 3u] != end_page ||
+		    report.words[kRecordWords + 4u] != UINT32_MAX || report.words[kRecordWords + 5u] != 0u)
+		{
+			std::fprintf(stderr, "guest=0x%" PRIx64 " report=%08x %08x %08x | %08x %08x | %08x %08x | %08x %08x\n", test.guest, report.words[0],
+			             report.words[2], report.words[3], report.words[4], report.words[5], report.words[6], report.words[7], report.words[8],
+			             report.words[9]);
+			return 23;
 		}
 		vkResetFences(device.context.device, 1, &fence);
 		vkResetCommandBuffer(command, 0);
@@ -1739,36 +1994,51 @@ void RunIsolated(int (*probe)())
 
 } // namespace
 
-// The device lookup searches [words[r], words[r + 1]) for region r =
-// min((address - base) >> shift, last region), with unsigned wrap below base.
-TEST(EmulatorGuestDeviceAddress, DirectoryRegionHoldsTheEntryOfEveryAddress)
+// The 4-level branchless radix table maps 64 GiB, 2 MiB, 4 KiB and 4-byte
+// sub-page overlay regions to the exact 1-based entry index without loops.
+TEST(EmulatorGuestDeviceAddress, RadixTableMapsEveryAddressIncludingSubPageOverlays)
 {
-	std::vector<uint64_t> bases = {0x10000, 0x11000, 0x2000000};
-	for (uint64_t i = 0; i < 5000; ++i)
+	const std::vector<GuestDeviceAddressEntry> chunks = {
+	    {0x10000, 0x4000, 0xa0000, 0x4000},
+	    {0x200000, 0x400000, 0xb00000, 0x400000},            // two 2 MiB L1 leaves
+	    {0x800000000ull, 0x200000, 0xc00000, 0x200000},      // 2 MiB leaf above 4 GiB
+	    {0x7f00000000ull, 0x1000, 0xd00000, 0x1000},         // far 4 KiB L2 leaf
+	};
+	const std::vector<GuestDeviceAddressEntry> overlays = {
+	    {0x10100, 0x40, 0xf0000, 0xc0},
+	    {0x10200, 0x10, 0xf1000, 0x90},
+	};
+	const auto entries = GuestDeviceAddressOverlayEntries(chunks, overlays);
+	const auto radix   = GuestDeviceAddressBuildRadix(entries.data(), static_cast<uint32_t>(entries.size()));
+	const auto lookup  = [&](uint64_t addr) -> uint32_t
 	{
-		bases.push_back(0x800000000ull + i * 0x3000u);
-	}
-	bases.push_back(0x7f00000000ull);
-	const auto directory = GuestDeviceAddressBuildDirectory(bases.data(), static_cast<uint32_t>(bases.size()));
-	ASSERT_GE(directory.words.size(), 2u);
-	ASSERT_LE(directory.words.size(), 16385u);
-	EXPECT_EQ(directory.words.back(), bases.size());
-	const uint64_t last = directory.words.size() - 2u;
-	for (uint32_t index = 0; index < bases.size(); ++index)
+		if ((addr >> 48u) != 0u) { return 0u; }
+		const uint32_t w0    = radix[kGuestDeviceAddressRadixRootOffset + static_cast<uint32_t>(addr >> 36u)];
+		const bool     leaf0 = (w0 & kGuestDeviceAddressRadixLeafBit) != 0u;
+		const uint32_t idx0  = leaf0 ? (w0 & ~kGuestDeviceAddressRadixLeafBit) : 0u;
+		const uint32_t l1    = leaf0 ? 0u : w0;
+		const uint32_t w1    = radix[l1 + (l1 != 0u ? static_cast<uint32_t>((addr >> 21u) & 0x7fffu) : 0u)];
+		const bool     leaf1 = (w1 & kGuestDeviceAddressRadixLeafBit) != 0u;
+		const uint32_t idx1  = leaf1 ? (w1 & ~kGuestDeviceAddressRadixLeafBit) : idx0;
+		const uint32_t l2    = leaf1 ? 0u : w1;
+		const uint32_t w2    = radix[l2 + (l2 != 0u ? static_cast<uint32_t>((addr >> 12u) & 0x1ffu) : 0u)];
+		const bool     leaf2 = (w2 & kGuestDeviceAddressRadixLeafBit) != 0u;
+		const uint32_t idx2  = leaf2 ? (w2 & ~kGuestDeviceAddressRadixLeafBit) : idx1;
+		const uint32_t l3    = leaf2 ? 0u : w2;
+		const uint32_t w3    = radix[l3 + (l3 != 0u ? static_cast<uint32_t>((addr >> 2u) & 0x3ffu) : 0u)];
+		return l3 != 0u ? w3 : idx2;
+	};
+	for (uint32_t i = 0; i < entries.size(); ++i)
 	{
-		for (const uint64_t address: {bases[index], bases[index] + 0xfffu})
-		{
-			const uint64_t region = std::min((address - directory.base) >> directory.shift, last);
-			// The search result for an address inside entry `index` is index + 1.
-			EXPECT_LE(directory.words[region], index + 1u) << std::hex << address;
-			EXPECT_GE(directory.words[region + 1u], index + 1u) << std::hex << address;
-		}
+		EXPECT_EQ(lookup(entries[i].guest), i + 1u) << std::hex << entries[i].guest;
+		EXPECT_EQ(lookup(entries[i].guest + entries[i].size - 4u), i + 1u) << std::hex << entries[i].guest;
 	}
-	// The search for the isolated far entry has at most one candidate.
-	const uint64_t far = std::min((bases.back() - directory.base) >> directory.shift, last);
-	EXPECT_LE(directory.words[far + 1u] - directory.words[far], 1u);
-	const auto empty = GuestDeviceAddressBuildDirectory(nullptr, 0);
-	EXPECT_EQ(empty.words, (std::vector<uint32_t> {0u, 0u}));
+	for (const uint64_t miss: {0ull, 0xf000ull, 0x14000ull, 0x600000ull, 0x7f00001000ull, 0x1000000000000ull, ~0ull})
+	{
+		EXPECT_EQ(lookup(miss), 0u) << std::hex << miss;
+	}
+	const auto empty = GuestDeviceAddressBuildRadix(nullptr, 0u);
+	EXPECT_EQ(empty, (std::vector<uint32_t>(kGuestDeviceAddressRadixRootOffset, 0u)));
 }
 
 // A window holds only accesses the device lookup translates to the same
@@ -1864,6 +2134,7 @@ TEST(EmulatorGuestDeviceAddress, OverlaysReplaceTheBytesTheyCoverInTheTable)
 
 TEST(EmulatorGuestDeviceAddress, RepeatedPrepareDoesNotImportUntouchedNeighbours) { RunIsolated(StableResidencyProbe); }
 TEST(EmulatorGuestDeviceAddress, VulkanLoadPreservesWordsAcrossImportedPageBoundary) { RunIsolated(PageBoundaryLoadProbe); }
+TEST(EmulatorGuestDeviceAddress, VulkanStoreWritesOnlyTheGuestsOwnPagesAndReportsThem) { RunIsolated(GuestStoreReportProbe); }
 TEST(EmulatorGuestDeviceAddress, AnAnonymousRangeImportsATouchedPageOnTheNextPreparation) { RunIsolated(AnonymousResidencyProbe); }
 TEST(EmulatorGuestDeviceAddress, AWritableGpuProtectionStopsReadingTheReadOnlyCopy) { RunIsolated(WritableTransitionProbe); }
 TEST(EmulatorGuestDeviceAddress, MappedSnapshotsFollowTheSameProtectionTransitions) { RunIsolated(MappedSnapshotTransitionProbe); }

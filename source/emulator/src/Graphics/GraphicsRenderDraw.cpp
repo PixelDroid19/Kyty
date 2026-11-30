@@ -4224,11 +4224,22 @@ static bool BuildComputeDispatchInput(HW::Context* ctx, HW::Shader* sh_ctx, uint
 	request.lds_dwords            = ShaderComputeLdsDwords(cs_regs.cs_regs.lds_size);
 	request.tg_size_en            = cs_regs.cs_regs.tg_size_en != 0u;
 	request.vgpr_granules         = cs_regs.cs_regs.vgprs;
+	request.sgpr_granules         = cs_regs.cs_regs.sgprs;
 	// These are the ordinary GFX10.3 group-count modes. Unknown scheduling or
-	// partial controls never inherit a verified guest lane order.
-	request.lane_order =
-	    request.is_next_gen && (request.dispatch_mode == 0x01u || request.dispatch_mode == 0x41u) ? ShaderGuestLaneOrder::LinearXFirst
-	                                                                                           : ShaderGuestLaneOrder::Unverified;
+	// partial controls never inherit a verified guest lane order. Thread counts
+	// (USE_THREAD_DIMENSIONS, 0x20) that are whole groups launch exactly that
+	// group-count dispatch; a partial last group keeps the order unverified,
+	// unless the group is one row: a thread's flat index is then its X thread
+	// ID, so thread x sits in wave x / 64, lane x % 64 whether or not the group
+	// is cut short, and EXEC clears the rest (RDNA2 ISA: EXEC is the work-item
+	// valid mask, VGPR0 the X thread ID).
+	const bool whole_groups = request.local_size[0] != 0u && request.local_size[1] != 0u && request.local_size[2] != 0u &&
+	                          thread_group_x % request.local_size[0] == 0u && thread_group_y % request.local_size[1] == 0u &&
+	                          thread_group_z % request.local_size[2] == 0u;
+	const bool     one_row    = request.local_size[0] != 0u && request.local_size[1] == 1u && request.local_size[2] == 1u;
+	const uint32_t group_mode = whole_groups || one_row ? request.dispatch_mode & ~0x20u : request.dispatch_mode;
+	request.lane_order        = request.is_next_gen && (group_mode == 0x01u || group_mode == 0x41u) ? ShaderGuestLaneOrder::LinearXFirst
+	                                                                                                : ShaderGuestLaneOrder::Unverified;
 	const auto                    capabilities = ShaderComputeWaveVulkanBuildCapabilities(graphic_context->compute_wave_vulkan_state);
 	const auto preflight = ShaderBuildComputeWaveDispatchPlan(request, capabilities, plan);
 	if (preflight.status == ShaderComputeWavePreflightStatus::NoWork)
@@ -4258,9 +4269,9 @@ static bool BuildComputeDispatchInput(HW::Context* ctx, HW::Shader* sh_ctx, uint
 ComputeDispatchResult GraphicsRenderDispatchDirect(
     uint64_t submit_id, CommandBuffer* buffer, HW::Context* ctx, HW::Shader* sh_ctx, uint32_t thread_group_x,
     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode, uint64_t indirect_args_address,
-    bool processor_writeback_complete, SubmissionId* pending_submission)
+    bool processor_writeback_complete, SubmissionId* pending_submission, GuestDeviceStoreReport* store_report)
 {
-	EXIT_IF(pending_submission == nullptr);
+	EXIT_IF(pending_submission == nullptr || store_report == nullptr || store_report->buffer != nullptr);
 	*pending_submission = {};
 	EXIT_IF(ctx == nullptr);
 	EXIT_IF(g_render_ctx == nullptr);
@@ -4337,9 +4348,13 @@ ComputeDispatchResult GraphicsRenderDispatchDirect(
 	{
 		case GuestDeviceAddressReadPreparation::Ready: break;
 		case GuestDeviceAddressReadPreparation::PendingWriteBack:
+		{
 			return ComputeDispatchResult::SubmissionCompletionRequired;
+		}
 		case GuestDeviceAddressReadPreparation::PendingReader:
+		{
 			return ComputeDispatchResult::ReaderCompletionRequired;
+		}
 	}
 	GpuMemoryMutationConflictScope mutation_conflict(pending_submission);
 
@@ -4476,12 +4491,22 @@ ComputeDispatchResult GraphicsRenderDispatchDirect(
 	                         ResolveComputeUniformBufferFill(input_info, thread_group_x, thread_group_y, thread_group_z, &fill, &block_heads);
 	const uint64_t storage_seed_skip_mask =
 	    indirect ? 0u : ShaderComputeStorageSeedSkipMask(input_info, Config::IsNextGen(), thread_group_x, thread_group_y, thread_group_z);
+	if (input_info.bind.device_store_used)
+	{
+		if (!GuestDeviceStoreReportCreate(g_render_ctx->GetGraphicCtx(), device_address_table,
+		                                  static_cast<uint32_t>(cs_regs.cs_regs.chksum), store_report))
+		{
+			EXIT("cannot allocate the guest store report of shader %08" PRIx32 "\n", static_cast<uint32_t>(cs_regs.cs_regs.chksum));
+		}
+		device_address_table.store_report = store_report->device;
+	}
 	BindDescriptors(submit_id, buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline_layout, input_info.bind,
 	                VK_SHADER_STAGE_COMPUTE_BIT, DescriptorCache::Stage::Compute, storage_seed_skip_mask, nullptr,
 	                cs_regs.cs_regs.chksum, nullptr, input_info.storage_image_tile_coverage, &device_address_table);
 	buffer->FlushDeferredState();
 	if (mutation_conflict.Close())
 	{
+		GuestDeviceStoreReportDestroy(g_render_ctx->GetGraphicCtx(), store_report);
 		return ComputeDispatchResult::SubmissionCompletionRequired;
 	}
 	if (!indirect)
@@ -4539,6 +4564,16 @@ ComputeDispatchResult GraphicsRenderDispatchDirect(
 		dispatch.groups[2]     = indirect ? 0u : thread_group_z;
 		dispatch.host_commands = 1;
 		VulkanRecentDrawRecord(buffer, dispatch);
+	}
+	if (store_report->buffer != nullptr)
+	{
+		// The host reads the report once the submission completes.
+		VkMemoryBarrier barrier {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		vkCmdPipelineBarrier(buffer->RecordOutsideRenderPassSync(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0,
+		                     nullptr);
+		return ComputeDispatchResult::CompletedWithGuestStores;
 	}
 	return ComputeDispatchResult::Completed;
 }

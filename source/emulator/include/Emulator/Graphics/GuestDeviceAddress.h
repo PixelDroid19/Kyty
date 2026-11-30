@@ -11,6 +11,7 @@
 
 struct VkBuffer_T;
 struct VkCommandBuffer_T;
+struct VkDeviceMemory_T;
 
 #ifdef KYTY_EMU_ENABLED
 
@@ -27,34 +28,26 @@ struct GpuMemoryStorageSnapshot;
 // shader can dereference a computed guest address. Guest and host virtual
 // addresses are identical; a device-resident table translates guest ranges to
 // device addresses. The table starts with kGuestDeviceAddressNullBytes of
-// zeros, the target of any unmapped guest address, followed by entries of
-// eight dwords:
-//   {guest_base_lo, guest_base_hi, size_lo, size_hi, device_lo, device_hi, span_lo, span_hi}
-// `size` is the guest byte count and `span` the imported byte count. Chunks
-// cover whole pages; translated multiword loads resolve each page separately.
+// zeros, the target of any unmapped guest address, followed by (count + 1)
+// 1-based entries of eight dwords (entry 0 is all zeros, entries 1..count hold
+// {guest_base, size, device, span}), followed by a 4-level branchless radix
+// word pool (GuestDeviceAddressBuildRadix) covering 48-bit guest addresses:
+//   L0: bits [47:36] (4096 slots, 64 GiB each)
+//   L1: bits [35:21] (32768 slots, 2 MiB each)
+//   L2: bits [20:12] (512 slots, 4 KiB each)
+//   L3: bits [11:2]  (1024 slots, 4 bytes each, only for pages with sub-page overlays)
 // A miss reads at most 128 bytes of the zero prefix, so the prefix also holds,
-// at kGuestDeviceAddressDirectoryHeaderOffset, the directory header
-//   {base_lo, base_hi, shift, last_region}
-// and the directory words follow the entries (GuestDeviceAddressBuildDirectory).
+// at kGuestDeviceAddressDirectoryHeaderOffset, the radix header:
+//   {radix_byte_offset_lo, radix_byte_offset_hi, root_word_offset, store_flags_byte_offset}
+// The store flags hold one dword per entry (0..count): nonzero when the entry
+// imports the guest's own direct-memory pages, so a device store through it
+// reaches guest memory. Snapshot and overlay entries are copies and hold 0.
 constexpr uint32_t kGuestDeviceAddressEntryDwords           = 8;
 constexpr uint32_t kGuestDeviceAddressNullBytes             = 256;
 constexpr uint32_t kGuestDeviceAddressPageBytes             = 4096;
 constexpr uint32_t kGuestDeviceAddressDirectoryHeaderOffset = 128;
-
-// Bounds the device binary search to the entries of one region of guest space:
-// regions are 2^shift bytes from `base`, and an address past the last region
-// belongs to it. words[r] counts the entries whose guest base is at most the
-// start of region r; the final word is the entry count. Entries are disjoint
-// and sorted, so for an address in region r the count of entries whose base is
-// at most the address, which the search returns, lies in [words[r], words[r + 1]].
-struct GuestDeviceAddressDirectory
-{
-	uint64_t              base  = 0;
-	uint32_t              shift = 0;
-	std::vector<uint32_t> words;
-};
-
-[[nodiscard]] GuestDeviceAddressDirectory GuestDeviceAddressBuildDirectory(const uint64_t* sorted_bases, uint32_t count);
+constexpr uint32_t kGuestDeviceAddressRadixLeafBit          = 0x80000000u;
+constexpr uint32_t kGuestDeviceAddressRadixRootOffset       = 4u;
 
 // One table entry as the device reads it.
 struct GuestDeviceAddressEntry
@@ -64,6 +57,11 @@ struct GuestDeviceAddressEntry
 	uint64_t device = 0;
 	uint64_t span   = 0;
 };
+
+// Builds the 4-level radix word pool for `count` disjoint sorted entries.
+// Words [0..3] are always zero (miss/leaf sink); when `count > 0`, the L0 root
+// table starts at word offset kGuestDeviceAddressRadixRootOffset.
+[[nodiscard]] std::vector<uint32_t> GuestDeviceAddressBuildRadix(const GuestDeviceAddressEntry* entries, uint32_t count);
 
 // `entries` with the bytes of each of `overlays` cut out and translated by the
 // overlay instead. Inputs and result are sorted by guest base and disjoint; an
@@ -78,7 +76,39 @@ struct GuestDeviceAddressTable
 	uint32_t entry_count = 0;
 	// The entries the device table holds, for translations resolved at bind.
 	std::shared_ptr<const std::vector<GuestDeviceAddressEntry>> entries;
+	// Device address of the GuestDeviceStoreReport of a dispatch that stores
+	// through guest addresses; 0 otherwise.
+	uint64_t store_report = 0;
 };
+
+// What one dispatch stored through guest device addresses, written by the
+// device: word 0 holds kGuestDeviceStoreFault when a store found no writable
+// entry, words 2..3 the guest address of one such store, and from byte
+// kGuestDeviceStoreReportHeaderBytes, for each table entry (0..count), the
+// pages {first, end} it stored, relative to the entry's guest base.
+constexpr uint32_t kGuestDeviceStoreReportHeaderBytes = 16;
+constexpr uint32_t kGuestDeviceStoreFault             = 1;
+
+struct GuestDeviceStoreReport
+{
+	VkBuffer_T*       buffer = nullptr;
+	VkDeviceMemory_T* memory = nullptr;
+	uint32_t*         words  = nullptr;
+	uint64_t          device = 0;
+	uint32_t          shader = 0; // checksum named when the report exits
+	std::shared_ptr<const std::vector<GuestDeviceAddressEntry>> entries;
+};
+
+// Allocates the cleared report of one dispatch reading `table`.
+[[nodiscard]] bool GuestDeviceStoreReportCreate(GraphicContext* ctx, const GuestDeviceAddressTable& table, uint32_t shader,
+                                                GuestDeviceStoreReport* report);
+// Frees a report whose dispatch was not recorded or has completed.
+void GuestDeviceStoreReportDestroy(GraphicContext* ctx, GuestDeviceStoreReport* report);
+// After the dispatch completed: announces the stored guest pages as host
+// writes, then frees the report. Exits when a store found no writable guest
+// page, or landed on pages a GPU object holds a result for that the guest
+// does not show, which would overwrite it.
+void GuestDeviceStoreReportConsume(GraphicContext* ctx, GuestDeviceStoreReport* report);
 
 // The run of bytes from `guest` that `table` translates contiguously: every
 // access of `bytes` at offset `o` with o + bytes <= *window_bytes translates to

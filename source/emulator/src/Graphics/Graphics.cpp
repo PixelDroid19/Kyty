@@ -2388,6 +2388,7 @@ int KYTY_SYSV_ABI GraphicsCreateShader(Shader** dst, void* header, const volatil
 	map.input_semantics     = h->input_semantics;
 	map.num_input_semantics = h->num_input_semantics;
 	map.code_size_bytes     = h->shader_size;
+	map.scratch_dwords_per_lane = h->scratch_size_dw_per_thread;
 
 	ShaderMapUserData(base, map);
 

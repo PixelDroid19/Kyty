@@ -71,7 +71,7 @@ uint32_t InterpolationField(const ShaderPixelInputInfo& pixel, uint32_t reg)
 bool InputsAvailable(const ShaderCode& code, const ShaderPixelInputInfo& pixel, const ShaderFragmentComputeInfo& transport,
                      InterpolationFields* fields, const char** refusal)
 {
-	constexpr uint32_t supported = 0x1f66u;
+	constexpr uint32_t supported = 0x3f66u;
 	// The capture interpolates at the locations the native pixel pipeline uses:
 	// custom locations when that path is selected, else the per-program setting.
 	if (pixel.input_num > 32u)
@@ -98,7 +98,7 @@ bool InputsAvailable(const ShaderCode& code, const ShaderPixelInputInfo& pixel, 
 			return false;
 		}
 	}
-	for (uint32_t field = 0; field < 13u; ++field)
+	for (uint32_t field = 0; field < 14u; ++field)
 	{
 		const uint32_t width = field < 7u ? 2u : 1u;
 		if ((pixel.system_input_enable & (1u << field)) != 0u &&
@@ -245,7 +245,7 @@ String8 InputPointer(uint32_t word, const char* type, const String8& input, uint
 
 String8 SystemWord(const ShaderPixelInputInfo& pixel, uint32_t reg, uint32_t word)
 {
-	for (uint32_t field = 0; field < 13u; ++field)
+	for (uint32_t field = 0; field < 14u; ++field)
 	{
 		if ((pixel.system_input_enable & (1u << field)) == 0u)
 		{
@@ -260,6 +260,16 @@ String8 SystemWord(const ShaderPixelInputInfo& pixel, uint32_t reg, uint32_t wor
 		if (field < 7u)
 		{
 			return LoadFloat(word, InputPointer(word, "_ptr_Input_float", String8::FromPrintf("capture_bary%u", field), reg - first));
+		}
+		if (field == 13u)
+		{
+			// As the native prolog: the render-target array index in bits 16..26,
+			// the sample index and other fields zero (single-sample shading).
+			return String8::FromPrintf("%%capture_layer%u = OpLoad %%int %%capture_layer\n"
+			                           "%%capture_layer_bits%u = OpBitcast %%uint %%capture_layer%u\n"
+			                           "%%capture_layer_index%u = OpBitwiseAnd %%uint %%capture_layer_bits%u %%capture_layer_mask\n"
+			                           "%%capture_value%u = OpShiftLeftLogical %%uint %%capture_layer_index%u %%capture_layer_shift\n",
+			                           word, word, word, word, word, word, word);
 		}
 		if (field == 12u)
 		{
@@ -468,6 +478,13 @@ String8 GenerateCaptureSource(const ShaderCode& code, const ShaderPixelInputInfo
 		generated.interface += " %gl_FrontFacing";
 		generated.annotations += "OpDecorate %gl_FrontFacing BuiltIn FrontFacing\n";
 		generated.declarations += "%gl_FrontFacing = OpVariable %_ptr_Input_bool Input\n";
+	}
+	if (pixel.AncillaryEnabled())
+	{
+		generated.interface += " %capture_layer";
+		generated.annotations += "OpDecorate %capture_layer BuiltIn Layer\nOpDecorate %capture_layer Flat\n";
+		generated.declarations += "%capture_layer = OpVariable %_ptr_Input_int Input\n";
+		generated.constants += "%capture_layer_mask = OpConstant %uint 2047\n%capture_layer_shift = OpConstant %uint 16\n";
 	}
 	generated.constants += String8::FromPrintf("%%capture_front_bits = OpConstant %%uint %u\n%%capture_back_bits = OpConstant %%uint %u\n",
 	                                           pixel.front_face_all_bits ? 1u : 0x3f800000u, pixel.front_face_all_bits ? 0u : 0xbf800000u);

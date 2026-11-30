@@ -50,6 +50,7 @@
 
 namespace Kyty::Libs::Graphics {
 
+
 hw_ctx_parser_func_t   g_hw_ctx_func[Pm4::CX_NUM]          = {};
 hw_ctx_indirect_func_t g_hw_ctx_indirect_func[Pm4::CX_NUM] = {};
 hw_sh_parser_func_t    g_hw_sh_func[Pm4::SH_NUM]           = {};
@@ -3271,6 +3272,8 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 	const ScopedDebugStatsTimer dispatch_timer(DebugStatsRecordDispatchProcessor);
 	bool processor_writeback_complete = false;
 	SubmissionId pending;
+	GuestDeviceStoreReport store_report;
+	bool                   reader_wait = false;
 	for (uint32_t attempt = 0; attempt < 64u;)
 	{
 		ComputeDispatchResult result;
@@ -3279,12 +3282,21 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 			EXIT_IF(m_current_buffer < 0 || m_current_buffer >= VK_BUFFERS_NUM);
 			result = GraphicsRenderDispatchDirect(m_sumbit_id, m_buffer[m_current_buffer], &m_ctx, &m_sh_ctx, thread_group_x,
 			                                      thread_group_y, thread_group_z, mode, indirect_args_address,
-			                                      processor_writeback_complete, &pending);
-			m_dispatch_recorded = m_dispatch_recorded || result == ComputeDispatchResult::Completed;
+			                                      processor_writeback_complete, &pending, &store_report);
+			m_dispatch_recorded = m_dispatch_recorded || result == ComputeDispatchResult::Completed ||
+			                      result == ComputeDispatchResult::CompletedWithGuestStores;
 		}
 		if (result == ComputeDispatchResult::Completed)
 		{
 			SubmitRecordedWorkIfGpuIdle();
+			return true;
+		}
+		if (result == ComputeDispatchResult::CompletedWithGuestStores)
+		{
+			// Objects caching the stored pages must see them as written before any later recording binds them.
+			BufferFlush();
+			BufferWait();
+			GuestDeviceStoreReportConsume(WindowGetGraphicContext(), &store_report);
 			return true;
 		}
 		if (result == ComputeDispatchResult::IndirectArgumentsOnHost)
@@ -3302,6 +3314,7 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 		}
 		EXIT_IF(result != ComputeDispatchResult::SubmissionCompletionRequired &&
 		        result != ComputeDispatchResult::ReaderCompletionRequired);
+		reader_wait = result == ComputeDispatchResult::ReaderCompletionRequired;
 		++attempt;
 		// A writer on another queue is ordered on the device first, as for a draw.
 		if (result == ComputeDispatchResult::SubmissionCompletionRequired && AwaitOnDevice(pending))
@@ -3312,8 +3325,8 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 		// its resources; neither processor nor render recording locks may be held.
 		g_gpu->WaitSubmission(pending);
 	}
-	EXIT("device-address dispatch preparation did not stabilize: queue=%u sequence=%" PRIu64 "\n",
-	     pending.queue.Value(), pending.sequence);
+	EXIT("device-address dispatch preparation did not stabilize: queue=%u sequence=%" PRIu64 " wait=%s own_queue=%d\n",
+	     pending.queue.Value(), pending.sequence, reader_wait ? "reader" : "submission", OwnsSubmissionQueue(pending) ? 1 : 0);
 }
 
 void CommandProcessor::DispatchIndirect(uint32_t data_offset, uint32_t mode)

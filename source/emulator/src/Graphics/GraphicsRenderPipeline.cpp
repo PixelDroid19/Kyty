@@ -43,6 +43,7 @@
 #include "Emulator/Graphics/VulkanRenderResolutionCapability.h"
 #include "Emulator/Graphics/VulkanVertexInputLayout.h"
 #include "Emulator/Graphics/Window.h"
+#include "Emulator/Kernel/TimePort.h"
 #include "Emulator/Log.h"
 #include "Emulator/Ports/ProgressPort.h"
 #include "Emulator/Profiler.h"
@@ -67,6 +68,7 @@
 #ifdef KYTY_EMU_ENABLED
 
 namespace Kyty::Libs::Graphics {
+
 
 namespace {
 
@@ -1623,6 +1625,7 @@ static bool TransportColorTargetsWritable(const RenderColorInfo& color)
 		}
 		switch (color.attachment[target].attachment_format)
 		{
+			case VK_FORMAT_R8_UINT:
 			case VK_FORMAT_R16_UINT:
 			case VK_FORMAT_R16G16_UINT:
 			case VK_FORMAT_R16G16B16A16_UINT:
@@ -1778,6 +1781,7 @@ public:
 		if (!m_mutex.TryLock())
 		{
 			const ::Kyty::Emulator::Ports::ScopedCommandPhase compile(::Kyty::Emulator::Ports::CommandPhase::PipelineCompile);
+			const Kernel::TimePort::GuestClockHold clock_hold;
 			m_mutex.Lock();
 		}
 	}
@@ -1856,7 +1860,8 @@ VulkanPipeline* PipelineCache::CreatePipeline(CommandBuffer* recording_buffer, V
 	if (ps_regs.ps_embedded && ps_input_info->stage_enabled && RenderColorSlotActive(*color, 0u))
 	{
 		const auto format = color->attachment[0].attachment_format;
-		if (format == VK_FORMAT_R16_UINT || format == VK_FORMAT_R16G16_UINT || format == VK_FORMAT_R16G16B16A16_UINT)
+		if (format == VK_FORMAT_R8_UINT || format == VK_FORMAT_R16_UINT || format == VK_FORMAT_R16G16_UINT ||
+		    format == VK_FORMAT_R16G16B16A16_UINT)
 		{
 			// The embedded pixel template writes a floating-point output at location zero.
 			EXIT("embedded pixel shader has no unsigned color export interface: format=%u\n", static_cast<unsigned>(format));
@@ -2101,6 +2106,7 @@ VulkanPipeline* PipelineCache::CreatePipeline(CommandBuffer* recording_buffer, V
 
 	const auto miss_start = DebugStatsClock::now();
 	const ::Kyty::Emulator::Ports::ScopedCommandPhase compile(::Kyty::Emulator::Ports::CommandPhase::PipelineCompile);
+	const Kernel::TimePort::GuestClockHold clock_hold;
 	for (uint32_t rt = 0; rt < p.static_params->color_targets_num; rt++)
 	{
 		if (!RenderColorSlotActive(*color, rt))
@@ -2332,6 +2338,7 @@ VulkanPipeline* PipelineCache::CreatePipeline(CommandBuffer* recording_buffer, c
 
 	const auto miss_start = DebugStatsClock::now();
 	const ::Kyty::Emulator::Ports::ScopedCommandPhase compile(::Kyty::Emulator::Ports::CommandPhase::PipelineCompile);
+	const Kernel::TimePort::GuestClockHold clock_hold;
 
 	auto* translation_cache = g_render_ctx->GetShaderTranslationCache();
 	EXIT_IF(translation_cache == nullptr);
@@ -2344,7 +2351,10 @@ VulkanPipeline* PipelineCache::CreatePipeline(CommandBuffer* recording_buffer, c
 		                                    return ShaderRecompileCS(cs_code, input_info);
 	                                    });
 	DebugStatsRecordShaderTranslationCache(cs_translation.hit, cs_translation.evicted);
-	EXIT_IF(cs_translation.binary.IsEmpty());
+	if (cs_translation.binary.IsEmpty())
+	{
+		EXIT("compute shader translation failed: hash0=%08" PRIx32 " crc=%08" PRIx32 "\n", cs_id.hash0, cs_id.crc32);
+	}
 
 	const uint32_t slot = FindAvailableSlot();
 	p.pipeline = CreatePipelineInternal(input_info, cs_translation.binary, p.static_params, p.dynamic_params /*, params2*/);
@@ -2403,6 +2413,7 @@ VulkanPipeline* PipelineCache::CreateGeometryPipeline(CommandBuffer* recording_b
 
 	const auto miss_start = DebugStatsClock::now();
 	const ::Kyty::Emulator::Ports::ScopedCommandPhase compile(::Kyty::Emulator::Ports::CommandPhase::PipelineCompile);
+	const Kernel::TimePort::GuestClockHold clock_hold;
 	const auto code       = ShaderParseVS(vs_regs, sh_regs, input_info);
 	const auto host       = SpirvGeometryComputeHostInfo(code, *input_info, geometry);
 

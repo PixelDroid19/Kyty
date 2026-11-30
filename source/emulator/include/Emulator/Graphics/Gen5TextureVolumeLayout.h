@@ -34,7 +34,7 @@ namespace Kyty::Libs::Graphics {
 //    tail (at most 10), each at its own origin inside the tail block (GFX10 address library thick mip tail).
 struct Gen5TextureVolumeLevel
 {
-	uint32_t width         = 0; // texels
+	uint32_t width         = 0; // elements (4x4-texel blocks for a block-compressed format)
 	uint32_t height        = 0;
 	uint32_t depth         = 0;
 	uint32_t pitch         = 0; // elements of the level's rows in a slab (the block width in the tail)
@@ -63,6 +63,7 @@ struct Gen5TextureVolumeLayout
 	uint32_t                                levels      = 1;
 	uint32_t                                block_depth = 0;
 	uint64_t                                slab_bytes  = 0;
+	uint32_t                                texels_per_element = 1; // along x and y: 4 for a block-compressed format
 	std::array<Gen5TextureVolumeLevel, 16> level {};
 };
 

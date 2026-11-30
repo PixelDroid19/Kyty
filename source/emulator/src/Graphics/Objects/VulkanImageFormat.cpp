@@ -74,6 +74,9 @@ constexpr std::array GEN5_IMAGE_FORMATS = {
     Gen5ImageFormat {75, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_UINT, GuestImageNumericType::UnsignedInteger},
     Gen5ImageFormat {77, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, GuestImageNumericType::FloatingPoint},
     Gen5ImageFormat {130, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_UNDEFINED, GuestImageNumericType::FloatingPoint},
+    // Three 9-bit mantissas low to high, then the shared 5-bit exponent.
+    Gen5ImageFormat {132, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_FORMAT_UNDEFINED,
+                      GuestImageNumericType::FloatingPoint},
     // Hardware X/Y/Z occupy low-to-high bits (AMD PAL ChNumFormat contract).
     Gen5ImageFormat {133, VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_UNDEFINED,
                       GuestImageNumericType::FloatingPoint},

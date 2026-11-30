@@ -25,6 +25,7 @@
 
 namespace Kyty::Libs::Graphics {
 
+
 class CommandProcessor;
 
 enum LabelStatus

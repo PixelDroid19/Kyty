@@ -223,10 +223,18 @@ bool FragmentTransportCreateShadePipeline(VkDevice device, VkPipelineCache pipel
 		return false;
 	}
 
-	VkDescriptorSetLayout sets[3] = {empty_layout, empty_layout, transport_layout};
+	VkDescriptorSetLayout sets[4]  = {empty_layout, empty_layout, transport_layout, VK_NULL_HANDLE};
+	uint32_t              set_count = 3;
 	if (has_ps_set)
 	{
 		sets[ps_slot] = ps_layout;
+	}
+	// A pixel shader reads its bindless heap at set 3, as the graphics layout places it.
+	if (ps_bind.bindless_heap.used)
+	{
+		EXIT_IF(ps_bind.bindless_heap.descriptor_set_slot != 3u);
+		sets[3]   = g_render_ctx->GetBindlessHeapCache()->GetDescriptorSetLayout();
+		set_count = 4;
 	}
 
 	VkPushConstantRange push_constant {};
@@ -241,7 +249,7 @@ bool FragmentTransportCreateShadePipeline(VkDevice device, VkPipelineCache pipel
 
 	VkPipelineLayoutCreateInfo layout_info {};
 	layout_info.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	layout_info.setLayoutCount         = 3;
+	layout_info.setLayoutCount         = set_count;
 	layout_info.pSetLayouts            = sets;
 	layout_info.pushConstantRangeCount = push_constant_count;
 	layout_info.pPushConstantRanges    = push_constant_count != 0 ? &push_constant : nullptr;

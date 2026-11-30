@@ -243,6 +243,28 @@ void CaptureInterpolatesEachChannelAtItsOwnLocation()
 	}
 }
 
+void CaptureReadsTheAncillaryLayer()
+{
+	ScopedShaderValidation validation;
+
+	// Perspective centre in v0:v1, ANCILLARY (render-target array index) in v2.
+	ShaderPixelInputInfo pixel {};
+	pixel.input_num            = 1;
+	pixel.system_input_enable  = 0x2002u;
+	pixel.system_input_address = 0x2002u;
+	pixel.custom_interpolation.barycentric_locations[1] = 1u;
+	ShaderFragmentComputeInfo transport {};
+	transport.initial_vgpr_count = 3u;
+	ShaderCode code;
+	code.SetType(ShaderType::Pixel);
+	AddInterpolatedChannel(&code, 8u, 0u, 0u);
+	const auto source = FragmentTransport::GenerateCaptureSource(code, pixel, transport);
+	Check(!source.StartsWith("OpKyty"), source.c_str());
+	Vector<uint32_t> binary;
+	String8          error;
+	Check(ShaderToolchain::Run(source, &binary, &error), error.c_str());
+}
+
 void LaneWordsPackOnlyObservedForms()
 {
 	ScopedShaderValidation validation;
@@ -293,6 +315,11 @@ TEST(EmulatorFragmentTransport, ResolveModuleValidates)
 TEST(EmulatorFragmentTransport, CaptureInterpolatesEachChannelAtItsOwnLocation)
 {
 	ASSERT_EXIT(([] { Initialize(); CaptureInterpolatesEachChannelAtItsOwnLocation(); std::_Exit(0); })(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(EmulatorFragmentTransport, CaptureReadsTheAncillaryLayer)
+{
+	ASSERT_EXIT(([] { Initialize(); CaptureReadsTheAncillaryLayer(); std::_Exit(0); })(), ::testing::ExitedWithCode(0), "");
 }
 
 TEST(EmulatorFragmentTransport, LaneWordsPackOnlyObservedForms)

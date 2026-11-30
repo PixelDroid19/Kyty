@@ -2432,6 +2432,8 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
 	device_features_12.shaderOutputLayer = supported_12.shaderOutputLayer;
 	// Translated programs declare Float16 and Int16 for packed 16-bit arithmetic.
 	device_features_12.shaderFloat16 = supported_12.shaderFloat16;
+	// The 64-bit MUBUF atomics lower to 64-bit storage-buffer atomics.
+	device_features_12.shaderBufferInt64Atomics = supported_12.shaderBufferInt64Atomics;
 	device_features.shaderInt16      = supported_features.shaderInt16;
 	// Descriptor indexing for GPU-indexed descriptor heaps.
 	const bool bindless_supported =

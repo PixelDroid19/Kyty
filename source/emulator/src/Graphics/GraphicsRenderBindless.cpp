@@ -160,9 +160,10 @@ bool ParseCandidateGen5TSharp(const uint32_t words[8], uint64_t* guest_addr_out,
 		}
 		size.size  = static_cast<uint32_t>(array_layout.tiled_size);
 		size.align = array_layout.tiled_slice.align;
-	} else
+	} else if (!TileTryGetTextureSize2(fmt, width, height, pitch, levels, tile, &size, nullptr, nullptr))
 	{
-		TileGetTextureSize2(fmt, width, height, pitch, levels, tile, &size, nullptr, nullptr);
+		// Heap words are probed, not known T#s: one the sizer cannot lay out is not a sampled image.
+		return false;
 	}
 	if (size.size == 0u)
 	{
@@ -366,11 +367,20 @@ BindlessHeapCache::Heap* BindlessHeapCache::FindOrCreateHeapLocked(GraphicContex
 	const uint32_t samp_slots      = static_cast<uint32_t>(std::min<uint64_t>(samp_bytes / 16u, m_max_samplers));
 	const uint64_t norm_samp_bytes = static_cast<uint64_t>(samp_slots) * 16u;
 
+	// A window that starts inside a heap reads the same guest words through it: its shader counts slots
+	// from the heap base. A window of known size must also end inside the heap.
+	const auto holds = [](uint64_t heap_base, uint64_t heap_bytes, uint64_t base, uint64_t known_bytes, uint64_t stride)
+	{
+		const uint64_t delta = base - heap_base;
+		return base >= heap_base && delta < heap_bytes && delta % stride == 0u && known_bytes <= heap_bytes - delta;
+	};
+	const uint64_t known_tex_bytes  = bh.texture_heap_bytes != 0u ? norm_tex_bytes : 0u;
+	const uint64_t known_samp_bytes = bh.sampler_heap_bytes != 0u ? norm_samp_bytes : 0u;
 	for (auto* existing: m_heaps)
 	{
-		const bool tex_ok = !bh.uses_texture_heap || (existing->tex_base == tex_base && existing->tex_bytes == norm_tex_bytes);
+		const bool tex_ok  = !bh.uses_texture_heap || holds(existing->tex_base, existing->tex_bytes, tex_base, known_tex_bytes, 32u);
 		const bool samp_ok = !bh.uses_sampler_heap || existing->samp_base == 0u ||
-		                     (existing->samp_base == samp_base && existing->samp_bytes == norm_samp_bytes);
+		                     holds(existing->samp_base, existing->samp_bytes, samp_base, known_samp_bytes, 16u);
 		if (tex_ok && samp_ok)
 		{
 			if (bh.uses_sampler_heap && existing->samp_base == 0u && samp_slots > 0u)
@@ -1371,8 +1381,8 @@ void BindlessHeapCache::FlushMetaUpdatesLocked(CommandBuffer* buffer, Heap& heap
 		uint32_t header[META_HEADER_WORDS] = {};
 		header[0]                          = heap.tex_slots;
 		header[1]                          = heap.samp_slots;
-		header[2]                          = 0u;
-		header[3]                          = 0u;
+		header[2]                          = static_cast<uint32_t>(heap.tex_base);
+		header[3]                          = static_cast<uint32_t>(heap.samp_base);
 		std::memcpy(&header[4], heap.sampler_valid_mask, sizeof(heap.sampler_valid_mask));
 		vkCmdUpdateBuffer(cmd, heap.meta_buf.buffer, 0u, sizeof(header), header);
 		heap.header_dirty = false;

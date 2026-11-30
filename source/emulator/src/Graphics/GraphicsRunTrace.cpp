@@ -10,6 +10,7 @@
 
 namespace Kyty::Libs::Graphics {
 
+
 void GraphicsRunTraceAaRegisterWrite(const char* path, const char* name, uint32_t value)
 {
 	static const bool dump_aa_regs = std::getenv("KYTY_DUMP_AA_REGS") != nullptr;

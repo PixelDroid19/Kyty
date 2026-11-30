@@ -472,9 +472,9 @@ static void upload_volume_mip_chain(GraphicContext* ctx, TextureVulkanImage* ima
 		const auto&     level = layout.level[index];
 		BufferImageCopy region {};
 		region.offset    = static_cast<uint32_t>(level.linear_offset);
-		region.pitch     = level.width;
-		region.width     = level.width;
-		region.height    = level.height;
+		region.pitch     = level.width * layout.texels_per_element;
+		region.width     = std::max(1u, layout.width >> index);
+		region.height    = std::max(1u, layout.height >> index);
 		region.depth     = level.depth;
 		region.dst_level = index;
 		region.dst_x     = 0;
@@ -1036,11 +1036,7 @@ static void update_func(GraphicContext* ctx, const uint64_t* params, void* obj, 
 		} else if (tile == 24)
 		{
 			// Format 5 on a depth tile is the stencil plane of a depth-stencil
-			// surface (1 byte per element). The 8bpp depth-64KB block equation
-			// is not implemented; an all-zero guest plane detiles to zeros
-			// under any equation, so the upload stays exact while the plane is
-			// untouched. Nonzero stencil contents still fail loudly instead of
-			// uploading an invented pattern.
+			// surface (1 byte per element), detiled by the 8bpp depth-64KB equation.
 			// A 16-bit depth surface (format 7) keeps its depth tiling when sampled
 			// through a color view; only the upload target differs.
 			const bool     stencil_plane     = !depth_view && fmt == 5u;
@@ -1056,14 +1052,8 @@ static void update_func(GraphicContext* ctx, const uint64_t* params, void* obj, 
 			std::vector<uint8_t> linear(static_cast<size_t>(linear_bytes));
 			if (stencil_plane)
 			{
-				const auto* guest = reinterpret_cast<const uint8_t*>(*vaddr);
-				for (uint64_t i = 0; i < *size; ++i)
-				{
-					if (guest[i] != 0)
-					{
-						EXIT("unimplemented 8bpp depth-64KB equation: nonzero stencil plane addr=0x%012" PRIx64 "\n", *vaddr);
-					}
-				}
+				TileConvertDepth64KBToLinear(linear.data(), reinterpret_cast<const void*>(*vaddr), static_cast<uint32_t>(width),
+				                            static_cast<uint32_t>(height), static_cast<uint32_t>(pitch), 1u);
 			} else if (depth_view)
 			{
 				upload_depth_layers(ctx, vk_obj, *vaddr, *size, &linear, static_cast<uint32_t>(fmt), static_cast<uint32_t>(width),

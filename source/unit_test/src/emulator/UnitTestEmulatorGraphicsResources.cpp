@@ -1089,12 +1089,13 @@ TEST(EmulatorGraphicsResources, VolumeAdmissionNeverTurnsRejectedTilingIntoLinea
 					// SW mode 0 (linear) is a byte-for-byte layout and SW modes 5 and 9 the SW_4KB_S and
 					// SW_64KB_S volume patterns of every element size. SW mode 27 is a thin volume whose
 					// slices are 2D-array layers, mip chain included. SW mode 9 chains the levels of a
-					// 4-byte volume and SW mode 5 those of a 1-byte volume, in slabs of one block's depth.
+					// 4-byte volume and SW mode 5 those of a 1- or 16-byte volume, in slabs of one block's depth.
 					// Any other tile mode, or a mip chain in another mode or element size, must stay
 					// rejected instead of being read as linear.
 					Gen5TextureArrayLayout slices {};
 					const bool thin  = tile == 27u && Gen5GetTextureArrayLayout(format, 8u, 16u, 8u, levels, 27u, depth, &slices);
-					const bool chain = levels == 2u && ((tile == 9u && format == 56u) || (tile == 5u && format == 1u));
+					const bool chain =
+					    levels == 2u && ((tile == 9u && format == 56u) || (tile == 5u && (format == 1u || format == 75u)));
 					EXPECT_EQ(admitted, thin || chain || (levels == 1u && (tile == 0u || tile == 5u || tile == 9u)));
 					if (!admitted)
 					{
@@ -1103,12 +1104,13 @@ TEST(EmulatorGraphicsResources, VolumeAdmissionNeverTurnsRejectedTilingIntoLinea
 						EXPECT_FALSE(Gen5ValidateTextureVolumeUpload(layout, UINT64_MAX));
 					} else if (chain)
 					{
-						// SW mode 9: both levels fit the tail of one 64 KiB block per 16 slices. SW mode 5:
+						// SW mode 9: both levels fit the tail of one 64 KiB block per 16 slices. SW mode 5, 1 byte:
 						// level 0 is 16 high, over the 16x8 tail, so each 16-slice slab holds the tail block
-						// and one block of level 0.
-						const uint32_t bytes = tile == 9u ? 4u : 1u;
+						// and one block of level 0. SW mode 5, 16 bytes: no level fits the 4x4 tail, so each
+						// 8-slice slab holds one 4x8x8 block of level 1 and 2x2 of level 0.
+						const uint32_t bytes = tile == 9u ? 4u : ShaderGen5TextureBytesPerElement(format);
 						EXPECT_TRUE(layout.mip_chain);
-						EXPECT_EQ(layout.tiled.size, tile == 9u ? 65536u : 8192u);
+						EXPECT_EQ(layout.tiled.size, tile == 9u ? 65536u : bytes == 1u ? 8192u : (depth > 8u ? 2u : 1u) * 20480u);
 						EXPECT_EQ(layout.linear_size, (8u * 16u * depth + 4u * 8u * std::max(1u, depth / 2u)) * bytes);
 					} else if (tile == 5u || tile == 9u)
 					{
@@ -1199,6 +1201,34 @@ TEST(EmulatorGraphicsResources, Standard4KVolumeMipChainUsesTheThickTail)
 	}
 	EXPECT_TRUE(Gen5ValidateTextureVolumeUpload(layout, 49152u));
 	EXPECT_FALSE(Gen5ValidateTextureVolumeUpload(layout, 49152u - 1u));
+}
+
+TEST(EmulatorGraphicsResources, Standard4KBlockCompressedVolumeChainCountsBlocks)
+{
+	// A 128^3 BC5 SW_4KB_S volume with 8 levels (captured descriptor shape): 32x32 blocks of 16 bytes per slice.
+	// The 16-byte 4 KiB block is 4x8x8 elements and its 256-byte block 2x2x4. The 4x4 tail holds levels 3..7;
+	// per 8-slice slab, level 2 (8x8) follows the tail, then level 1 (16x16) and level 0 (32x32).
+	Gen5TextureVolumeLayout layout {};
+	ASSERT_TRUE(Gen5GetVolumeTextureLayout(177u, 128u, 128u, 128u, 128u, 8u, 5u, &layout));
+	ASSERT_TRUE(layout.mip_chain);
+	EXPECT_EQ(layout.texels_per_element, 4u);
+	EXPECT_EQ(layout.bytes_per_element, 16u);
+	EXPECT_EQ(layout.block_depth, 8u);
+	EXPECT_EQ(layout.level[0].width, 32u);
+	EXPECT_EQ(layout.level[0].depth, 128u);
+	EXPECT_EQ(layout.level[6].width, 1u);
+	EXPECT_EQ(layout.level[2].slab_offset, 4096u);
+	EXPECT_EQ(layout.level[1].slab_offset, 12288u);
+	EXPECT_EQ(layout.level[0].slab_offset, 45056u);
+	EXPECT_EQ(layout.slab_bytes, 176128u);
+	EXPECT_EQ(layout.tiled.size, 2818048u);
+	EXPECT_EQ(layout.linear_size, 2396784u);
+	// The largest tail level sits in the block's upper half; the next one on the 256-byte grid beside it.
+	EXPECT_EQ(layout.level[3].tail_x, 0u);
+	EXPECT_EQ(layout.level[3].tail_y, 4u);
+	EXPECT_EQ(layout.level[4].tail_x, 2u);
+	EXPECT_EQ(layout.level[4].tail_y, 2u);
+	EXPECT_TRUE(Gen5ValidateTextureVolumeUpload(layout, 2818048u));
 }
 
 TEST(EmulatorGraphicsResources, StandardVolumeMipChainDetilesEachLevelFromItsSlab)

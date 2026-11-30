@@ -197,7 +197,9 @@ static void update_func(GraphicContext* ctx, const uint64_t* params, void* obj, 
 	bool       neo               = Config::IsNeo();
 	const bool three_dimensional = resource_type == 10u;
 	const bool arrayed_2d        = resource_type == 13u || resource_type == 11u;
-	const bool depth64kb32       = fmt == 22u && tile == 24u;
+	// The depth 64 KiB tiling (24) follows the depth equation of the element size for any format.
+	const uint32_t depth64kb_bpe = tile == 24u ? ShaderGen5TextureBytesPerElement(static_cast<uint32_t>(fmt)) : 0u;
+	const bool     depth64kb     = depth64kb_bpe == 1u || depth64kb_bpe == 2u || depth64kb_bpe == 4u;
 	const bool skip_seed         = params[StorageTextureObject::PARAM_SKIP_SEED] != 0;
 	const bool mip_backing       = StorageTextureUsesMipBacking(params, GuestIsGen5());
 
@@ -252,7 +254,7 @@ static void update_func(GraphicContext* ctx, const uint64_t* params, void* obj, 
 		}
 		return;
 	}
-	if (depth64kb32)
+	if (depth64kb)
 	{
 		const bool one_2d_layer =
 		    (resource_type == 9u && depth == 1u && base_array == 0u) || (arrayed_2d && depth == 1u && base_array == 0u);
@@ -296,7 +298,7 @@ static void update_func(GraphicContext* ctx, const uint64_t* params, void* obj, 
 		TileGetTextureSize2(static_cast<uint32_t>(fmt), static_cast<uint32_t>(width), static_cast<uint32_t>(height),
 		                    static_cast<uint32_t>(pitch), static_cast<uint32_t>(levels), static_cast<uint32_t>(tile), &tiled_size, nullptr,
 		                    nullptr);
-		const uint64_t linear_bytes = width * height * 4u;
+		const uint64_t linear_bytes = width * height * depth64kb_bpe;
 		if (tiled_size.size != *size || linear_bytes == 0u || linear_bytes > *size)
 		{
 			KYTY_LOG_LIMIT(
@@ -305,8 +307,8 @@ static void update_func(GraphicContext* ctx, const uint64_t* params, void* obj, 
 		}
 
 		std::vector<uint8_t> linear(static_cast<size_t>(linear_bytes));
-		TileConvertDepth64KB32ToLinear(linear.data(), reinterpret_cast<const void*>(*vaddr), static_cast<uint32_t>(width),
-		                               static_cast<uint32_t>(height), static_cast<uint32_t>(pitch));
+		TileConvertDepth64KBToLinear(linear.data(), reinterpret_cast<const void*>(*vaddr), static_cast<uint32_t>(width),
+		                             static_cast<uint32_t>(height), static_cast<uint32_t>(pitch), depth64kb_bpe);
 
 		Vector<BufferImageCopy> regions(1);
 		regions[0].offset    = 0;

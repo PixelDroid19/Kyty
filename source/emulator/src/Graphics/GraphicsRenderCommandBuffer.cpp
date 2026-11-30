@@ -55,6 +55,7 @@
 
 namespace Kyty::Libs::Graphics {
 
+
 // CommandBuffer methods + TransientBufferPool
 
 namespace {

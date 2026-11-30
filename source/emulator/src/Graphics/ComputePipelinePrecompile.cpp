@@ -4,6 +4,7 @@
 #include "Emulator/Graphics/DebugStats.h"
 #include "Emulator/Graphics/ShaderTranslationCache.h"
 #include "Emulator/Graphics/SpirvBinaryCacheStore.h"
+#include "Emulator/Kernel/TimePort.h"
 #include "Emulator/Log.h"
 #include "Emulator/SystemContentPort.h"
 
@@ -368,6 +369,8 @@ void ComputePipelinePrecompileClaim(const ComputePipelineRecipe& recipe)
 			if (entry->second == EntryState::Running)
 			{
 				DebugStatsBeginComputePrecompileWait();
+				// The command thread stands still on a host-only build, as on a miss.
+				const Kernel::TimePort::GuestClockHold clock_hold;
 				const auto start = std::chrono::steady_clock::now();
 				service.done.wait(lock, [&] { return service.entries[hash] == EntryState::Done; });
 				const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();

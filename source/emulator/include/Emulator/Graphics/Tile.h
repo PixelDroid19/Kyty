@@ -86,7 +86,6 @@ void     TileConvertDepth64KBToLinear(void* dst, const void* src, uint32_t width
 // translated by XOR: sample (x, y) of the read is sample (x ^ dx, y ^ dy) of the write.
 void     TileGetDepth64KBSliceShift(uint32_t bytes_per_element, uint32_t from_slice, uint32_t to_slice, uint32_t* dx, uint32_t* dy);
 uint64_t TileGetDepth64KB32Offset(uint32_t x, uint32_t y, uint32_t pitch_elems);
-void     TileConvertDepth64KB32ToLinear(void* dst, const void* src, uint32_t width, uint32_t height, uint32_t pitch_elems);
 // Gen5 kStandard4KB (tile mode 5) 32bpp surfaces. The layout is used by
 // integer image load/store resources as well as sampled textures.
 uint64_t TileGetStandard4KB32Offset(uint32_t x, uint32_t y, uint32_t pitch_elems);
@@ -124,6 +123,11 @@ uint64_t           TileGetStandardVolumeOffset(uint32_t x, uint32_t y, uint32_t 
                                                 uint32_t bytes_per_element, uint32_t block_bytes, TileSizeAlign* size);
 void     TileGetTextureSize(uint32_t dfmt, uint32_t nfmt, uint32_t width, uint32_t height, uint32_t pitch, uint32_t levels, uint32_t tile,
                             bool neo, TileSizeAlign* total_size, TileSizeOffset* level_sizes, TilePaddedSize* padded_size);
+// TileGetTextureSize2 for a descriptor that may name no layout (probed words):
+// false where TileGetTextureSize2 exits, with the outputs then unspecified.
+[[nodiscard]] bool TileTryGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint32_t pitch, uint32_t levels,
+                                          uint32_t tile, TileSizeAlign* total_size, TileSizeOffset* level_sizes,
+                                          TilePaddedSize* padded_size);
 void     TileGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, uint32_t pitch, uint32_t levels, uint32_t tile,
                              TileSizeAlign* total_size, TileSizeOffset* level_sizes, TilePaddedSize* padded_size);
 

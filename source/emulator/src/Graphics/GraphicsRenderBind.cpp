@@ -69,6 +69,7 @@
 
 namespace Kyty::Libs::Graphics {
 
+
 using BindingStageClock = DebugStatsClock;
 
 static uint64_t BindingStageElapsedNs(BindingStageClock::time_point start)
@@ -3215,6 +3216,7 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 	bool gen5 = Config::IsNextGen();
 	StorageGuestPagesViews().BeginDraw();
 
+
 	for (int i = 0; i < storage_buffers.buffers_num; i++)
 	{
 		EXIT_IF(storage_buffers.accesses[i] == ShaderStorageAccess::UnusedMetadata);
@@ -6077,6 +6079,15 @@ void BindDescriptors(uint64_t submit_id, CommandBuffer* buffer, VkPipelineBindPo
 			sgprs_ptr[2] = device_address_table->entry_count;
 			sgprs_ptr[3] = program_window_bytes;
 			sgprs_ptr += 4;
+			if (bind.device_store_used)
+			{
+				EXIT_IF(device_address_table->store_report == 0);
+				sgprs_ptr[0] = static_cast<uint32_t>(device_address_table->store_report);
+				sgprs_ptr[1] = static_cast<uint32_t>(device_address_table->store_report >> 32u);
+				sgprs_ptr[2] = 0;
+				sgprs_ptr[3] = 0;
+				sgprs_ptr += 4;
+			}
 		}
 		if (bind.thread_limits_used)
 		{

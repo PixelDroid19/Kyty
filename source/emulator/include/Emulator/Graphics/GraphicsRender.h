@@ -30,6 +30,7 @@ class Shader;
 
 class CommandBuffer;
 class CommandProcessor;
+struct GuestDeviceStoreReport;
 class PipelineCache;
 class TransientBufferPool;
 struct TransientSnapshotLeases;
@@ -1008,15 +1009,19 @@ enum class ComputeDispatchResult
 	ReaderCompletionRequired,
 	// The indirect arguments cannot be read on the device: read them on the host and dispatch directly.
 	IndirectArgumentsOnHost,
+	// Recorded a dispatch that stores through guest addresses: complete it and
+	// consume its store report before recording anything that may read those pages.
+	CompletedWithGuestStores,
 };
 // Preparation and recording share one resource analysis. A required write-back
 // or submission wait records no dispatch; retry with fresh inputs.
 // A nonzero indirect_args_address takes the group counts from that guest record on
-// the device and ignores the thread_group arguments.
+// the device and ignores the thread_group arguments. CompletedWithGuestStores
+// hands the dispatch's report over in store_report.
 [[nodiscard]] ComputeDispatchResult GraphicsRenderDispatchDirect(
     uint64_t submit_id, CommandBuffer* buffer, HW::Context* ctx, HW::Shader* sh_ctx, uint32_t thread_group_x,
     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode, uint64_t indirect_args_address,
-    bool processor_writeback_complete, SubmissionId* pending_submission);
+    bool processor_writeback_complete, SubmissionId* pending_submission, GuestDeviceStoreReport* store_report);
 void GraphicsRenderMemoryBarrier(CommandBuffer* buffer, uint8_t producers = CommandBuffer::BarrierProducerAll);
 void GraphicsRenderRenderTextureBarrier(CommandBuffer* buffer, uint64_t vaddr, uint64_t size);
 void GraphicsRenderDepthStencilBarrier(CommandBuffer* buffer, uint64_t vaddr, uint64_t size);
