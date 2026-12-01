@@ -461,14 +461,15 @@ bool GpuMemory::ConfirmGuestStoreRange(uint64_t vaddr, uint64_t size, char* deta
 		{
 			continue;
 		}
-		if (object.info.object.type == GpuMemoryObjectType::StorageBuffer && object.info.object.obj != nullptr &&
-		    static_cast<const StorageVulkanBuffer*>(object.info.object.obj)->guest_in_place)
+		// Only an in-use writable object with a write-back function can later copy
+		// device contents over guest memory; read-only and GPU-owned objects never
+		// write back, and the dirty-page notification that follows invalidates them.
+		if (object.info.read_only || !object.info.in_use || object.info.write_back_func == nullptr)
 		{
 			continue;
 		}
-		// Read-only sampled textures never write back to guest memory; the dirty-page
-		// notification that follows forces them to re-upload if sampled again.
-		if (object.info.object.type == GpuMemoryObjectType::Texture && object.info.read_only)
+		if (object.info.object.type == GpuMemoryObjectType::StorageBuffer && object.info.object.obj != nullptr &&
+		    static_cast<const StorageVulkanBuffer*>(object.info.object.obj)->guest_in_place)
 		{
 			continue;
 		}
