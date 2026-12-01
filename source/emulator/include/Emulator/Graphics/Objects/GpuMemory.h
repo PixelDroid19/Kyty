@@ -1633,6 +1633,9 @@ enum class GpuMemorySnapshotAdmission: uint8_t
 // Whether guest memory holds the current bytes of an allocated range: no live
 // object over any of its pages may hold a GPU result the guest does not show.
 [[nodiscard]] bool      GpuMemoryRangeHoldsGuestBytes(uint64_t vaddr, uint64_t size);
+// True when no GPU object overlapping [vaddr, vaddr + size) holds an unpublished
+// non-in-place write-back that would later overwrite a direct guest-address store.
+[[nodiscard]] bool      GpuMemoryConfirmGuestStoreRange(uint64_t vaddr, uint64_t size, char* detail, size_t detail_size);
 bool                    GpuMemoryCanSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size,
                                                             GpuMemorySnapshotAdmission admission = GpuMemorySnapshotAdmission::ReadOnlyOverlaps);
 bool                    GpuMemoryCaptureSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size, void* dst,

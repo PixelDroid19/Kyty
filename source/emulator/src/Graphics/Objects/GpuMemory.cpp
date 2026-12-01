@@ -792,6 +792,11 @@ bool GpuMemoryRangeHoldsGuestBytes(uint64_t vaddr, uint64_t size)
 	return g_gpu_memory != nullptr && g_gpu_memory->RangeHoldsGuestBytes(vaddr, size);
 }
 
+bool GpuMemoryConfirmGuestStoreRange(uint64_t vaddr, uint64_t size, char* detail, size_t detail_size)
+{
+	return g_gpu_memory != nullptr && g_gpu_memory->ConfirmGuestStoreRange(vaddr, size, detail, detail_size);
+}
+
 bool GpuMemoryCanSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size, GpuMemorySnapshotAdmission admission)
 {
 	return g_gpu_memory != nullptr && g_gpu_memory->CanSnapshotReadOnlyBuffer(vaddr, size, admission);

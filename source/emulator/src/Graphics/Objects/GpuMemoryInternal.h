@@ -326,6 +326,7 @@ public:
 	bool                    DescribeObject(uint64_t vaddr, uint64_t size, const void* obj, GpuMemoryObjectDescription* out);
 	bool                    CanSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size, GpuMemorySnapshotAdmission admission);
 	[[nodiscard]] bool      RangeHoldsGuestBytes(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool      ConfirmGuestStoreRange(uint64_t vaddr, uint64_t size, char* detail, size_t detail_size);
 	bool                    CaptureSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size, void* dst, uint64_t* validation_ns,
 	                                                      uint64_t* copy_ns, GpuMemorySnapshotAdmission admission);
 	bool                    CompareSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size, const void* snapshot, bool* matches,

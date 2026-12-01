@@ -1584,10 +1584,11 @@ void GuestDeviceStoreReportConsume(GraphicContext* ctx, GuestDeviceStoreReport* 
 		const uint64_t limit = entry.guest + std::min<uint64_t>(static_cast<uint64_t>(end) * kGuestDeviceAddressPageBytes, entry.size);
 		EXIT_IF(begin >= limit);
 		// A later write-back of that result would overwrite what the dispatch stored.
-		if (!GpuMemoryRangeHoldsGuestBytes(begin, limit - begin))
+		char overlap_detail[128] {};
+		if (!GpuMemoryConfirmGuestStoreRange(begin, limit - begin, overlap_detail, sizeof(overlap_detail)))
 		{
-			EXIT("shader %08" PRIx32 " stored into guest [0x%012" PRIx64 ", 0x%012" PRIx64 "), where a GPU object holds a result\n",
-			     report->shader, begin, limit);
+			EXIT("shader %08" PRIx32 " stored into guest [0x%012" PRIx64 ", 0x%012" PRIx64 "), where a GPU object holds a result (%s)\n",
+			     report->shader, begin, limit, overlap_detail);
 		}
 		(void)GpuMemoryNotifyHostWrite(begin, limit - begin);
 	}
