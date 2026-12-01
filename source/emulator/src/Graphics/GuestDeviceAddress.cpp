@@ -1567,8 +1567,9 @@ void GuestDeviceStoreReportConsume(GraphicContext* ctx, GuestDeviceStoreReport* 
 	std::memcpy(words.data(), report->words, words.size() * sizeof(uint32_t));
 	if ((words[0] & kGuestDeviceStoreFault) != 0u)
 	{
+		const uint64_t fault_addr = (static_cast<uint64_t>(words[3]) << 32u) | words[2];
 		EXIT("shader %08" PRIx32 " stored at guest 0x%012" PRIx64 ", which no import of the guest's own pages holds\n", report->shader,
-		     (static_cast<uint64_t>(words[3]) << 32u) | words[2]);
+		     fault_addr);
 	}
 	for (std::size_t i = 0; i < entries.size(); i++)
 	{
@@ -2016,7 +2017,7 @@ static void RecordDeviceWritePublicationBarrier(VkCommandBuffer_T* cmd, bool sup
 // A buffer over `size` bytes at `object_offset` of an imported window. Binding is coarser
 // than guest addresses, so it can start below the object, at `*guest_offset` in the buffer.
 static VkBuffer CreateInPlaceBuffer(const GraphicContext* ctx, const Chunk& import, uint64_t object_offset, uint64_t size,
-                                    uint64_t window_size, uint32_t usage, uint64_t* guest_offset)
+                                    uint64_t window_size, uint32_t usage, bool allow_sub_offset, uint64_t* guest_offset)
 {
 	VkBuffer buffer = CreateAddressBuffer(ctx, size, import.handle_type, usage);
 	if (buffer == VK_NULL_HANDLE)
@@ -2029,7 +2030,8 @@ static VkBuffer CreateInPlaceBuffer(const GraphicContext* ctx, const Chunk& impo
 	if (pad != 0u)
 	{
 		vkDestroyBuffer(ctx->device, buffer, nullptr);
-		if ((pad & 3u) != 0u || pad % ctx->min_storage_buffer_offset_alignment != 0u)
+		const uint64_t align = std::max<uint64_t>(ctx->min_storage_buffer_offset_alignment, 1u);
+		if ((pad & 3u) != 0u || (!allow_sub_offset && pad % align != 0u) || (pad % align) > 0x00000fffu)
 		{
 			return VK_NULL_HANDLE;
 		}
@@ -2065,11 +2067,12 @@ static bool DeviceMayWriteGuestRange(uint64_t vaddr, uint64_t size)
 }
 
 bool GuestDeviceAddressBindInPlace(GraphicContext* ctx, uint64_t vaddr, uint64_t size, uint32_t usage, VulkanBuffer* out,
-                                   GuestInPlaceWindow* window)
+                                   GuestInPlaceWindow* window, bool allow_sub_offset, bool allow_unaligned_write)
 {
 	EXIT_IF(ctx == nullptr || out == nullptr || window == nullptr || out->buffer != nullptr || size == 0);
 	uint64_t offset = 0;
-	if (!ctx->guest_device_address_supported || vaddr > UINT64_MAX - size || !DeviceMayWriteGuestRange(vaddr, size) ||
+	if (!ctx->guest_device_address_supported || vaddr > UINT64_MAX - size ||
+	    (!allow_unaligned_write && !DeviceMayWriteGuestRange(vaddr, size)) ||
 	    Kernel::Memory::KernelResolvePhysical(vaddr, size, &offset) != Kernel::Memory::KernelPhysicalResolution::Resolved)
 	{
 		return false;
@@ -2094,7 +2097,8 @@ bool GuestDeviceAddressBindInPlace(GraphicContext* ctx, uint64_t vaddr, uint64_t
 		found = registry.in_place_windows.emplace(std::make_pair(base, end - base), imported).first;
 	}
 	uint64_t       guest_offset = 0;
-	const VkBuffer buffer = CreateInPlaceBuffer(ctx, found->second.import, offset - base, size, end - base, usage, &guest_offset);
+	const VkBuffer buffer =
+	    CreateInPlaceBuffer(ctx, found->second.import, offset - base, size, end - base, usage, allow_sub_offset, &guest_offset);
 	if (buffer == VK_NULL_HANDLE)
 	{
 		ReleaseInPlaceWindowLocked(ctx->device, &registry, found);
@@ -2102,11 +2106,13 @@ bool GuestDeviceAddressBindInPlace(GraphicContext* ctx, uint64_t vaddr, uint64_t
 	}
 	found->second.users++;
 	DropOverlaysOverlapping(&registry, vaddr, size);
-	out->buffer           = buffer;
+	const uint64_t align       = std::max<uint64_t>(ctx->min_storage_buffer_offset_alignment, 1u);
+	out->buffer                = buffer;
 	out->usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT; // CreateAddressBuffer adds it
-	out->descriptor_range = size;
-	out->guest_in_place   = true;
-	out->guest_offset     = guest_offset;
+	out->descriptor_range      = size;
+	out->guest_in_place        = true;
+	out->guest_offset          = guest_offset;
+	out->descriptor_sub_offset = static_cast<uint32_t>(guest_offset % align);
 	VulkanAssignMemoryUniqueId(&out->memory);
 	*window = {base, end - base};
 	return true;

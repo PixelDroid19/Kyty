@@ -191,7 +191,8 @@ bool GuestDeviceAddressOverlapsRegisteredRange(uint64_t vaddr, uint64_t size);
 // writes reach guest memory without a copy and CPU stores reach the device. False:
 // the range is not one bindable run of direct memory, and `out` stays untouched.
 [[nodiscard]] bool GuestDeviceAddressBindInPlace(GraphicContext* ctx, uint64_t vaddr, uint64_t size, uint32_t usage,
-                                                 VulkanBuffer* out, GuestInPlaceWindow* window);
+                                                 VulkanBuffer* out, GuestInPlaceWindow* window,
+                                                 bool allow_sub_offset = false, bool allow_unaligned_write = false);
 void               GuestDeviceAddressReleaseInPlace(GraphicContext* ctx, const GuestInPlaceWindow& window);
 
 // The caller holds the render recording lock through the later write-back.

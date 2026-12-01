@@ -764,6 +764,31 @@ every record.
       also saw two intermittent stops: `shader 0391a1a6` storing to an
       unimported guest page in `GuestDeviceAddress.cpp:1570`, and a 5th
       dispatch of `0x168e0fa1` with `g=[15,1,1]`.)
+  - **Resolved (2026-12-01, translator 341 — 4-byte-aligned in-place storage
+    buffers for `0x168e0fa1`):**
+    - `0x168e0fa1` (`PSR_BVHL` BVH refit) binds two writable storage views over
+      the same 64-byte node array in a single dispatch: `buf[0]` at `+0x00`
+      (64-byte aligned, bound `guest_in_place`) and `buf[3]` at `+0x0c`
+      (4-byte aligned, rejected by `minStorageBufferOffsetAlignment == 64` and
+      by `DeviceMayWriteGuestRange` for sizes under 64 KiB). Because `buf[3]`
+      fell back to a private copy, `buf[0]` and `buf[3]` did not alias on the
+      GPU and the refit loop spun until device loss.
+    - `VulkanBuffer` now carries `descriptor_sub_offset = guest_offset %
+      minStorageBufferOffsetAlignment`. Descriptors bind at
+      `guest_offset - sub` with range `descriptor_range + sub`,
+      `PrepareStorageBuffers` encodes `sub` in the low bits of rewritten V#
+      word 1 (when `start_register >= 0`) and enables in-place binding for
+      4-byte-aligned ranges that overlap a writable storage view, and
+      `BUFFER_RAW_ADDRESS` plus `Recompile_SBufferLoadDword*` add that
+      sub-offset to the byte address (translator `340 -> 341`).
+    - **Verified (2026-12-01, Arc A770, strict mode):** 703/703 unit tests
+      (`*Shader*:*Storage*:*Buffer*:*GuestDeviceAddress*:*GpuMemory*:*Lds*`)
+      and 4/4 CTest gates pass. In `PPSA38500 - Grand Theft Auto VI`, a cold
+      run reached 240 s with zero device losses (splash + loading artwork at
+      60 FPS), and a warm run with `cross` taps passed all 12+ dispatches of
+      `0x168e0fa1` with zero GPU hangs, stopping at 220 s on the `0391a1a6`
+      guest-device-address store fault (`0x0010c074ecf0`, where the physical
+      chunk `0x0010c0000000 +0x4000000` is imported with `phys=1, win=1`).
 - **Second precompile stall (open, 2026-11-30, translator 334).** The
   command processor waits on the precompile of one compute recipe
   (`2f0da01967e62695`, module crc `0x9167efae`, 1,026,789 SPIR-V words, guest

@@ -594,6 +594,10 @@ struct VulkanBuffer
 	bool guest_in_place = false;
 	// Where the guest object starts inside `buffer`: memory binds are coarser than guest addresses.
 	uint64_t guest_offset = 0;
+	// Byte remainder of `guest_offset` below minStorageBufferOffsetAlignment; the
+	// descriptor binds at `guest_offset - descriptor_sub_offset` and translated
+	// storage loads/stores add this sub-offset from V# word 1 low bits.
+	uint32_t descriptor_sub_offset = 0;
 	// The transient snapshot pool recaptured this buffer for another guest range: no
 	// lookup finds a descriptor set built with it again, so such sets skip the cache.
 	bool uncached_descriptor_sets = false;

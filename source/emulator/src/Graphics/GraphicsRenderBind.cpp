@@ -3182,16 +3182,17 @@ public:
 		}
 	}
 
-	VulkanBuffer* Get(VkBuffer pages, uint64_t offset, uint64_t size)
+	VulkanBuffer* Get(VkBuffer pages, uint64_t offset, uint64_t size, uint32_t sub_offset)
 	{
 		auto& view = m_views[{pages, offset, size}];
 		if (view == nullptr)
 		{
-			view                   = std::make_unique<VulkanBuffer>();
-			view->buffer           = pages;
-			view->usage            = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-			view->descriptor_range = size;
-			view->guest_offset     = offset;
+			view                        = std::make_unique<VulkanBuffer>();
+			view->buffer                = pages;
+			view->usage                 = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+			view->descriptor_range      = size;
+			view->guest_offset          = offset;
+			view->descriptor_sub_offset = sub_offset;
 			VulkanAssignMemoryUniqueId(&view->memory);
 		}
 		return view.get();
@@ -3238,17 +3239,23 @@ static GuestPagesViews& StorageGuestPagesViews()
 // A view of [addr, addr + size) when a draw can read the guest pages in place
 // through a storage slot: the conditions of a by-address read, and a buffer
 // offset the device can bind.
-static bool StorageGuestPagesView(uint64_t addr, uint64_t size, VulkanBuffer** view)
+static bool StorageGuestPagesView(uint64_t addr, uint64_t size, bool allow_sub_offset, VulkanBuffer** view)
 {
 	auto*    ctx    = g_render_ctx->GetGraphicCtx();
 	VkBuffer pages  = nullptr;
 	uint64_t offset = 0;
 	if (size > MaxStorageBufferRange() || !GuestDeviceAddressResolveDrawInput(ctx, addr, size, &pages, &offset) ||
-	    offset % ctx->min_storage_buffer_offset_alignment != 0u || !GpuMemoryRangeHoldsGuestBytes(addr, size))
+	    !GpuMemoryRangeHoldsGuestBytes(addr, size))
 	{
 		return false;
 	}
-	*view = StorageGuestPagesViews().Get(pages, offset, size);
+	const uint64_t align = std::max<uint64_t>(ctx->min_storage_buffer_offset_alignment, 1u);
+	const uint64_t sub   = offset % align;
+	if ((offset & 3u) != 0u || (!allow_sub_offset && sub != 0u) || sub > 0x00000fffu || size + sub > MaxStorageBufferRange())
+	{
+		return false;
+	}
+	*view = StorageGuestPagesViews().Get(pages, offset, size, static_cast<uint32_t>(sub));
 	return true;
 }
 
@@ -3282,6 +3289,17 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 	bool gen5 = Config::IsNextGen();
 	StorageGuestPagesViews().BeginDraw();
 
+	constexpr size_t kMaxStorageBuffers = sizeof(storage_buffers.buffers) / sizeof(storage_buffers.buffers[0]);
+	uint64_t         slot_addr[kMaxStorageBuffers]     = {};
+	uint64_t         slot_size[kMaxStorageBuffers]     = {};
+	bool             slot_writable[kMaxStorageBuffers] = {};
+	for (int i = 0; i < storage_buffers.buffers_num; i++)
+	{
+		const auto& desc = storage_buffers.buffers[i];
+		slot_addr[i]     = gen5 ? desc.Base48() : desc.Base44();
+		slot_size[i]     = ShaderBufferByteSize(desc.Stride(), desc.NumRecords());
+		slot_writable[i] = !ShaderStorageUsageIsReadOnly(storage_buffers.usages[i]) && slot_addr[i] != 0u && slot_size[i] != 0u;
+	}
 
 	for (int i = 0; i < storage_buffers.buffers_num; i++)
 	{
@@ -3497,7 +3515,7 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 				buf          = buffer->UploadTransientZeroCarrier(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 			} else if (!by_address && read_only && materialized_size == requested_size &&
 			           (snapshot_slots & (uint64_t {1} << static_cast<uint32_t>(i))) == 0u &&
-			           StorageGuestPagesView(addr, materialized_size, &buf))
+			           StorageGuestPagesView(addr, materialized_size, storage_buffers.start_register[i] >= 0, &buf))
 			{
 				trace.path = "guest_pages_in_place";
 			} else
@@ -3511,7 +3529,6 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 				trace.path = "persistent_range";
 				reads_copy = true;
 				copy_bytes = materialized_size;
-				StorageBufferGpuObject buf_info(stride, num_records, read_only);
 				trace.transient_attempted = true;
 				trace.transient_bytes_arg = materialized_size;
 				const VkBufferUsageFlags usage =
@@ -3526,6 +3543,33 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 					{
 						GpuMemoryCollectStorageForGuestSeed(addr, materialized_size, reader, &pending_sources);
 					}
+					bool overlaps_writable = false;
+					for (const auto& src: pending_sources)
+					{
+						if (src.buffer != nullptr && src.buffer->guest_in_place)
+						{
+							overlaps_writable = true;
+							break;
+						}
+					}
+					if (!overlaps_writable && addr != 0u && materialized_size != 0u)
+					{
+						for (int j = 0; j < storage_buffers.buffers_num; j++)
+						{
+							if (j == i || !slot_writable[j])
+							{
+								continue;
+							}
+							if (addr < slot_addr[j] + slot_size[j] && slot_addr[j] < addr + materialized_size)
+							{
+								overlaps_writable = true;
+								break;
+							}
+						}
+					}
+					const bool             allow_sub_offset = !by_address && storage_buffers.start_register[i] >= 0;
+					StorageBufferGpuObject buf_info(stride, num_records, read_only, allow_sub_offset,
+					                                allow_sub_offset && overlaps_writable);
 					trace.gpu_create_attempted = true;
 					trace.gpu_create_size_arg  = materialized_size;
 					trace.gpu_created_buffer   = static_cast<StorageVulkanBuffer*>(
@@ -3566,12 +3610,23 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 
 		if (!by_address && storage_buffers.start_register[i] >= 0)
 		{
+			const uint32_t sub = buf->descriptor_sub_offset;
 			if (gen5)
 			{
 				r.UpdateAddress48(i);
+				if (sub != 0u)
+				{
+					EXIT_IF(sub > 0x0000ffffu);
+					r.fields[1] = (r.fields[1] & 0xffff0000u) | (sub & 0x0000ffffu);
+				}
 			} else
 			{
 				r.UpdateAddress44(i);
+				if (sub != 0u)
+				{
+					EXIT_IF(sub > 0x00000fffu);
+					r.fields[1] = (r.fields[1] & 0xfffff000u) | (sub & 0x00000fffu);
+				}
 			}
 		}
 

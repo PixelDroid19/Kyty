@@ -649,7 +649,9 @@ const char BUFFER_RAW_ADDRESS[] = R"(
        %buf_addr_stride_nz = OpINotEqual %bool %buf_addr_stride_mask %uint_0
        %buf_addr_use_swiz = OpLogicalAnd %bool %buf_addr_swizzle_b %buf_addr_stride_nz
         %buf_addr_selected = OpSelect %uint %buf_addr_use_swiz %buf_addr_swizzled %buf_addr_linear
-           %buf_addr_result = OpIAdd %uint %buf_addr_selected %buf_addr_p_soffset
+      %buf_addr_sub_offset = OpBitwiseAnd %uint %buf_addr_p_desc1 %uint_0x0000ffff
+             %buf_addr_raw = OpIAdd %uint %buf_addr_selected %buf_addr_p_soffset
+          %buf_addr_result = OpIAdd %uint %buf_addr_raw %buf_addr_sub_offset
                              OpReturnValue %buf_addr_result
                              OpFunctionEnd
 )";

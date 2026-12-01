@@ -5412,6 +5412,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
 	{
 		auto    dst_value   = operand_variable_to_str(inst.dst);
 		auto    src0_value0 = operand_variable_to_str(inst.src[0], 0);
+		auto    src0_value1 = operand_variable_to_str(inst.src[0], 1);
 		String8 index_str   = String8::FromPrintf("%u", index);
 		String8 load1;
 
@@ -5423,12 +5424,16 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
 			return false;
 		}
 
+		const String8 sub_mask = spirv->GetConstantUint(Config::IsNextGen() ? 0x0000ffffu : 0x00000fffu);
 		static const char* text_plain = R"(
         <load1>
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword %<p0> %temp_int_1 %temp_int_2
 )";
@@ -5438,7 +5443,10 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1imm_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1imm_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword %<p0> %temp_int_1 %temp_int_2
 )";
@@ -5447,6 +5455,8 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
 		                   .ReplaceStr("<load1>", load1)
 		                   .ReplaceStr("<index>", index_str)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value)
+		                   .ReplaceStr("<src0_value1>", src0_value1.value)
+		                   .ReplaceStr("<sub_mask>", sub_mask)
 		                   .ReplaceStr("<p0>", dst_value.value)
 		                   .ReplaceStr("<imm>", spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset)));
 
@@ -5478,6 +5488,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
 		auto    dst_value0  = operand_variable_to_str(inst.dst, 0);
 		auto    dst_value1  = operand_variable_to_str(inst.dst, 1);
 		auto    src0_value0 = operand_variable_to_str(inst.src[0], 0);
+		auto    src0_value1 = operand_variable_to_str(inst.src[0], 1);
 		String8 index_str   = String8::FromPrintf("%u", index);
 		String8 load1;
 
@@ -5489,12 +5500,16 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
 			return false;
 		}
 
+		const String8 sub_mask = spirv->GetConstantUint(Config::IsNextGen() ? 0x0000ffffu : 0x00000fffu);
 		static const char* text_plain = R"(
         <load1>
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword_2 %<p0> %<p1> %temp_int_1 %temp_int_2
 )";
@@ -5504,7 +5519,10 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1imm_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1imm_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword_2 %<p0> %<p1> %temp_int_1 %temp_int_2
 )";
@@ -5513,6 +5531,8 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
 		                   .ReplaceStr("<load1>", load1)
 		                   .ReplaceStr("<index>", index_str)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value)
+		                   .ReplaceStr("<src0_value1>", src0_value1.value)
+		                   .ReplaceStr("<sub_mask>", sub_mask)
 		                   .ReplaceStr("<p0>", dst_value0.value)
 		                   .ReplaceStr("<p1>", dst_value1.value)
 		                   .ReplaceStr("<imm>", spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset)));
@@ -5549,6 +5569,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
 		auto dst_value2  = operand_variable_to_str(inst.dst, 2);
 		auto dst_value3  = operand_variable_to_str(inst.dst, 3);
 		auto src0_value0 = operand_variable_to_str(inst.src[0], 0);
+		auto src0_value1 = operand_variable_to_str(inst.src[0], 1);
 		// String8 offset      = spirv->GetConstant(inst.src[1]);
 
 		if (dst_value0.type != SpirvType::Uint) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: dst_value0.type != SpirvType::Uint condition ignored (continuing)\n"); }
@@ -5568,12 +5589,16 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
 
 		// Optional SMEM immediate: final byte offset = SGPR soffset + signed imm
 		// (captured s_buffer_load_dwordx4 s[…], s[…], s24 offset:0x10).
+		const String8 sub_mask = spirv->GetConstantUint(Config::IsNextGen() ? 0x0000ffffu : 0x00000fffu);
 		static const char* text_plain = R"(
         <load1>
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword_4 %<p0> %<p1> %<p2> %<p3> %temp_int_1 %temp_int_2
 )";
@@ -5583,7 +5608,10 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1imm_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1imm_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword_4 %<p0> %<p1> %<p2> %<p3> %temp_int_1 %temp_int_2
 )";
@@ -5591,6 +5619,8 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
 		*dst_source += String8(text)
 		                   .ReplaceStr("<load1>", load1)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value)
+		                   .ReplaceStr("<src0_value1>", src0_value1.value)
+		                   .ReplaceStr("<sub_mask>", sub_mask)
 		                   .ReplaceStr("<p0>", dst_value0.value)
 		                   .ReplaceStr("<p1>", dst_value1.value)
 		                   .ReplaceStr("<p2>", dst_value2.value)
@@ -5667,25 +5697,40 @@ String8 Spirv::WrapVertexScalarBufferProbe(const ShaderInstruction& inst, uint32
 	return before + original + after;
 }
 
-static String8 SBufferOffsetDefinition(Spirv* spirv, const ShaderOperand& offset, uint32_t index, int32_t immediate)
+static String8 SBufferOffsetDefinition(Spirv* spirv, const ShaderOperand& descriptor, const ShaderOperand& offset,
+                                       uint32_t index, int32_t immediate)
 {
+	const auto    src0_value1 = operand_variable_to_str(descriptor, 1);
+	const String8 sub_mask    = spirv->GetConstantUint(Config::IsNextGen() ? 0x0000ffffu : 0x00000fffu);
+	String8       definition;
+	String8       base_uint;
 	if (operand_is_constant(offset))
 	{
-		return String8::FromPrintf("        %%t102_%u = OpBitcast %%int %%%s", index, spirv->GetConstant(offset).c_str());
-	}
-
-	const auto raw = String8::FromPrintf("%%t102_raw_%u", index);
-	String8    definition = String8::FromPrintf("        %s = OpLoad %%uint %%%s\n", raw.c_str(), operand_variable_to_str(offset).value.c_str());
-	if (immediate != 0)
+		const auto c_uint = String8::FromPrintf("%%t102_c_%u", index);
+		definition += String8::FromPrintf("        %s = OpBitcast %%uint %%%s\n", c_uint.c_str(), spirv->GetConstant(offset).c_str());
+		base_uint = c_uint;
+	} else
 	{
-		const auto adjusted = String8::FromPrintf("%%t102_imm_%u", index);
-		definition += String8::FromPrintf("        %s = OpIAdd %%uint %s %%%s\n", adjusted.c_str(), raw.c_str(),
-		                                  spirv->GetConstantUint(static_cast<uint32_t>(immediate)).c_str());
-		definition += String8::FromPrintf("        %%t102_%u = OpBitcast %%int %s", index, adjusted.c_str());
-		return definition;
+		const auto raw = String8::FromPrintf("%%t102_raw_%u", index);
+		definition += String8::FromPrintf("        %s = OpLoad %%uint %%%s\n", raw.c_str(), operand_variable_to_str(offset).value.c_str());
+		if (immediate != 0)
+		{
+			const auto adjusted = String8::FromPrintf("%%t102_imm_%u", index);
+			definition += String8::FromPrintf("        %s = OpIAdd %%uint %s %%%s\n", adjusted.c_str(), raw.c_str(),
+			                                  spirv->GetConstantUint(static_cast<uint32_t>(immediate)).c_str());
+			base_uint = adjusted;
+		} else
+		{
+			base_uint = raw;
+		}
 	}
-
-	definition += String8::FromPrintf("        %%t102_%u = OpBitcast %%int %s", index, raw.c_str());
+	const auto sub_raw = String8::FromPrintf("%%t102_sub_raw_%u", index);
+	const auto sub     = String8::FromPrintf("%%t102_sub_%u", index);
+	const auto total   = String8::FromPrintf("%%t102_off_%u", index);
+	definition += String8::FromPrintf("        %s = OpLoad %%uint %%%s\n", sub_raw.c_str(), src0_value1.value.c_str());
+	definition += String8::FromPrintf("        %s = OpBitwiseAnd %%uint %s %%%s\n", sub.c_str(), sub_raw.c_str(), sub_mask.c_str());
+	definition += String8::FromPrintf("        %s = OpIAdd %%uint %s %s\n", total.c_str(), base_uint.c_str(), sub.c_str());
+	definition += String8::FromPrintf("        %%t102_%u = OpBitcast %%int %s", index, total.c_str());
 	return definition;
 }
 
@@ -5739,7 +5784,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx8_Sdst8SvSoffset)
 			text = text.ReplaceStr(String8::FromPrintf("<p%d>", i), dst_value[i].value);
 		}
 
-		*dst_source += text.ReplaceStr("<offset_def>", SBufferOffsetDefinition(spirv, inst.src[1], index, inst.smem_imm_offset))
+		*dst_source += text.ReplaceStr("<offset_def>", SBufferOffsetDefinition(spirv, inst.src[0], inst.src[1], index, inst.smem_imm_offset))
 		                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
 		                   .ReplaceStr("<offset>", offset)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value);
@@ -5800,7 +5845,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx16_Sdst16SvSoffset)
 			text = text.ReplaceStr(String8::FromPrintf("<p%d>", i), dst_value[i].value);
 		}
 
-		*dst_source += text.ReplaceStr("<offset_def>", SBufferOffsetDefinition(spirv, inst.src[1], index, inst.smem_imm_offset))
+		*dst_source += text.ReplaceStr("<offset_def>", SBufferOffsetDefinition(spirv, inst.src[0], inst.src[1], index, inst.smem_imm_offset))
 		                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
 		                   .ReplaceStr("<offset>", offset)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value);

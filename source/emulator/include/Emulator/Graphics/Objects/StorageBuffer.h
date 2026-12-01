@@ -15,10 +15,12 @@ struct StorageVulkanBuffer;
 class StorageBufferGpuObject: public GpuObject
 {
 public:
-	StorageBufferGpuObject(uint64_t stride, uint64_t num_records, bool ronly)
+	StorageBufferGpuObject(uint64_t stride, uint64_t num_records, bool ronly, bool allow_sub_offset = false,
+	                       bool allow_unaligned_in_place = false)
 	{
 		params[0]  = stride;
 		params[1]  = num_records;
+		params[2]  = (allow_sub_offset ? 1ull : 0ull) | (allow_unaligned_in_place ? 2ull : 0ull);
 		check_hash = true;
 		read_only  = ronly;
 		type       = Graphics::GpuMemoryObjectType::StorageBuffer;

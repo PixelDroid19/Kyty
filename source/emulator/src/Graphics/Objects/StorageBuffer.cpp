@@ -82,7 +82,9 @@ bool StorageBufferUploadRuns(GraphicContext* ctx, void* obj, uint64_t vaddr, uin
 // mask stays mapped for the write-back that consumes it.
 static void create_write_mask(GraphicContext* ctx, StorageVulkanBuffer* vk_obj)
 {
-	const uint64_t pages  = (vk_obj->guest_size + GpuWritebackPageCache::kDefaultPageSize - 1u) / GpuWritebackPageCache::kDefaultPageSize;
+	const uint64_t pages =
+	    (vk_obj->guest_size + vk_obj->descriptor_sub_offset + GpuWritebackPageCache::kDefaultPageSize - 1u) /
+	    GpuWritebackPageCache::kDefaultPageSize;
 	auto*          mask   = new VulkanBuffer;
 	mask->usage           = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	mask->memory.property = static_cast<uint32_t>(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
@@ -117,7 +119,10 @@ static void* create_func(GraphicContext* ctx, const uint64_t* params, const uint
 	                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 	vk_obj->buffer = nullptr;
 
-	if (!GuestDeviceAddressBindInPlace(ctx, *vaddr, *size, vk_obj->usage, vk_obj, &vk_obj->in_place_window))
+	const bool allow_sub_offset         = (params[2] & 1ull) != 0ull;
+	const bool allow_unaligned_in_place = (params[2] & 2ull) != 0ull;
+	if (!GuestDeviceAddressBindInPlace(ctx, *vaddr, *size, vk_obj->usage, vk_obj, &vk_obj->in_place_window, allow_sub_offset,
+	                                   allow_unaligned_in_place))
 	{
 		// Read-only shaders may read the object by its device address
 		// (ShaderStorageResources::by_address); window buffers already have one.
