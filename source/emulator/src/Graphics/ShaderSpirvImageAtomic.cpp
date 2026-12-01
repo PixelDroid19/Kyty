@@ -38,18 +38,45 @@ KYTY_RECOMPILER_FUNC(Recompile_ImageAtomic)
 	ShaderStorageImageView view;
 	if (descriptor < 0 || !ResolveStorageImageView(code, index, *bind, 0, &view)) { return false; }
 	const auto binding = spirv->GetConstantUint(static_cast<uint32_t>(descriptor));
-	// DIM 1D supplies X only and addresses row 0 of the one-row image.
-	const bool one_dimensional = instruction.mimg_dimension == 0u;
-	const auto x = mimg_address_to_str(instruction, 0);
-	const auto y = one_dimensional ? x : mimg_address_to_str(instruction, 1);
-	const auto value = operand_variable_to_str(instruction.src[2]);
-	if (binding.StartsWith("unknown_") || x.type != SpirvType::Float || y.type != SpirvType::Float || value.type != SpirvType::Float)
+	const uint8_t dim             = instruction.mimg_dimension;
+	const bool    one_dimensional = dim == 0u;
+	const bool    one_d_array     = dim == 4u;
+	const bool    three_coord     = dim == 2u || dim == 3u || dim == 5u;
+	const bool    use_vec3        = three_coord || one_d_array;
+	const auto    x               = mimg_address_to_str(instruction, 0);
+	const auto    y               = (one_dimensional || one_d_array) ? x : mimg_address_to_str(instruction, 1);
+	const auto    z               = one_d_array ? mimg_address_to_str(instruction, 1)
+	                                            : (three_coord ? mimg_address_to_str(instruction, 2) : x);
+	const auto    value           = operand_variable_to_str(instruction.src[2]);
+	if (binding.StartsWith("unknown_") || x.type != SpirvType::Float || y.type != SpirvType::Float ||
+	    z.type != SpirvType::Float || value.type != SpirvType::Float)
 	{
 		return false;
 	}
-	const char* y_source = one_dimensional ? "%image_atomic_y_<index> = OpCopyObject %uint %uint_0\n"
-	                                       : "%image_atomic_y_f_<index> = OpLoad %float %<y>\n"
-	                                         "%image_atomic_y_<index> = OpBitcast %uint %image_atomic_y_f_<index>\n";
+	const char* y_source = (one_dimensional || one_d_array)
+	                           ? "%image_atomic_y_<index> = OpCopyObject %uint %uint_0\n"
+	                           : "%image_atomic_y_f_<index> = OpLoad %float %<y>\n"
+	                             "%image_atomic_y_<index> = OpBitcast %uint %image_atomic_y_f_<index>\n";
+	const char* coord_and_bounds =
+	    use_vec3 ? "%image_atomic_z_f_<index> = OpLoad %float %<z>\n"
+	               "%image_atomic_z_<index> = OpBitcast %uint %image_atomic_z_f_<index>\n"
+	               "%image_atomic_coord_<index> = OpCompositeConstruct %v3uint %image_atomic_x_<index> %image_atomic_y_<index> %image_atomic_z_<index>\n"
+	               "%image_atomic_extent_<index> = OpImageQuerySize %v3uint %image_atomic_image_<index>\n"
+	               "%image_atomic_width_<index> = OpCompositeExtract %uint %image_atomic_extent_<index> 0\n"
+	               "%image_atomic_height_<index> = OpCompositeExtract %uint %image_atomic_extent_<index> 1\n"
+	               "%image_atomic_depth_<index> = OpCompositeExtract %uint %image_atomic_extent_<index> 2\n"
+	               "%image_atomic_x_valid_<index> = OpULessThan %bool %image_atomic_x_<index> %image_atomic_width_<index>\n"
+	               "%image_atomic_y_valid_<index> = OpULessThan %bool %image_atomic_y_<index> %image_atomic_height_<index>\n"
+	               "%image_atomic_z_valid_<index> = OpULessThan %bool %image_atomic_z_<index> %image_atomic_depth_<index>\n"
+	               "%image_atomic_xy_valid_<index> = OpLogicalAnd %bool %image_atomic_x_valid_<index> %image_atomic_y_valid_<index>\n"
+	               "%image_atomic_in_bounds_<index> = OpLogicalAnd %bool %image_atomic_xy_valid_<index> %image_atomic_z_valid_<index>\n"
+	             : "%image_atomic_coord_<index> = OpCompositeConstruct %v2uint %image_atomic_x_<index> %image_atomic_y_<index>\n"
+	               "%image_atomic_extent_<index> = OpImageQuerySize %v2uint %image_atomic_image_<index>\n"
+	               "%image_atomic_width_<index> = OpCompositeExtract %uint %image_atomic_extent_<index> 0\n"
+	               "%image_atomic_height_<index> = OpCompositeExtract %uint %image_atomic_extent_<index> 1\n"
+	               "%image_atomic_x_valid_<index> = OpULessThan %bool %image_atomic_x_<index> %image_atomic_width_<index>\n"
+	               "%image_atomic_y_valid_<index> = OpULessThan %bool %image_atomic_y_<index> %image_atomic_height_<index>\n"
+	               "%image_atomic_in_bounds_<index> = OpLogicalAnd %bool %image_atomic_x_valid_<index> %image_atomic_y_valid_<index>\n";
 	String8 store;
 	if (instruction.mimg_return_old_value)
 	{
@@ -63,14 +90,7 @@ KYTY_RECOMPILER_FUNC(Recompile_ImageAtomic)
 %image_atomic_image_<index> = OpLoad %ImageLU %image_atomic_resource_<index>
 %image_atomic_x_f_<index> = OpLoad %float %<x>
 %image_atomic_x_<index> = OpBitcast %uint %image_atomic_x_f_<index>
-<y_source>%image_atomic_coord_<index> = OpCompositeConstruct %v2uint %image_atomic_x_<index> %image_atomic_y_<index>
-%image_atomic_extent_<index> = OpImageQuerySize %v2uint %image_atomic_image_<index>
-%image_atomic_width_<index> = OpCompositeExtract %uint %image_atomic_extent_<index> 0
-%image_atomic_height_<index> = OpCompositeExtract %uint %image_atomic_extent_<index> 1
-%image_atomic_x_valid_<index> = OpULessThan %bool %image_atomic_x_<index> %image_atomic_width_<index>
-%image_atomic_y_valid_<index> = OpULessThan %bool %image_atomic_y_<index> %image_atomic_height_<index>
-%image_atomic_in_bounds_<index> = OpLogicalAnd %bool %image_atomic_x_valid_<index> %image_atomic_y_valid_<index>
-%image_atomic_exec_<index> = OpLoad %uint %exec_lo
+<y_source><coord_and_bounds>%image_atomic_exec_<index> = OpLoad %uint %exec_lo
 %image_atomic_active_<index> = OpINotEqual %bool %image_atomic_exec_<index> %uint_0
 %image_atomic_enabled_<index> = OpLogicalAnd %bool %image_atomic_active_<index> %image_atomic_in_bounds_<index>
 OpSelectionMerge %image_atomic_merge_<index> None
@@ -85,6 +105,7 @@ OpBranchConditional %image_atomic_enabled_<index> %image_atomic_update_<index> %
 )";
 	const char* atomic = ImageAtomicOp(instruction.type);
 	*dst_source += String8(text).ReplaceStr("<y_source>", y_source)
+	                          .ReplaceStr("<coord_and_bounds>", coord_and_bounds)
 	                          .ReplaceStr("ImageLU", view.image_type)
 	                          .ReplaceStr("textures2D_LU", view.variable)
 	                          .ReplaceStr("<store>", store)
@@ -93,6 +114,7 @@ OpBranchConditional %image_atomic_enabled_<index> %image_atomic_update_<index> %
 	                          .ReplaceStr("<binding>", binding)
 	                          .ReplaceStr("<x>", x.value)
 	                          .ReplaceStr("<y>", y.value)
+	                          .ReplaceStr("<z>", z.value)
 	                          .ReplaceStr("<value>", value.value);
 	return true;
 }

@@ -141,6 +141,10 @@ bool SupportsArrayed2dImageInstruction(const ShaderInstruction& inst)
 	{
 		return true;
 	}
+	if (ShaderIsImageAtomic(inst.type))
+	{
+		return true;
+	}
 	if ((inst.type == ShaderInstructionType::ImageLoad || inst.type == ShaderInstructionType::ImageStore) &&
 	    (inst.format == ShaderInstructionFormat::VdataVaddr3StDmask ||
 	     inst.format == ShaderInstructionFormat::VdataVaddr4StDmask ||

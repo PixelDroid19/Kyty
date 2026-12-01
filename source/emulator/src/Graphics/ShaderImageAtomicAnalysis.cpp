@@ -45,15 +45,26 @@ bool ShaderHasImageAtomic(const ShaderCode& code)
 
 bool ShaderImageAtomicSupported(const ShaderInstruction& instruction)
 {
+	const uint8_t dim = instruction.mimg_dimension;
+	const int     coords =
+	    dim == 0u ? 1 : (dim == 1u || dim == 4u ? 2 : (dim == 2u || dim == 3u || dim == 5u ? 3 : 0));
+	if (coords == 0) { return false; }
+	bool addresses_ok = false;
+	if (instruction.mimg_address_num == 0)
+	{
+		addresses_ok = PlainRegister(instruction.src[0], ShaderOperandType::Vgpr, coords, 256);
+	} else if (instruction.mimg_address_num == coords && PlainRegister(instruction.src[0], ShaderOperandType::Vgpr, 1, 256))
+	{
+		addresses_ok = true;
+		for (int i = 0; i < coords; ++i)
+		{
+			addresses_ok = addresses_ok && PlainRegister(instruction.mimg_address[i], ShaderOperandType::Vgpr, 1, 256);
+		}
+	}
 	return ShaderIsImageAtomic(instruction.type) &&
 	       instruction.format == ShaderInstructionFormat::Vdata1Vaddr2StVsrc2Dmask1 && instruction.src_num == 3 &&
-	       instruction.mimg_dimension <= 1u && instruction.mimg_dmask == 1u && !instruction.mimg_explicit_lod &&
-	       PlainRegister(instruction.dst, ShaderOperandType::Vgpr, 1, 256) &&
-	       (instruction.mimg_address_num == 0
-	            ? PlainRegister(instruction.src[0], ShaderOperandType::Vgpr, instruction.mimg_dimension == 0u ? 1 : 2, 256)
-	            : instruction.mimg_address_num == 2 && PlainRegister(instruction.src[0], ShaderOperandType::Vgpr, 1, 256) &&
-	                  PlainRegister(instruction.mimg_address[0], ShaderOperandType::Vgpr, 1, 256) &&
-	                  PlainRegister(instruction.mimg_address[1], ShaderOperandType::Vgpr, 1, 256)) &&
+	       instruction.mimg_dmask == 1u && !instruction.mimg_explicit_lod &&
+	       PlainRegister(instruction.dst, ShaderOperandType::Vgpr, 1, 256) && addresses_ok &&
 	       PlainRegister(instruction.src[1], ShaderOperandType::Sgpr, 8, 104) && instruction.src[1].register_id % 4 == 0 &&
 	       PlainRegister(instruction.src[2], ShaderOperandType::Vgpr, 1, 256) &&
 	       instruction.src[2].register_id == instruction.dst.register_id &&
@@ -64,9 +75,12 @@ bool ShaderImageAtomicResourceSupported(const ShaderCode& code, uint32_t index, 
 {
 	const int descriptor = ShaderFindImageStorageTextureDescriptor(code, index, bind, 0);
 	if (descriptor < 0) { return false; }
+	const auto& inst    = code.GetInstructions().At(index);
 	const auto& texture = bind.textures2D.desc[descriptor].texture;
-	// A 1D resource (type 8) is the one-row 2D image every 1D view resolves to.
-	return (texture.Type() == 8u || texture.Type() == 9u) && texture.Format() == 20u;
+	const auto  type    = texture.Type();
+	// Require the bound resource dimensionality to match the instruction DIM (8+dim: 1D..2DArray).
+	return inst.mimg_dimension <= 5u && type == 8u + inst.mimg_dimension &&
+	       (texture.Format() == 20u || texture.Format() == 21u);
 }
 
 } // namespace Kyty::Libs::Graphics
