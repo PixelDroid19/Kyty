@@ -73,9 +73,10 @@ struct Chunk
 	void*          copy   = nullptr; // tracked snapshot that was imported
 	std::size_t    copy_alignment = 0;
 	bool           mapped     = false; // `copy` is the mapping of `memory`, not a host allocation
-	uint64_t       generation = 0;   // dirty-tracker generation of the snapshot
-	bool           tracked    = false; // snapshot is refreshed from tracker generations
-	bool           registered = false; // this chunk holds a dirty-tracker registration
+	uint64_t              generation = 0;   // dirty-tracker generation of the snapshot
+	std::vector<uint64_t> page_generations; // per-page generations for incremental snapshot refresh
+	bool                  tracked    = false; // snapshot is refreshed from tracker generations
+	bool                  registered = false; // this chunk holds a dirty-tracker registration
 };
 
 // A device import of direct memory [offset, offset + size) that every
@@ -386,15 +387,83 @@ void DropChunks(VkDevice device, Registry* registry, uint64_t base, Range* range
 // continuously (thread stacks) never holds one generation across the copy.
 // Returns false when the range is not tracked, since a snapshot could then go
 // stale unnoticed.
-bool SnapshotGuest(void* copy, uint64_t guest, uint64_t size, uint64_t* generation)
+bool CopyChangedSnapshotPages(void* copy, uint64_t guest, uint64_t page_size, const std::vector<uint64_t>& current,
+                              std::vector<uint64_t>* previous)
 {
-	auto&          tracker = GpuDirtyPageTracker::Instance();
-	const uint64_t before  = tracker.SnapshotGeneration(guest, size);
+	auto*        dst        = static_cast<uint8_t*>(copy);
+	const size_t page_count = current.size();
+	for (size_t i = 0; i < page_count;)
+	{
+		if (current[i] == (*previous)[i])
+		{
+			i++;
+			continue;
+		}
+		size_t end = i + 1;
+		while (end < page_count && current[end] != (*previous)[end])
+		{
+			end++;
+		}
+		const uint64_t off       = static_cast<uint64_t>(i) * page_size;
+		const uint64_t run_bytes = static_cast<uint64_t>(end - i) * page_size;
+		if (!Core::VirtualMemory::CopyFromGuest(dst + off, guest + off, run_bytes))
+		{
+			return false;
+		}
+		std::copy(current.begin() + static_cast<std::ptrdiff_t>(i), current.begin() + static_cast<std::ptrdiff_t>(end),
+		          previous->begin() + static_cast<std::ptrdiff_t>(i));
+		i = end;
+	}
+	return true;
+}
+
+bool SnapshotGuest(void* copy, uint64_t guest, uint64_t size, uint64_t* generation, std::vector<uint64_t>* page_generations)
+{
+	auto&          tracker        = GpuDirtyPageTracker::Instance();
+	const uint64_t before         = tracker.SnapshotGeneration(guest, size);
+	const bool     has_host_write = tracker.HasHostWrite(guest, size);
 	// A host write in flight (a guest thread stack, file I/O) refuses arming;
 	// the snapshot is still valid because ChangedSince keeps reporting the range
 	// changed. The second arm covers a write that ended before the check.
-	const bool armed = tracker.PrepareForRead(guest, size) || tracker.HasHostWrite(guest, size) || tracker.PrepareForRead(guest, size);
-	if (!armed || !Core::VirtualMemory::CopyFromGuest(copy, guest, size))
+	const bool armed = tracker.PrepareForRead(guest, size) || has_host_write || tracker.PrepareForRead(guest, size);
+	if (!armed)
+	{
+		return false;
+	}
+	const uint64_t page_size  = tracker.PageSize();
+	const size_t   page_count = tracker.PageCount(guest, size);
+	const bool     page_aligned =
+	    page_size != 0 && page_count != 0 && (guest % page_size) == 0 && (size % page_size) == 0 &&
+	    !has_host_write && tracker.Mode(guest, size) == GpuDirtyTrackingMode::PageFault;
+	if (page_generations != nullptr && page_aligned && page_generations->size() == page_count)
+	{
+		thread_local std::vector<uint64_t> current;
+		current.resize(page_count);
+		if (tracker.PageGenerations(guest, size, current.data(), page_count))
+		{
+			if (!CopyChangedSnapshotPages(copy, guest, page_size, current, page_generations))
+			{
+				return false;
+			}
+			*generation = before;
+			return true;
+		}
+	}
+	if (page_generations != nullptr)
+	{
+		if (page_aligned)
+		{
+			page_generations->resize(page_count);
+			if (!tracker.PageGenerations(guest, size, page_generations->data(), page_count))
+			{
+				page_generations->clear();
+			}
+		} else
+		{
+			page_generations->clear();
+		}
+	}
+	if (!Core::VirtualMemory::CopyFromGuest(copy, guest, size))
 	{
 		return false;
 	}
@@ -1014,7 +1083,7 @@ bool ImportMappedChunk(GraphicContext* ctx, uint64_t guest, uint64_t span, Chunk
 	auto&      tracker   = GpuDirtyPageTracker::Instance();
 	const bool writable  = Core::VirtualMemory::IsRangeWritable(guest, span);
 	out->registered      = writable && tracker.RegisterRange(guest, span);
-	out->tracked         = out->registered && SnapshotGuest(out->copy, guest, span, &out->generation);
+	out->tracked         = out->registered && SnapshotGuest(out->copy, guest, span, &out->generation, &out->page_generations);
 	const bool immutable = !writable && Core::VirtualMemory::CopyFromGuest(out->copy, guest, span);
 	if (out->tracked || immutable)
 	{
@@ -1067,7 +1136,7 @@ bool ImportChunk(GraphicContext* ctx, uint64_t guest, uint64_t size, uint64_t sp
 	auto&      tracker   = GpuDirtyPageTracker::Instance();
 	const bool writable  = Core::VirtualMemory::IsRangeWritable(guest, span);
 	out->registered      = copy != nullptr && writable && tracker.RegisterRange(guest, span);
-	const bool tracked   = out->registered && SnapshotGuest(copy, guest, span, &out->generation);
+	const bool tracked   = out->registered && SnapshotGuest(copy, guest, span, &out->generation, &out->page_generations);
 	const bool immutable = copy != nullptr && !writable && Core::VirtualMemory::CopyFromGuest(copy, guest, span);
 	const bool imported = (tracked || immutable) && ImportPointer(ctx, copy, span, copy_capacity, false, &prepared, out);
 	if (imported)
@@ -2588,7 +2657,7 @@ static GuestDeviceAddressPrepareResult PrepareLocked(GraphicContext* ctx, Regist
 				*dependency = pending;
 				return GuestDeviceAddressPrepareResult::PendingReader;
 			}
-			if (!SnapshotGuest(chunk.copy, chunk.guest, chunk.span, &chunk.generation))
+			if (!SnapshotGuest(chunk.copy, chunk.guest, chunk.span, &chunk.generation, &chunk.page_generations))
 			{
 				return GuestDeviceAddressPrepareResult::Failed;
 			}
