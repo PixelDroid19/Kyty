@@ -2640,6 +2640,72 @@ static const GpuMemoryStorageSeedSource* CopyPendingStorageIntoVertices(CommandB
 	return nullptr;
 }
 
+// A non-in-place storage buffer was seeded from guest bytes; copy any overlapping
+// writable storage results of this queue that are newer than `target` into it in
+// write-time order so the consumer sees the latest GPU writes without a host write-back.
+static void CopyPendingStorageIntoStorageBuffer(CommandBuffer* buffer, const VulkanBuffer* target, uint64_t object_addr,
+                                                const std::vector<GpuMemoryStorageSeedSource>& sources)
+{
+	if (buffer == nullptr || target == nullptr || target->buffer == nullptr || target->guest_in_place || sources.empty())
+	{
+		return;
+	}
+	uint64_t self_write_time = 0u;
+	for (const auto& source: sources)
+	{
+		if (source.buffer == target)
+		{
+			self_write_time = std::max(self_write_time, source.device_write_time);
+		}
+	}
+	bool any = false;
+	for (const auto& source: sources)
+	{
+		if (source.buffer != nullptr && source.buffer != target && source.buffer->buffer != nullptr &&
+		    (self_write_time == 0u || source.device_write_time > self_write_time))
+		{
+			any = true;
+			break;
+		}
+	}
+	if (!any)
+	{
+		return;
+	}
+
+	auto*           cmd = buffer->RecordOutsideRenderPass();
+	VkMemoryBarrier before {};
+	before.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	VkMemoryBarrier after {};
+	after.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	const VkPipelineStageFlags consumer_stages =
+	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (buffer->SupportsGraphics() ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : 0u);
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+	bool copied_any = false;
+	for (const auto& source: sources)
+	{
+		if (source.buffer == nullptr || source.buffer == target || source.buffer->buffer == nullptr ||
+		    (self_write_time != 0u && source.device_write_time <= self_write_time))
+		{
+			continue;
+		}
+		if (copied_any)
+		{
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0,
+			                     nullptr);
+		}
+		VkBufferCopy region {source.buffer->guest_offset + source.offset, target->guest_offset + (source.vaddr - object_addr),
+		                     source.size};
+		vkCmdCopyBuffer(cmd, source.buffer->buffer, target->buffer, 1, &region);
+		copied_any = true;
+	}
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, consumer_stages, 0, 1, &after, 0, nullptr, 0, nullptr);
+}
+
 static VkBuffer ZeroVertexBuffer(GraphicContext* ctx)
 {
 	// Large enough for the widest attribute format; a stride of zero keeps every fetch at its start.
@@ -3454,12 +3520,19 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 				buf = trace.transient_buffer;
 				if (buf == nullptr)
 				{
+					std::vector<GpuMemoryStorageSeedSource> pending_sources;
+					SubmissionId                            reader;
+					if (buffer->GetSubmissionId(&reader))
+					{
+						GpuMemoryCollectStorageForGuestSeed(addr, materialized_size, reader, &pending_sources);
+					}
 					trace.gpu_create_attempted = true;
 					trace.gpu_create_size_arg  = materialized_size;
 					trace.gpu_created_buffer   = static_cast<StorageVulkanBuffer*>(
 					    GpuMemoryCreateObject(submit_id, g_render_ctx->GetGraphicCtx(), buffer, addr, materialized_size,
 					                         buf_info));
 					buf = trace.gpu_created_buffer;
+					CopyPendingStorageIntoStorageBuffer(buffer, buf, addr, pending_sources);
 				}
 			}
 		}
