@@ -195,7 +195,7 @@ void ExecuteBody(const std::string& full, const std::string& begin_marker, const
 	{
 		if (++steps > 4096) { Fail("unbounded lane body"); }
 		const auto& t = lines[pc];
-		if (t[0] == "OpSelectionMerge") { continue; }
+		if (t[0] == "OpSelectionMerge" || t[0] == "OpLoopMerge") { continue; }
 		if (t[0] == "OpBranch" || t[0] == "OpBranchConditional")
 		{
 			predecessor = block;
@@ -286,6 +286,7 @@ State MakeState(uint32_t address, bool active, const std::string& bank)
 	State state;
 	state.registers["%exec_lo"] = active ? 1 : 0;
 	state.registers["%exec_lane_lo"] = active ? 1 : 0;
+	state.registers["%gl_SubgroupInvocationID"] = 0;
 	for (int reg = 0; reg < 8; ++reg) { state.registers["%v" + std::to_string(reg) + bank] = 0xa0000000u + reg; }
 	state.registers["%v0" + bank] = address;
 	return state;

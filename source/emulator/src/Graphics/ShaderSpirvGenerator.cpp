@@ -4181,8 +4181,21 @@ void Spirv::FindConstants()
 		}
 		switch (inst.type)
 		{
-			case ShaderInstructionType::SBarrier:
 			case ShaderInstructionType::DsAddRtnU32:
+			case ShaderInstructionType::DsWrxchgRtnB32:
+			{
+				AddConstantUint(SPIRV_WORKGROUP_MEMORY_ACQ_REL);
+				AddConstantUint(1u);
+				const uint32_t lanes =
+				    UsesSplitComputeWave()
+				        ? SplitWavePartLanes()
+				        : (m_cs_input_info != nullptr && m_cs_input_info->wave_layout.guest_wave_size != 0u
+				               ? m_cs_input_info->wave_layout.guest_wave_size
+				               : 64u);
+				AddConstantUint(lanes);
+				break;
+			}
+			case ShaderInstructionType::SBarrier:
 			case ShaderInstructionType::DsAddU32:
 			case ShaderInstructionType::DsSubU32:
 			case ShaderInstructionType::DsMinI32:
@@ -4194,7 +4207,6 @@ void Spirv::FindConstants()
 			case ShaderInstructionType::DsAndB32:
 			case ShaderInstructionType::DsOrB32:
 			case ShaderInstructionType::DsXorB32:
-			case ShaderInstructionType::DsWrxchgRtnB32:
 			case ShaderInstructionType::DsCmpstB32:
 			case ShaderInstructionType::DsCmpstRtnB32:
 				// Atomics also require AcquireRelease|WorkgroupMemory (0x108)
