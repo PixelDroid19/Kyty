@@ -402,6 +402,7 @@ uint32_t ShaderGen5TextureBytesPerElement(uint32_t format)
 		case 130: return 4;  // UFMT_8_8_8_8_SRGB
 		case 132: return 4;  // UFMT_9_9_9_5_FLOAT, shared exponent
 		case 133: return 2;  // UFMT_5_6_5_UNORM (raw T#, not historical catalog BC1)
+		case 134: return 2;  // UFMT_1_5_5_5_UNORM
 		case 169: return 8;  // UFMT_BC1_UNORM, 4x4 texels per block
 		case 170: return 8;  // UFMT_BC1_SRGB, 4x4 texels per block
 		case 171: return 16; // UFMT_BC2_UNORM, 4x4 texels per block

@@ -80,6 +80,9 @@ constexpr std::array GEN5_IMAGE_FORMATS = {
     // Hardware X/Y/Z occupy low-to-high bits (AMD PAL ChNumFormat contract).
     Gen5ImageFormat {133, VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_UNDEFINED,
                       GuestImageNumericType::FloatingPoint},
+    // RDNA2 IMG_FORMAT 134 (1_5_5_5_UNORM): X/Y/Z/W occupy low-to-high bits (5/5/5/1).
+    Gen5ImageFormat {134, VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16,
+                      GuestImageNumericType::FloatingPoint},
     Gen5ImageFormat {169, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_UNDEFINED, GuestImageNumericType::FloatingPoint},
     Gen5ImageFormat {170, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_UNDEFINED, GuestImageNumericType::FloatingPoint},
     Gen5ImageFormat {171, VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK, VK_FORMAT_UNDEFINED, GuestImageNumericType::FloatingPoint},
@@ -273,7 +276,8 @@ uint32_t VulkanColorTexelBytes(VkFormat format)
 		case VK_FORMAT_R16_UINT:
 		case VK_FORMAT_R16_SFLOAT:
 		case VK_FORMAT_R8G8_UNORM:
-		case VK_FORMAT_B5G6R5_UNORM_PACK16: return 2u;
+		case VK_FORMAT_B5G6R5_UNORM_PACK16:
+		case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return 2u;
 		case VK_FORMAT_R32_UINT:
 		case VK_FORMAT_R32_SFLOAT:
 		case VK_FORMAT_R16G16_SFLOAT:

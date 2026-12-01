@@ -842,6 +842,18 @@ every record.
       compiles cleanly in `PPSA38500 - Grand Theft Auto VI` (`gta6-w32-2-1529`),
       advancing to `shader 0391a1a6` storing into `[0x001059000000,
       0x001059001000)` where a GPU object holds a result.
+  - **Resolved (2026-12-01 — Gen5 `IMG_FORMAT 134` / `1_5_5_5_UNORM`):**
+    - `0xaf6dcbb8` (`descriptor=14`, `1280x720`, `tile=27`, `dst_sel=0x0f2e`)
+      uses RDNA2 `IMG_FORMAT 134` (`GFX10_FORMAT_1_5_5_5_UNORM` ->
+      `VK_FORMAT_A1R5G5B5_UNORM_PACK16`, 2 bytes/texel, natively supported for
+      sampled, storage and color on Arc A770). Added format `134` to
+      `GEN5_IMAGE_FORMATS`, `VulkanColorTexelBytes` and
+      `ShaderGen5TextureBytesPerElement`, and expanded the storage-image refusal
+      diagnostic in `ShaderSpirvImage.cpp` with the T# fields.
+    - **Verified (2026-12-01, Arc A770, strict mode):** 4/4 CTest gates pass;
+      `PPSA38500 - Grand Theft Auto VI` (`gta6-fmt2-1546`) ran the full 240 s
+      budget with zero crashes or device losses, compiling 38 new shaders (809
+      cached SPIR-V modules, 104 MiB pipeline cache).
 - **Second precompile stall (open, 2026-11-30, translator 334).** The
   command processor waits on the precompile of one compute recipe
   (`2f0da01967e62695`, module crc `0x9167efae`, 1,026,789 SPIR-V words, guest

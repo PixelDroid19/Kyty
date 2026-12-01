@@ -905,6 +905,18 @@ static ShaderStorageImagePlan RequireStorageImagePlan(const ShaderCode& code, co
 	if (!plan.supported)
 	{
 		const uint32_t type = plan.descriptor_index >= 0 && bind != nullptr ? bind->textures2D.desc[plan.descriptor_index].texture.Type() : 0u;
+		if (plan.descriptor_index >= 0 && bind != nullptr)
+		{
+			const auto& d = bind->textures2D.desc[plan.descriptor_index];
+			const auto& t = d.texture;
+			EXIT("unsupported storage image declaration: shader=0x%08" PRIx32 " descriptor=%d reg=%d dyn=%u ext=%u format=%u type=%u"
+			     " size=%ux%u tile=%u addr=0x%012" PRIx64 " fields=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x pc=0x%08" PRIx32
+			     " reason=%s\n",
+			     code.GetCrc32(), plan.descriptor_index, d.start_register, d.dynamic_sload ? 1u : 0u, d.extended ? 1u : 0u,
+			     plan.guest_format, type, static_cast<unsigned>(t.Width5()) + 1u, static_cast<unsigned>(t.Height5()) + 1u,
+			     t.TileMode(), t.Base40(), t.fields[0], t.fields[1], t.fields[2], t.fields[3], t.fields[4], t.fields[5],
+			     t.fields[6], t.fields[7], plan.instruction_pc, plan.reason);
+		}
 		EXIT("unsupported storage image declaration: shader=0x%08" PRIx32 " descriptor=%d format=%u type=%u pc=0x%08" PRIx32
 		     " reason=%s\n",
 		     code.GetCrc32(), plan.descriptor_index, plan.guest_format, type, plan.instruction_pc, plan.reason);
