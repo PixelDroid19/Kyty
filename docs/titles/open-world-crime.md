@@ -719,9 +719,51 @@ every record.
     barriers, two atomics. ACTHD sits inside its last walker.
 
   Constant matching does not tie these kernels to a module. Against the
-  338 cache, 26 compute modules changed on 339 and 13 are new. Next step:
-  map each dispatch to its module with ANV's per-dispatch shader hash and
-  check whether that program reads an assembled V#.
+  338 cache, 26 compute modules changed on 339 and 13 are new.
+  - **Resolved (2026-12-01, translator 340 + storage-buffer seed copy):**
+    Matching the devcoredump kernel binary and dispatch group counts via
+    `KYTY_RECENT_DRAW_REPORT` identified `0x15f4680` as compute shader
+    `0x8a9afd7a` (a BVH parent-chain depth walk), and runs past it hit a
+    second parent-chain walk in `0x1becfdd7`. On translator 338 both shaders
+    read zeros from their assembled V# parent buffers and exited after one
+    iteration; translator 339 exposed two distinct upstream BVH-build bugs:
+    1. **Unordered returning LDS atomics (`0xb6b87ea2` -> `0x8a9afd7a`):**
+       for meshes with `N > 16,384`, decoupled look-back radix sort
+       `0xb6b87ea2` (split-wave64) computes stable intra-wave ranks with
+       `ds_add_rtn_u32`. On RDNA2, returning LDS atomics execute active lanes
+       in ascending lane order `0..wave_size-1`; Kyty emitted an unordered
+       `OpAtomicIAdd`, so the 4 host SIMD16 subgroups raced across passes,
+       leaving >5,500–8,760 64-bit Morton-key inversions and causing Karras
+       tree builder `0x86da1734` to emit cyclic parent pointers (`cycles >
+       900`). `Recompile_DsAtomicRtn_VdstVaddrVdataOffset` now serializes
+       active lanes in ascending order `0..lanes-1` (and steps split-wave
+       parts `0..P-1` with `%split_sync`, translator 340). Verified: Morton
+       key `inv64` dropped to `0` on meshes up to `N = 41,615` and
+       `0x8a9afd7a` passed with `cycles = 0`.
+    2. **Unseeded non-in-place storage buffer over pending writable storage
+       (`0x86da1734` -> `0xfaea556f` -> `0x1becfdd7`):** when a storage
+       buffer's guest base is not aligned to `minStorageBufferOffsetAlignment`
+       (64 B on Arc), `GuestDeviceAddressBindInPlace` declines it and
+       `StorageBuffer` allocates a separate `VkBuffer` seeded from guest RAM.
+       When `0x86da1734` wrote a larger parent buffer (`2*N-1` dwords) and
+       `0xfaea556f` bound a smaller read-only sub-range (`N` dwords) in the
+       same command buffer, `PrepareStorageBuffers` created a second
+       non-in-place `VkBuffer` seeded with zeros from guest RAM, causing
+       `0xfaea556f` to skip non-root even-depth nodes and leaving stale Morton
+       codes (with a self-loop) for `0x1becfdd7`. `PrepareStorageBuffers` now
+       copies newer overlapping writable storage results into non-in-place
+       storage buffers in write-time order via `CopyPendingStorageIntoStorageBuffer`
+       (reusing `GpuMemoryCollectStorageForGuestSeed`).
+    - **Verified (2026-12-01, Arc A770, strict mode, warm translator-340
+      cache):** 602/602 unit tests (`*Lds*:*Shader*:*Storage*:*GpuMemory*`,
+      including `EmulatorShaderLdsBounds`) and 4/4 CTest gates pass. A clean
+      strict run of `PPSA38500 - Grand Theft Auto VI` passed all `0x8a9afd7a`
+      and `0x1becfdd7` dispatches with zero GPU device losses for 148 s,
+      stopping at a new frontier: `mem_alloc(): size(2398957204) >
+      max(2147483647)` in `MemoryAlloc.cpp:385`. (Intermediate diagnostic runs
+      also saw two intermittent stops: `shader 0391a1a6` storing to an
+      unimported guest page in `GuestDeviceAddress.cpp:1570`, and a 5th
+      dispatch of `0x168e0fa1` with `g=[15,1,1]`.)
 - **Second precompile stall (open, 2026-11-30, translator 334).** The
   command processor waits on the precompile of one compute recipe
   (`2f0da01967e62695`, module crc `0x9167efae`, 1,026,789 SPIR-V words, guest
