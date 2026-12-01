@@ -3905,7 +3905,7 @@ static bool RangeIsPhysical(uint64_t vaddr, uint64_t size)
 // bytes are the sampled values only when every word of its HTILE is one known clear word (zero: [0, 0];
 // 0xfffffff0: [1, 1]) and every sampled element of the single layer already holds that value.
 static bool HtileClearMatchesGuestDepth(uint64_t htile_addr, uint64_t depth_addr, uint32_t fmt, uint32_t width, uint32_t height,
-                                        uint32_t pitch)
+                                        uint32_t pitch, DepthMetaPatternSnapshot* out_pattern = nullptr)
 {
 	const uint32_t bytes     = State::Gen5DepthSampleBytesPerElement(fmt);
 	const uint64_t layer     = State::Gen5DepthSampleLayerBytes(fmt, pitch, height);
@@ -3920,8 +3920,15 @@ static bool HtileClearMatchesGuestDepth(uint64_t htile_addr, uint64_t depth_addr
 		return false;
 	}
 	DepthMetaPatternSnapshot pattern {};
-	if (!DepthMetaInspectPattern(reinterpret_cast<const void*>(htile_addr), htile.size, &pattern) ||
-	    (pattern.kind != DepthMetaPatternKind::UniformZero && pattern.kind != DepthMetaPatternKind::RecognizedClear))
+	if (!DepthMetaInspectPattern(reinterpret_cast<const void*>(htile_addr), htile.size, &pattern))
+	{
+		return false;
+	}
+	if (out_pattern != nullptr)
+	{
+		*out_pattern = pattern;
+	}
+	if (pattern.kind != DepthMetaPatternKind::UniformZero && pattern.kind != DepthMetaPatternKind::RecognizedClear)
 	{
 		return false;
 	}
@@ -4936,24 +4943,35 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				// The storage-backed detile is a 16-bit equation.
 				const bool source_ok = depth_source == GpuMemoryDepthD16Source::Guest ||
 				                       (depth_source == GpuMemoryDepthD16Source::StorageBuffer && fmt == 7u && depth == 1u);
+				DepthMetaPatternSnapshot htile_pattern {};
+				const bool has_metadata =
+				    r.MetaCompress() && r.MetaAddr() != 0u &&
+				    (r.Depth() != 0u ||
+				     !HtileClearMatchesGuestDepth(static_cast<uint64_t>(r.MetaAddr()) << 8u, addr, fmt,
+				                                  static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+				                                  static_cast<uint32_t>(pitch), &htile_pattern));
 				const bool shape_ok =
 				    State::CanMaterializeGen5DepthSample(
 				        fmt, tile, static_cast<uint32_t>(r.Type()), static_cast<uint32_t>(r.Depth()),
 				        static_cast<uint32_t>(r.BaseArray5()), static_cast<uint32_t>(r.BaseLevel()),
 				        static_cast<uint32_t>(r.LastLevel()), static_cast<uint32_t>(r.MaxMip()),
-				        static_cast<uint32_t>(r.BCSwizzle()), swizzle, r.MsaaDepth(),
-				        r.MetaAddr() != 0u && (r.Depth() != 0u ||
-				                               !HtileClearMatchesGuestDepth(static_cast<uint64_t>(r.MetaAddr()) << 8u, addr, fmt,
-				                                                            static_cast<uint32_t>(width), static_cast<uint32_t>(height),
-				                                                            static_cast<uint32_t>(pitch))),
-				        addr, width,
-				        height, pitch, size.size, textures.desc[i].sample_operation);
+				        static_cast<uint32_t>(r.BCSwizzle()), swizzle, r.MsaaDepth(), has_metadata,
+				        addr, width, height, pitch, size.size, textures.desc[i].sample_operation);
 				materialize_depth = physical_ok && source_ok && shape_ok;
 				// The overlapping objects decide whether guest bytes can be trusted; keep them for the refusal below,
 				// which is the only reader of the text.
-				int written = materialize_depth ? 0 : std::snprintf(depth_refusal, sizeof(depth_refusal), " physical=%d mapped_kind=%u source=%u shape=%d overlaps=%u:",
-				                            physical_ok ? 1 : 0, static_cast<uint32_t>(mapped.kind), static_cast<uint32_t>(depth_source),
-				                            shape_ok ? 1 : 0, overlaps_ok ? overlaps.total_count : 0u);
+				int written = materialize_depth
+				                  ? 0
+				                  : std::snprintf(depth_refusal, sizeof(depth_refusal),
+				                                  " physical=%d mapped_kind=%u source=%u shape=%d rtype=%u swz=0x%x bc=%u bl=%u ll=%u mm=%u "
+				                                  "msaa=%d meta=%d mc=%d hkind=%u hword=0x%08x overlaps=%u:",
+				                                  physical_ok ? 1 : 0, static_cast<uint32_t>(mapped.kind), static_cast<uint32_t>(depth_source),
+				                                  shape_ok ? 1 : 0, static_cast<uint32_t>(r.Type()), swizzle,
+				                                  static_cast<uint32_t>(r.BCSwizzle()), static_cast<uint32_t>(r.BaseLevel()),
+				                                  static_cast<uint32_t>(r.LastLevel()), static_cast<uint32_t>(r.MaxMip()),
+				                                  r.MsaaDepth() ? 1 : 0, has_metadata ? 1 : 0, r.MetaCompress() ? 1 : 0,
+				                                  static_cast<uint32_t>(htile_pattern.kind), htile_pattern.first_word,
+				                                  overlaps_ok ? overlaps.total_count : 0u);
 				for (uint32_t entry = 0; overlaps_ok && entry < overlaps.entry_count && written > 0 &&
 				                         static_cast<size_t>(written) < sizeof(depth_refusal);
 				     entry++)
