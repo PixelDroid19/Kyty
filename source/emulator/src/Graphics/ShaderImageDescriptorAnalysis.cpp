@@ -1,4 +1,5 @@
 #include "ShaderStorageAnalysis.h"
+#include "ShaderNativeWaveInternal.h"
 
 #include <algorithm>
 #include <array>
@@ -329,6 +330,7 @@ bool Analyze(const ShaderCode& code, const ShaderBindResources& bind, int shift,
 	states->resize(instructions.Size());
 	Origins entry;
 	if (!InitialOrigins(bind, shift, &entry)) { return false; }
+	const bool            wave32 = code.UsesWave32Masks();
 	std::vector<uint32_t> work;
 	Merge(0, entry, states, &work);
 	while (!work.empty())
@@ -336,7 +338,7 @@ bool Analyze(const ShaderCode& code, const ShaderBindResources& bind, int shift,
 		const uint32_t index = work.back();
 		work.pop_back();
 		(*states)[index].queued = false;
-		const auto& instruction = instructions.At(index);
+		const auto instruction  = wave32 ? ShaderWave32LaneMasks(instructions.At(index)) : instructions.At(index);
 		Origins outgoing;
 		if (!Transfer(instruction, bind, (*states)[index].words, &outgoing)) { return false; }
 		if (ShaderInstructionHasStaticBranchTarget(instruction.type))
@@ -420,8 +422,10 @@ bool ValidBind(const ShaderBindResources& bind, int user_data_register_base)
 
 bool IsUnmodified(const ShaderCode& code, int first)
 {
-	for (const auto& instruction: code.GetInstructions())
+	const bool wave32 = code.UsesWave32Masks();
+	for (const auto& raw: code.GetInstructions())
 	{
+		const auto instruction = wave32 ? ShaderWave32LaneMasks(raw) : raw;
 		if (ShaderOperandOverlapsSgprRange(instruction.dst, first, 8) ||
 		    ShaderOperandOverlapsSgprRange(instruction.dst2, first, 8)) { return false; }
 	}

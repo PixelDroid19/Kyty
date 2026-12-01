@@ -822,6 +822,26 @@ every record.
       and the 3.5 GiB storage buffer without error, reaching a new frontier at
       215 s: missing shader emitter `ImageStore [VdataVaddr3StDmask] dim:1`
       (`crc=b328a187`, `tex=s48e:u1:sh0:t9:dyn`).
+  - **Resolved (2026-12-01 — Wave32 lane-mask narrowing in descriptor analysis
+    and compute recompilation):**
+    - In `b328a187` (Wave32), `SLoadDwordx8 s[48:55], s[4:5], 224` feeds four
+      `ImageStore` instructions (`0x2434`, `0x2acc`, `0x3164`, `0x37d0`), with
+      `VCmpEqF32 s[47:48], 0, v2` and `VCndmaskB32 v1, v2, s87, s[47:48]`
+      between the 3rd and 4th store. On Wave32 those instructions only touch
+      32-bit `s47`, not `s48`, but `ShaderInstructionWritesLoadBase` only
+      applied `ShaderWave32LaneMasks` to `ShaderNativePackedResult`,
+      `ShaderFindReachingSLoadUse` / `ShaderFindDynamicSLoadUse` /
+      `ShaderImageDescriptorAnalysis` did not narrow Wave32 masks, and
+      `ShaderRecompileCS` did not call `SetWave32Masks()` on the recompiled
+      `ShaderCode`.
+    - Fixed all four sites to apply `ShaderWave32LaneMasks` when
+      `code.UsesWave32Masks()` is set, and set `SetWave32Masks()` in
+      `ShaderRecompileCS` when `guest_wave_size == 32`.
+    - **Verified (2026-12-01, Arc A770, strict mode):** 43/43
+      `EmulatorGraphicsResources` tests and 4/4 CTest gates pass; `b328a187`
+      compiles cleanly in `PPSA38500 - Grand Theft Auto VI` (`gta6-w32-2-1529`),
+      advancing to `shader 0391a1a6` storing into `[0x001059000000,
+      0x001059001000)` where a GPU object holds a result.
 - **Second precompile stall (open, 2026-11-30, translator 334).** The
   command processor waits on the precompile of one compute recipe
   (`2f0da01967e62695`, module crc `0x9167efae`, 1,026,789 SPIR-V words, guest

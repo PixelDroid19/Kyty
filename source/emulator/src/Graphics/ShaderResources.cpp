@@ -907,9 +907,10 @@ static bool ShaderFindSplitTextureHalves(const ShaderCode& code, uint32_t consum
 	const int descriptor_register = consumer.src[1].register_id;
 	bool      low_found           = false;
 	bool      high_found          = false;
+	const bool wave32 = code.UsesWave32Masks();
 	for (uint32_t cursor = consumer_index; cursor-- > 0;)
 	{
-		const auto& candidate = code.GetInstructions().At(cursor);
+		const auto candidate = wave32 ? ShaderWave32LaneMasks(code.GetInstructions().At(cursor)) : code.GetInstructions().At(cursor);
 		if (candidate.type == ShaderInstructionType::Unknown || candidate.type == ShaderInstructionType::SEndpgm ||
 		    candidate.type == ShaderInstructionType::SSetpcB64 || ShaderInstructionHasStaticBranchTarget(candidate.type))
 		{
@@ -1497,10 +1498,11 @@ static bool ShaderMergeDynamicSLoadUse(ShaderDynamicSLoadUse* use, const ShaderD
 static ShaderDynamicSLoadUse ShaderFindDynamicSLoadUse(const ShaderCode& code, uint32_t index, const ShaderInstruction& sload)
 {
 	const int dword_count = sload.dst.size;
+	const bool            wave32 = code.UsesWave32Masks();
 	ShaderDynamicSLoadUse use {};
 	for (uint32_t next_index = index + 1; next_index < code.GetInstructions().Size(); ++next_index)
 	{
-		const auto& next = code.GetInstructions().At(next_index);
+		const auto next = wave32 ? ShaderWave32LaneMasks(code.GetInstructions().At(next_index)) : code.GetInstructions().At(next_index);
 		if (next.type == ShaderInstructionType::Unknown || next.type == ShaderInstructionType::SEndpgm ||
 		    next.type == ShaderInstructionType::SSetpcB64 || ShaderInstructionHasStaticBranchTarget(next.type))
 		{
@@ -3075,7 +3077,7 @@ void ShaderCollectConstantSamplers(const ShaderCode& code, ShaderBindResources* 
 // SGPRs, or the VCC pair.
 static bool ShaderInstructionWritesLoadBase(const ShaderInstruction& inst, const ShaderOperand& base, bool wave32_masks)
 {
-	if (wave32_masks && ShaderNativePackedResult(inst))
+	if (wave32_masks)
 	{
 		return ShaderInstructionWritesLoadBase(ShaderWave32LaneMasks(inst), base, false);
 	}
@@ -3155,6 +3157,7 @@ static ShaderDynamicSLoadUse ShaderFindReachingSLoadUse(const ShaderCode& code, 
 	const auto& blocks       = cfg.blocks;
 	const auto  entry        = ShaderReachingWriteEntries(code, cfg, load_index, block.dst);
 
+	const bool            wave32 = code.UsesWave32Masks();
 	ShaderDynamicSLoadUse use {};
 	uint32_t              first_foreign_read = UINT32_MAX;
 	bool                  num_records_read   = false;
@@ -3167,7 +3170,7 @@ static ShaderDynamicSLoadUse ShaderFindReachingSLoadUse(const ShaderCode& code, 
 		}
 		for (uint32_t index = ShaderCfgBlockFirstIndex(cfg, b); index <= blocks[b].last && use.valid; ++index)
 		{
-			const auto&           inst     = instructions.At(index);
+			const auto            inst     = wave32 ? ShaderWave32LaneMasks(instructions.At(index)) : instructions.At(index);
 			ShaderDynamicSLoadUse next_use {};
 			if (index == load_index || !ShaderInstructionReadsSgprRange(inst, block.dst.register_id, block.dst.size))
 			{

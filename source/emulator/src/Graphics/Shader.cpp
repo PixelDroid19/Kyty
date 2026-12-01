@@ -6585,7 +6585,15 @@ Vector<uint32_t> ShaderRecompileCS(const ShaderCode& code, const ShaderComputeIn
 	String8 source;
 	{
 		DebugStatsScopedTimer timer(DebugStatsRecordSpirvSource);
-		source = SpirvGenerateSource(code, nullptr, nullptr, input_info);
+		if (input_info != nullptr && input_info->wave_layout.guest_wave_size == 32u && !code.UsesWave32Masks())
+		{
+			ShaderCode wave32_code = code;
+			wave32_code.SetWave32Masks();
+			source = SpirvGenerateSource(wave32_code, nullptr, nullptr, input_info);
+		} else
+		{
+			source = SpirvGenerateSource(code, nullptr, nullptr, input_info);
+		}
 	}
 
 	log.DumpRecompiledShader(source);
