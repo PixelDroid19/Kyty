@@ -3293,9 +3293,9 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 		}
 		if (result == ComputeDispatchResult::CompletedWithGuestStores)
 		{
-			// Objects caching the stored pages must see them as written before any later recording binds them.
-			BufferFlush();
-			BufferWait();
+			// Objects caching the stored pages must see them as written before any later recording binds them,
+			// and any non-in-place storage bound by this dispatch itself must write back before the store report check.
+			WriteBack();
 			GuestDeviceStoreReportConsume(WindowGetGraphicContext(), &store_report);
 			return true;
 		}

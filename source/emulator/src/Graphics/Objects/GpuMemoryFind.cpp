@@ -382,9 +382,31 @@ bool GpuMemory::RangeHoldsGuestBytes(uint64_t vaddr, uint64_t size)
 		return true;
 	}
 	Core::LockGuard lock(m_mutex);
-	if (ValidateAllocatedRangeLocked(vaddr, size) != GpuMemoryRangeValidationStatus::Valid || m_host_result_pages.Any(vaddr, size))
+	if (ValidateAllocatedRangeLocked(vaddr, size) != GpuMemoryRangeValidationStatus::Valid)
 	{
 		return false;
+	}
+	if (m_host_result_pages.Any(vaddr, size))
+	{
+		const int heap_id = GetHeapId(vaddr, size);
+		if (heap_id < 0)
+		{
+			return false;
+		}
+		for (const auto& found: FindBlocks(heap_id, &vaddr, &size, 1))
+		{
+			const auto& object = m_heaps[heap_id].objects[found.object_id];
+			if (object.free || !object.host_result_counted)
+			{
+				continue;
+			}
+			if (object.info.object.type == GpuMemoryObjectType::StorageBuffer && object.info.object.obj != nullptr &&
+			    static_cast<const StorageVulkanBuffer*>(object.info.object.obj)->guest_in_place)
+			{
+				continue;
+			}
+			return false;
+		}
 	}
 	const uint64_t stable = m_guest_bytes_generation.load(std::memory_order_relaxed);
 	const auto     after  = std::upper_bound(m_heap_index.begin(), m_heap_index.end(), vaddr,

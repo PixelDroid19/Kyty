@@ -1490,6 +1490,11 @@ static GuestDeviceAddressReadPreparation PrepareGuestDeviceAddressForRead(
 	{
 		return GuestDeviceAddressReadPreparation::PendingWriteBack;
 	}
+	const bool device_store_used = first.device_store_used || (second != nullptr && second->device_store_used);
+	if (device_store_used)
+	{
+		GuestDeviceAddressDropAllOverlays();
+	}
 	SubmissionId reader;
 	EXIT_IF(!buffer->GetSubmissionId(&reader));
 	SubmissionId dependency;
@@ -4300,9 +4305,12 @@ ComputeDispatchResult GraphicsRenderDispatchDirect(
 	{
 		return ComputeDispatchResult::IndirectArgumentsOnHost;
 	}
-	// Storage results reach the reader through the device-address preparation
-	// below, in queue order; only other objects need the draining write-back.
-	if (input_info.bind.device_address_used && !processor_writeback_complete && GuestDeviceAddressPendingWriteBackOutsideStorage())
+	// Storage results reach a reader through overlays in queue order, but a
+	// guest-address store writes the imported pages directly: pending storage
+	// write-backs on this processor must drain first so they neither mask the
+	// target with a read-only overlay nor overwrite the store on a later write-back.
+	if (input_info.bind.device_address_used && !processor_writeback_complete &&
+	    (input_info.bind.device_store_used || GuestDeviceAddressPendingWriteBackOutsideStorage()))
 	{
 		return ComputeDispatchResult::ProcessorWriteBackRequired;
 	}

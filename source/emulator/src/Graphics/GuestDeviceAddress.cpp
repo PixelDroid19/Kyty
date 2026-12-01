@@ -2481,6 +2481,21 @@ void GuestDeviceAddressValidateOverlays(GpuQueueId consumer)
 	}
 }
 
+void GuestDeviceAddressDropAllOverlays()
+{
+	auto&                       registry = GetRegistry();
+	std::lock_guard<std::mutex> lock(registry.mutex);
+	if (registry.overlays.empty())
+	{
+		return;
+	}
+	for (auto it = registry.overlays.begin(); it != registry.overlays.end();)
+	{
+		it = DropOverlay(&registry, it);
+	}
+	GpuMemoryInvalidateStorageScans();
+}
+
 static std::atomic<uint64_t> g_ordering_points {0};
 
 void GuestDeviceAddressNoteOrderingPoint() noexcept

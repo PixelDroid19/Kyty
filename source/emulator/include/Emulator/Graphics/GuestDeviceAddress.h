@@ -261,6 +261,10 @@ void GuestDeviceAddressReleaseCancelledSnapshots(const std::function<bool(Submis
 // queues and those whose guest range changed. Call before collecting the
 // consumer's pending storage results.
 void GuestDeviceAddressValidateOverlays(GpuQueueId consumer);
+// Drops every active overlay once pending storage results have been written back
+// to guest memory, so a dispatch that stores by guest device address sees the
+// imported physical pages directly instead of read-only overlay slots.
+void GuestDeviceAddressDropAllOverlays();
 
 // Records, with the same ordering and range rules as GuestDeviceAddressRecordPublication,
 // `word` repeated over the imported view of `size` bytes at guest address `vaddr`.

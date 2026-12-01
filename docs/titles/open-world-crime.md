@@ -789,6 +789,39 @@ every record.
       `0x168e0fa1` with zero GPU hangs, stopping at 220 s on the `0391a1a6`
       guest-device-address store fault (`0x0010c074ecf0`, where the physical
       chunk `0x0010c0000000 +0x4000000` is imported with `phys=1, win=1`).
+  - **Resolved (2026-12-01 — guest-device-address store coherency and
+    write-back snapshot cap):**
+    - **Root causes:**
+      1. `GraphicsRenderDispatchDirect` only requested `ProcessorWriteBackRequired`
+         for non-storage objects (`GuestDeviceAddressPendingWriteBackOutsideStorage`),
+         leaving pending non-in-place storage write-backs and read-only overlays
+         active across `device_store_used` dispatches (`0391a1a6` faulted on an
+         active read-only overlay in `queue=6`), and `CompletedWithGuestStores`
+         called `BufferFlush(); BufferWait();` instead of `WriteBack();`, leaving
+         the dispatch's own bound non-in-place storage buffers marked `in_use`
+         during `GuestDeviceStoreReportConsume` (`c694d03f` collided with a
+         4-byte `StorageBuffer` in the same 4 KiB store-report page).
+      2. `GpuMemory::RangeHoldsGuestBytes` only checked 4 KiB page granularity
+         (`m_host_result_pages`), rejecting ranges that shared a 4 KiB page with
+         an unrelated object or overlapped a `guest_in_place` storage buffer.
+      3. `GpuWritebackPageCache::Reset` allocated a full host shadow copy
+         (`std::vector<uint8_t>`) for every storage buffer regardless of size,
+         tripping `mem_alloc(): size(3755632788) > max(2147483647)` on
+         multi-gigabyte buffers.
+    - **Fixes:** drain storage write-backs before `device_store_used`
+      dispatches, drop active read-only overlays via
+      `GuestDeviceAddressDropAllOverlays()` before preparing the table for
+      stores, call `WriteBack()` before `GuestDeviceStoreReportConsume`, refine
+      `GpuMemory::RangeHoldsGuestBytes` to exact byte-range overlap skipping
+      `guest_in_place` storage buffers, and cap `GpuWritebackPageCache`'s host
+      shadow snapshot at `kMaxSnapshotBytes = 64 MiB` (falling back to GPU
+      `write_mask` page flags for larger buffers).
+    - **Verified (2026-12-01, Arc A770, strict mode):** 82/82 writeback/label/
+      GpuMemory unit tests and 4/4 CTest gates pass. In `PPSA38500 - Grand
+      Theft Auto VI`, warm run `gta6-wb3-1458` passed `0391a1a6`, `c694d03f`,
+      and the 3.5 GiB storage buffer without error, reaching a new frontier at
+      215 s: missing shader emitter `ImageStore [VdataVaddr3StDmask] dim:1`
+      (`crc=b328a187`, `tex=s48e:u1:sh0:t9:dyn`).
 - **Second precompile stall (open, 2026-11-30, translator 334).** The
   command processor waits on the precompile of one compute recipe
   (`2f0da01967e62695`, module crc `0x9167efae`, 1,026,789 SPIR-V words, guest
