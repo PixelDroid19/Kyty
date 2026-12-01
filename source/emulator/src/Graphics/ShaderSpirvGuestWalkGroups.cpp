@@ -9,6 +9,7 @@
 // per-load walk exactly.
 #include "Emulator/Graphics/GuestDeviceAddress.h"
 
+#include "ShaderNativeWaveInternal.h"
 #include "ShaderSpirvInternal.h"
 #include "ShaderStorageAnalysis.h"
 
@@ -54,11 +55,12 @@ bool GuestWalkLoadAt(const ShaderInstruction& inst, GuestWalkLoad* load)
 	return true;
 }
 
-bool WritesSgprPair(const ShaderInstruction& inst, int base)
+bool WritesSgprPair(const ShaderInstruction& inst, int base, bool wave32)
 {
-	const auto overlaps = [base](const ShaderOperand& op)
+	const ShaderInstruction effective = wave32 ? ShaderWave32LaneMasks(inst) : inst;
+	const auto              overlaps  = [base](const ShaderOperand& op)
 	{ return op.type == ShaderOperandType::Sgpr && op.register_id < base + 2 && op.register_id + op.size > base; };
-	return overlaps(inst.dst) || overlaps(inst.dst2);
+	return overlaps(effective.dst) || overlaps(effective.dst2);
 }
 
 // An assembled V# is stored ahead of its consumer's own code, after the group was translated,
@@ -253,11 +255,12 @@ void Spirv::FindGuestWalkGroups()
 		candidate->end         = std::max<uint64_t>(candidate->end, load.offset + bytes);
 		candidate->aligned_end = std::max<uint64_t>(candidate->aligned_end, (load.offset & ~3u) + bytes);
 	}
+	const bool wave32 = NativeWave32();
 	for (const auto& inst: instructions)
 	{
 		for (auto& candidate: candidates)
 		{
-			if (WritesSgprPair(inst, candidate.base))
+			if (WritesSgprPair(inst, candidate.base, wave32))
 			{
 				candidate.translations++;
 				candidate.call_writer = candidate.call_writer || inst.type == ShaderInstructionType::SSwappcB64;
@@ -396,15 +399,17 @@ void Spirv::AppendGuestWalkDefs(uint32_t index, uint32_t emitted_from)
 	}
 	const String8 emitted = m_source.Mid(emitted_from);
 	const auto&   inst    = m_code.GetInstructions().At(index);
+	const bool wave32 = NativeWave32();
 	for (size_t group = 0; group < m_guest_walk_groups.size(); group++)
 	{
 		const int base = m_guest_walk_groups[group].base_register;
 		if (!StoresSgpr(emitted, base) && !StoresSgpr(emitted, base + 1))
 		{
 			// The group's translation rests on finding every write of its base in the emitted text.
-			if (WritesSgprPair(inst, base))
+			if (WritesSgprPair(inst, base, wave32))
 			{
-				EXIT("walk group %u: instruction %u writes its base without a store\n", static_cast<uint32_t>(group), index);
+				EXIT("walk group %u (s[%d:%d]): instruction %u writes its base without a store (%s)\n",
+				     static_cast<uint32_t>(group), base, base + 1, index, ShaderCode::DbgInstructionToStr(inst).c_str());
 			}
 			continue;
 		}
