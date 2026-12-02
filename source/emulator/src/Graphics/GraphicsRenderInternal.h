@@ -346,7 +346,7 @@ private:
 	};
 
 	void DeletePipelineInternal(uint32_t id);
-	void SaveDriverCacheIfDue();
+	void SaveDriverCacheIfDue(bool force = false);
 	void FinishDriverCacheCheckpoint(const DriverCacheCheckpoint& checkpoint);
 
 	void DumpToFile(Core::File* f, const Pipeline& p);

@@ -1507,7 +1507,7 @@ void PipelineCache::AttachPipelineLease(CommandBuffer* recording_buffer, Pipelin
 	}
 }
 
-void PipelineCache::SaveDriverCacheIfDue()
+void PipelineCache::SaveDriverCacheIfDue(bool force)
 {
 	if (m_driver_cache_checkpoint.valid())
 	{
@@ -1534,7 +1534,9 @@ void PipelineCache::SaveDriverCacheIfDue()
 	    m_driver_cache_attempted_once
 	        ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(now - m_last_driver_cache_attempt).count())
 	        : 0u;
-	if (!PipelineCacheStoreCheckpointDue(m_driver_cache_dirty, m_driver_cache_attempted_once, elapsed_seconds, m_driver_cache_bytes_attempted))
+	if (!force &&
+	    !PipelineCacheStoreCheckpointDue(m_driver_cache_dirty, m_driver_cache_attempted_once, elapsed_seconds,
+	                                     m_driver_cache_bytes_attempted))
 	{
 		return;
 	}
@@ -2282,9 +2284,9 @@ VulkanPipeline* PipelineCache::CreatePipeline(CommandBuffer* recording_buffer, V
 	AttachPipelineLease(recording_buffer, m_pipelines[static_cast<int>(slot)]);
 	DumpPipeline("create", static_cast<int>(slot));
 
-	m_driver_cache_dirty = m_driver_cache_dirty || PipelineCacheStoreTakeAddedEntries();
-	SaveDriverCacheIfDue();
 	const auto miss_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(DebugStatsClock::now() - miss_start).count();
+	m_driver_cache_dirty = m_driver_cache_dirty || PipelineCacheStoreTakeAddedEntries();
+	SaveDriverCacheIfDue(miss_ns >= 2000000000LL);
 	DebugStatsRecordPipelineMiss(DebugStatsPipelineKind::Graphics, static_cast<uint64_t>(miss_ns));
 	return m_pipelines[static_cast<int>(slot)].pipeline;
 }
@@ -2365,9 +2367,9 @@ VulkanPipeline* PipelineCache::CreatePipeline(CommandBuffer* recording_buffer, c
 	AttachPipelineLease(recording_buffer, m_pipelines[static_cast<int>(slot)]);
 	DumpPipeline("create", static_cast<int>(slot));
 
-	m_driver_cache_dirty = m_driver_cache_dirty || PipelineCacheStoreTakeAddedEntries();
-	SaveDriverCacheIfDue();
 	const auto miss_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(DebugStatsClock::now() - miss_start).count();
+	m_driver_cache_dirty = m_driver_cache_dirty || PipelineCacheStoreTakeAddedEntries();
+	SaveDriverCacheIfDue(miss_ns >= 2000000000LL);
 	DebugStatsRecordPipelineMiss(DebugStatsPipelineKind::Compute, static_cast<uint64_t>(miss_ns));
 	return m_pipelines[static_cast<int>(slot)].pipeline;
 }
@@ -2433,9 +2435,9 @@ VulkanPipeline* PipelineCache::CreateGeometryPipeline(CommandBuffer* recording_b
 	AttachPipelineLease(recording_buffer, m_pipelines[static_cast<int>(slot)]);
 	DumpPipeline("create", static_cast<int>(slot));
 
-	m_driver_cache_dirty = m_driver_cache_dirty || PipelineCacheStoreTakeAddedEntries();
-	SaveDriverCacheIfDue();
 	const auto miss_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(DebugStatsClock::now() - miss_start).count();
+	m_driver_cache_dirty = m_driver_cache_dirty || PipelineCacheStoreTakeAddedEntries();
+	SaveDriverCacheIfDue(miss_ns >= 2000000000LL);
 	DebugStatsRecordPipelineMiss(DebugStatsPipelineKind::Compute, static_cast<uint64_t>(miss_ns));
 	return m_pipelines[static_cast<int>(slot)].pipeline;
 }
