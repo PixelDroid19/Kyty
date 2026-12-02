@@ -1595,6 +1595,8 @@ bool Body::Export(const ShaderInstruction& inst)
 	                       inst.format == ShaderInstructionFormat::Pos0Vsrc0Vsrc1Vsrc2Vsrc3;
 	const bool position1 = inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOff ||
 	                       inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone ||
+	                       inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3 ||
+	                       inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done ||
 	                       inst.format == ShaderInstructionFormat::Pos1OffOffVsrc0Off;
 	if ((position0 && target != 12u) || (position1 && target != 13u))
 	{
@@ -1650,6 +1652,22 @@ bool Body::Export(const ShaderInstruction& inst)
 				return Fail(inst, "non-final POS1-Z requires EN=4 and one source");
 			}
 			return PositionExport(inst, false, false);
+		}
+		if (inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3)
+		{
+			if (inst.exp_enable_mask != 0x0fu || inst.exp_control != 0x00u || inst.src_num != 4)
+			{
+				return Fail(inst, "non-final full POS1 requires EN=0xf and four sources");
+			}
+			return PositionExport(inst, false, false);
+		}
+		if (inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done)
+		{
+			if (inst.exp_enable_mask != 0x0fu || inst.exp_control != 0x02u || inst.src_num != 4)
+			{
+				return Fail(inst, "final full POS1 requires EN=0xf and four sources");
+			}
+			return PositionExport(inst, false, true);
 		}
 		return Fail(inst, "unsupported POS1 export control form");
 	}

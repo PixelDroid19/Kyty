@@ -1054,13 +1054,19 @@ KYTY_RECOMPILER_FUNC(Recompile_Exp_Pos0Vsrc0Vsrc1Vsrc2Vsrc3Done)
 KYTY_RECOMPILER_FUNC(Recompile_Exp_Pos1OffOffVsrc0Off)
 {
 	const auto& inst = code.GetInstructions().At(index);
-	if (inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOff ||
-	    inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone)
+	const bool  full_pos1 = inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3 ||
+	                        inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done;
+	const bool  final_pos1 = inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone ||
+	                         inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done;
+	const bool  x_only_pos1 = inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOff ||
+	                          inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone;
+	if (x_only_pos1 || (full_pos1 && spirv->UsesVertexClipDistance0Export()))
 	{
-		const bool final_clip_distance = inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone;
-		if (!Config::IsNextGen() || !spirv->UsesVertexClipDistance0Export() || inst.exp_enable_mask != 1u ||
-		    inst.exp_control != (final_clip_distance ? 2u : 0u) || inst.src_num != 1 || inst.src[0].type != ShaderOperandType::Vgpr ||
-		    inst.src[0].size != 1 || ((inst.raw_word >> 4u) & 0x3fu) != 13u || (inst.raw_word & 0xfu) != 1u ||
+		const uint32_t expected_mask = full_pos1 ? 0xfu : 1u;
+		const int      expected_srcs = full_pos1 ? 4 : 1;
+		if (!Config::IsNextGen() || !spirv->UsesVertexClipDistance0Export() || inst.exp_enable_mask != expected_mask ||
+		    inst.exp_control != (final_pos1 ? 2u : 0u) || inst.src_num != expected_srcs || inst.src[0].type != ShaderOperandType::Vgpr ||
+		    inst.src[0].size != 1 || ((inst.raw_word >> 4u) & 0x3fu) != 13u || (inst.raw_word & 0xfu) != expected_mask ||
 		    ((inst.raw_word >> 10u) & 7u) != inst.exp_control)
 		{
 			return false;
@@ -1082,8 +1088,11 @@ KYTY_RECOMPILER_FUNC(Recompile_Exp_Pos1OffOffVsrc0Off)
 		                   .ReplaceStr("<source>", operand_variable_to_str(inst.src[0]).value);
 		return true;
 	}
-	if (!Config::IsNextGen() || !spirv->UsesVertexLayerExport() || inst.exp_enable_mask != 4u ||
-	    inst.src_num != 1 || inst.src[0].type != ShaderOperandType::Vgpr || inst.src[0].size != 1)
+	const auto& layer_src     = full_pos1 ? inst.src[2] : inst.src[0];
+	const uint32_t layer_mask_en = full_pos1 ? 0xfu : 4u;
+	const int      layer_srcs    = full_pos1 ? 4 : 1;
+	if (!Config::IsNextGen() || !spirv->UsesVertexLayerExport() || inst.exp_enable_mask != layer_mask_en ||
+	    inst.src_num != layer_srcs || layer_src.type != ShaderOperandType::Vgpr || layer_src.size != 1)
 	{
 		return false;
 	}
@@ -1108,7 +1117,7 @@ KYTY_RECOMPILER_FUNC(Recompile_Exp_Pos1OffOffVsrc0Off)
 )";
 	*dst_source += String8(text)
 	                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
-	                   .ReplaceStr("<source>", operand_variable_to_str(inst.src[0]).value)
+	                   .ReplaceStr("<source>", operand_variable_to_str(layer_src).value)
 	                   .ReplaceStr("<mask>", layer_mask);
 	return true;
 }

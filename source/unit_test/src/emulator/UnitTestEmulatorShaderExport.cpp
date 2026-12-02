@@ -1878,7 +1878,7 @@ TEST(EmulatorShaderExport, RetainsExistingParserControlAndStageRejections)
 	    {ShaderType::Pixel, 13, 1, 0, true}, {ShaderType::Vertex, 13, 1, 1, true}, {ShaderType::Vertex, 13, 1, 3, true},
 	    {ShaderType::Vertex, 13, 1, 4, true}, {ShaderType::Vertex, 13, 1, 6, true},
 	    {ShaderType::Vertex, 13, 0, 2, true}, {ShaderType::Vertex, 13, 2, 2, true},
-	    {ShaderType::Vertex, 13, 15, 2, true}, {ShaderType::Vertex, 13, 1, 0, false},
+	    {ShaderType::Vertex, 13, 14, 2, true}, {ShaderType::Vertex, 13, 15, 1, true}, {ShaderType::Vertex, 13, 1, 0, false},
 	    {ShaderType::Pixel, 12, 15, 0, true}, {ShaderType::Vertex, 12, 15, 1, true},
 	    {ShaderType::Vertex, 12, 15, 4, true}, {ShaderType::Vertex, 12, 14, 0, true},
 	    {ShaderType::Vertex, 12, 15, 0, false},

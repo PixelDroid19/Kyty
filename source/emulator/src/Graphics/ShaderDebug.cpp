@@ -299,6 +299,8 @@ static String8 dbg_fmt_to_str(const ShaderInstruction& inst)
 		case ShaderInstructionFormat::Pos1OffOffVsrc0Off: return "Pos1OffOffVsrc0Off"; break;
 		case ShaderInstructionFormat::Pos1Vsrc0OffOffOff: return "Pos1Vsrc0OffOffOff"; break;
 		case ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone: return "Pos1Vsrc0OffOffOffDone"; break;
+		case ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3: return "Pos1Vsrc0Vsrc1Vsrc2Vsrc3"; break;
+		case ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done: return "Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done"; break;
 		case ShaderInstructionFormat::PrimVsrc0OffOffOffDone: return "PrimVsrc0OffOffOffDone"; break;
 		case ShaderInstructionFormat::Saddr: return "Saddr"; break;
 		case ShaderInstructionFormat::SdstSbaseSoffset: return "SdstSbaseSoffset"; break;

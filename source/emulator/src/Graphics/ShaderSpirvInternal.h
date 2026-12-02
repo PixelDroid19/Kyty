@@ -388,7 +388,10 @@ public:
 		}
 		for (const auto& inst: m_code.GetInstructions())
 		{
-			if (inst.type == ShaderInstructionType::Exp && inst.format == ShaderInstructionFormat::Pos1OffOffVsrc0Off)
+			if (inst.type == ShaderInstructionType::Exp &&
+			    (inst.format == ShaderInstructionFormat::Pos1OffOffVsrc0Off ||
+			     inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3 ||
+			     inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done))
 			{
 				return true;
 			}
@@ -406,7 +409,9 @@ public:
 		{
 			if (inst.type == ShaderInstructionType::Exp &&
 			    (inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOff ||
-			     inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone))
+			     inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone ||
+			     inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3 ||
+			     inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done))
 			{
 				return true;
 			}

@@ -976,6 +976,8 @@ enum Format : uint64_t
 	Pos1OffOffVsrc0Off                = FormatDefine({Pos1, Off, Off, S0, Off}),
 	Pos1Vsrc0OffOffOff                 = FormatDefine({Pos1, S0, Off, Off, Off}),
 	Pos1Vsrc0OffOffOffDone             = FormatDefine({Pos1, S0, Off, Off, Off, Done}),
+	Pos1Vsrc0Vsrc1Vsrc2Vsrc3           = FormatDefine({Pos1, S0, S1, S2, S3}),
+	Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done       = FormatDefine({Pos1, S0, S1, S2, S3, Done}),
 	PrimVsrc0OffOffOffDone              = FormatDefine({Prim, S0, Off, Off, Off, Done}),
 	Saddr                               = FormatDefine({S0A2}),
 	SdstSbaseSoffset                    = FormatDefine({D, S0A2, S1}),

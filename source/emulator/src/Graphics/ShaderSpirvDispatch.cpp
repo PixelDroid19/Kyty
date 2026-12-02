@@ -365,6 +365,8 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_Exp_Pos1OffOffVsrc0Off,                   ShaderInstructionType::Exp,                 ShaderInstructionFormat::Pos1OffOffVsrc0Off,            {""}},
     {Recompile_Exp_Pos1OffOffVsrc0Off,                   ShaderInstructionType::Exp,                 ShaderInstructionFormat::Pos1Vsrc0OffOffOff,             {""}},
     {Recompile_Exp_Pos1OffOffVsrc0Off,                   ShaderInstructionType::Exp,                 ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone,         {""}},
+    {Recompile_Exp_Pos1OffOffVsrc0Off,                   ShaderInstructionType::Exp,                 ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3,       {""}},
+    {Recompile_Exp_Pos1OffOffVsrc0Off,                   ShaderInstructionType::Exp,                 ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done,   {""}},
     {Recompile_Exp_PrimVsrc0OffOffOffDone,                 ShaderInstructionType::Exp,                 ShaderInstructionFormat::PrimVsrc0OffOffOffDone,         {""}},
 
 	{Recompile_ImageLoad_VdataVaddr3StDmask,                ShaderInstructionType::ImageLoad,           ShaderInstructionFormat::VdataVaddr3StDmask,             {""}},

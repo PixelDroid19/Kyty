@@ -162,6 +162,14 @@ KYTY_SHADER_PARSER(shader_parse_exp)
 		{
 			inst.format  = ShaderInstructionFormat::Pos1Vsrc0OffOffOff;
 			inst.src_num = 1;
+		} else if (compr == 0 && vm == 0 && done != 0 && en == 0xfu)
+		{
+			inst.format  = ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done;
+			inst.src_num = 4;
+		} else if (compr == 0 && vm == 0 && done == 0 && en == 0xfu)
+		{
+			inst.format  = ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3;
+			inst.src_num = 4;
 		}
 	} else if (target == 0x14u)
 	{
