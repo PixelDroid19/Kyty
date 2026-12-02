@@ -898,7 +898,7 @@ bool Body::MatchWaterfallLoop(uint32_t header, uint32_t back, WaterfallLoop* out
 	{
 		return false;
 	}
-	if ((h1.type != Type::VCmpEqU32 && h1.type != Type::VCmpEqI32) || h1.src_num != 2 || h1.vop_sdwa) { return false; }
+	if ((h1.type != Type::VCmpEqU32 && h1.type != Type::VCmpEqI32) || h1.src_num < 2 || h1.vop_sdwa) { return false; }
 	unsigned mask_first = 0, mask_count = 0;
 	if (!ScalarRange(LaneMask(h1.dst), &mask_first, &mask_count) || mask_count != mask_words) { return false; }
 	const auto is_s_idx = [&](const ShaderOperand& op) {
