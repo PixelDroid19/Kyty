@@ -4903,6 +4903,11 @@ void ShaderGetInputInfoVS(const HW::VertexShaderInfo* regs, const HW::ShaderRegi
 			                              &info->program->resource_memo);
 			ShaderCollectTableSamplers(info->program->code, &info->bind, &usage, user_sgpr, data.user_data->srt_size_dw,
 			                           kGen5GsFrontUserDataBase, *info->program->scalar_flow, &info->program->resource_memo);
+			ShaderCollectHeapDescriptors(info->program->code, &info->bind, &usage, user_sgpr, data.user_data->srt_size_dw,
+			                             kGen5GsFrontUserDataBase, *info->program->scalar_flow, &info->program->resource_memo);
+			ShaderCollectBindlessHeapResources(info->program->code, &info->bind, user_sgpr,
+			                                   std::max<uint16_t>(data.user_data->srt_size_dw, static_cast<uint16_t>(user_sgpr_num)),
+			                                   kGen5GsFrontUserDataBase, *info->program->scalar_flow, &info->program->resource_memo);
 		}
 		ShaderBindGsUserDataDescriptors(info->program->code, info->program->gs_user_data_loads, regs->gs_user_data_addr, user_sgpr,
 		                                &info->bind, &usage, &info->program->resource_memo);
