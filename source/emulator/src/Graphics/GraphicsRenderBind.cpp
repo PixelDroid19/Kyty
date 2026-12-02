@@ -3894,13 +3894,7 @@ private:
 	std::array<Entry, Capacity> m_entries {};
 };
 
-// Unmapped PRT pages are not host-readable; only a fully physical range is read directly.
-static bool RangeIsPhysical(uint64_t vaddr, uint64_t size)
-{
-	Kernel::Memory::KernelMappedRange mapped {};
-	return Kernel::Memory::KernelQueryMappedRange(vaddr, size, &mapped) && mapped.kind == Kernel::Memory::KernelMappedRangeKind::Physical;
-}
-
+// Unmapped PRT pages are not host-readable; walk contiguous Physical or Flexible mappings.
 static bool RangeIsMappedReadable(uint64_t vaddr, uint64_t size, uint32_t* out_kind = nullptr)
 {
 	if (vaddr == 0u || size == 0u || vaddr > UINT64_MAX - (size - 1u))
@@ -3932,21 +3926,21 @@ static bool RangeIsMappedReadable(uint64_t vaddr, uint64_t size, uint32_t* out_k
 	return true;
 }
 
-// A sampled depth surface with HTILE reads its tiles' clear value where a tile is cleared. Its guest
-// bytes are the sampled values only when every word of its HTILE is one known clear word (zero: [0, 0];
-// 0xfffffff0: [1, 1]) and every sampled element of the single layer already holds that value.
-static bool HtileClearMatchesGuestDepth(uint64_t htile_addr, uint64_t depth_addr, uint32_t fmt, uint32_t width, uint32_t height,
-                                        uint32_t pitch, DepthMetaPatternSnapshot* out_pattern = nullptr, uint32_t* out_hmap = nullptr)
+// On RDNA2, a sampled depth surface with COMPRESSION_EN whose HTILE is uniformly
+// cleared (0x00000000 -> 0.0, 0xfffffff0 -> 1.0) returns that clear value for every
+// texel without reading the unexpanded depth buffer.
+static bool InspectGuestDepthHtileClear(uint64_t htile_addr, uint32_t fmt, uint32_t width, uint32_t height,
+                                        float* out_clear_depth, DepthMetaPatternSnapshot* out_pattern = nullptr,
+                                        uint32_t* out_hmap = nullptr)
 {
-	const uint32_t bytes     = State::Gen5DepthSampleBytesPerElement(fmt);
-	const uint64_t layer     = State::Gen5DepthSampleLayerBytes(fmt, pitch, height);
-	TileSizeAlign  htile     = {};
-	TileSizeAlign  depth     = {};
-	TileSizeAlign  stencil   = {};
-	const uint32_t z_format  = fmt == 22u ? 3u : 1u;
-	if (htile_addr == 0u || bytes == 0u || layer == 0u ||
+	const uint32_t bytes    = State::Gen5DepthSampleBytesPerElement(fmt);
+	TileSizeAlign  htile    = {};
+	TileSizeAlign  depth    = {};
+	TileSizeAlign  stencil  = {};
+	const uint32_t z_format = fmt == 22u ? 3u : 1u;
+	if (htile_addr == 0u || bytes == 0u || out_clear_depth == nullptr ||
 	    !TileGetDepthSize(width, height, 0, z_format, 0, true, true, true, &stencil, &htile, &depth) || htile.size == 0u ||
-	    !RangeIsMappedReadable(htile_addr, htile.size, out_hmap) || !RangeIsMappedReadable(depth_addr, layer))
+	    !RangeIsMappedReadable(htile_addr, htile.size, out_hmap))
 	{
 		return false;
 	}
@@ -3959,22 +3953,56 @@ static bool HtileClearMatchesGuestDepth(uint64_t htile_addr, uint64_t depth_addr
 	{
 		*out_pattern = pattern;
 	}
-	if (pattern.kind != DepthMetaPatternKind::UniformZero && pattern.kind != DepthMetaPatternKind::RecognizedClear)
+	if (pattern.kind == DepthMetaPatternKind::UniformZero)
 	{
-		return false;
+		*out_clear_depth = 0.0f;
+		return true;
 	}
-	// Only the detiled width x height elements are sampled; the rest of the 64 KiB block is padding.
-	const bool           one      = pattern.kind == DepthMetaPatternKind::RecognizedClear;
-	const uint32_t       expected = !one ? 0u : (bytes == 4u ? 0x3f800000u : 0xffffu);
-	std::vector<uint8_t> linear(static_cast<size_t>(width) * height * bytes);
-	TileConvertDepth64KBToLinear(linear.data(), reinterpret_cast<const void*>(depth_addr), width, height, pitch, bytes);
-	for (size_t offset = 0; offset < linear.size(); offset += bytes)
+	if (pattern.kind == DepthMetaPatternKind::RecognizedClear)
 	{
-		uint32_t element = 0;
-		std::memcpy(&element, linear.data() + offset, bytes);
-		if (element != expected) { return false; }
+		*out_clear_depth = 1.0f;
+		return true;
 	}
-	return true;
+	return false;
+}
+
+static void ClearSampledDepthImage(CommandBuffer* buffer, VulkanImage* image, float clear_depth)
+{
+	if (buffer == nullptr || image == nullptr || image->image == nullptr)
+	{
+		return;
+	}
+	auto                          vk_buffer = buffer->RecordOutsideRenderPass();
+	const VkImageSubresourceRange range {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, image->mip_levels, 0u, image->array_layers};
+	VkImageMemoryBarrier          to_dst {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	to_dst.srcAccessMask       = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	to_dst.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+	to_dst.oldLayout           = static_cast<VkImageLayout>(image->layout);
+	to_dst.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_dst.image               = image->image;
+	to_dst.subresourceRange    = range;
+	vkCmdPipelineBarrier(vk_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+	                     &to_dst);
+
+	const VkClearDepthStencilValue clear {clear_depth, 0u};
+	vkCmdClearDepthStencilImage(vk_buffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1u, &range);
+
+	VkImageMemoryBarrier to_read {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	to_read.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+	to_read.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT;
+	to_read.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	to_read.newLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_read.image               = image->image;
+	to_read.subresourceRange    = range;
+	vkCmdPipelineBarrier(vk_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+	                     &to_read);
+
+	image->layout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	image->content_stamp = VulkanImageNextStamp();
 }
 
 // What PrepareTextures did besides filling its outputs: the images it read, in order, and whether it
@@ -4881,7 +4909,9 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 		{
 			const bool depth_request = gen5 && check_depth_texture && State::Gen5DepthSampleBytesPerElement(fmt) != 0u &&
 			                           textures.desc[i].sample_operation == State::ImageSampleOperation::DepthReference;
-			bool                      materialize_depth = false;
+			bool                      materialize_depth   = false;
+			bool                      htile_uniform_clear = false;
+			float                     htile_clear_depth   = 0.0f;
 			GpuMemoryDepthD16Source  depth_source      = GpuMemoryDepthD16Source::Unsupported;
 			uint64_t                 depth_span_size   = size.size;
 			if (depth_request)
@@ -4975,14 +5005,14 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				const bool source_ok = depth_source == GpuMemoryDepthD16Source::Guest ||
 				                       (depth_source == GpuMemoryDepthD16Source::StorageBuffer && fmt == 7u && depth == 1u);
 				DepthMetaPatternSnapshot htile_pattern {};
-				uint32_t                 htile_map = 0u;
+				uint32_t                 htile_map  = 0u;
 				const uint64_t           htile_addr = static_cast<uint64_t>(r.MetaAddr()) << 8u;
-				const bool has_metadata =
-				    r.MetaCompress() && r.MetaAddr() != 0u &&
-				    (r.Depth() != 0u ||
-				     !HtileClearMatchesGuestDepth(htile_addr, addr, fmt, static_cast<uint32_t>(width),
-				                                  static_cast<uint32_t>(height), static_cast<uint32_t>(pitch), &htile_pattern,
-				                                  &htile_map));
+				const bool               htile_meta = r.MetaCompress() && r.MetaAddr() != 0u;
+				htile_uniform_clear =
+				    htile_meta && r.Depth() == 0u &&
+				    InspectGuestDepthHtileClear(htile_addr, fmt, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+				                                &htile_clear_depth, &htile_pattern, &htile_map);
+				const bool has_metadata = htile_meta && !htile_uniform_clear;
 				const bool shape_ok =
 				    State::CanMaterializeGen5DepthSample(
 				        fmt, tile, static_cast<uint32_t>(r.Type()), static_cast<uint32_t>(r.Depth()),
@@ -5044,12 +5074,19 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				{
 					TextureObject vulkan_texture_info(dfmt, nfmt, fmt, width, height, pitch, base_level, levels, tile, neo,
 					                                  view_swizzle, use_srgb,
-					                                  depth_source == GpuMemoryDepthD16Source::StorageBuffer, host_resource_type,
-					                                  depth, base_array, true);
+					                                  depth_source == GpuMemoryDepthD16Source::StorageBuffer || htile_uniform_clear,
+					                                  host_resource_type, depth, base_array, true);
 					tex = static_cast<TextureVulkanImage*>(GpuMemoryCreateObject(
 					    submit_id, g_render_ctx->GetGraphicCtx(), buffer, addr, depth_span_size, vulkan_texture_info));
 					depth_texture = tex != nullptr;
-					materialize   = depth_source == GpuMemoryDepthD16Source::StorageBuffer ? "depth-storage" : "depth-guest";
+					materialize   = depth_source == GpuMemoryDepthD16Source::StorageBuffer
+					                    ? "depth-storage"
+					                    : (htile_uniform_clear ? "depth-htile-clear" : "depth-guest");
+					if (depth_texture && htile_uniform_clear && depth_storage == nullptr)
+					{
+						effects->side_work = true;
+						ClearSampledDepthImage(buffer, tex, htile_clear_depth);
+					}
 					if (depth_texture && depth_storage != nullptr)
 					{
 						effects->side_work = true;
