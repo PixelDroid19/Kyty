@@ -3288,6 +3288,21 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 		}
 		if (result == ComputeDispatchResult::Completed)
 		{
+			// Split heavy or indirect compute dispatches across submissions so host GPU
+			// schedulers (e.g. 640 ms preemption timeout) can preempt between dispatches
+			// without stalling the command processor on a CPU fence wait.
+			const uint64_t total_groups =
+			    static_cast<uint64_t>(thread_group_x) * static_cast<uint64_t>(thread_group_y) * static_cast<uint64_t>(thread_group_z);
+			if (indirect_args_address != 0u || total_groups >= 1024u)
+			{
+				SubmissionId latest_completed;
+				{
+					Core::LockGuard lock(m_mutex);
+					(void)SubmitCurrentLocked(&latest_completed);
+				}
+				PublishCompletedSubmissions();
+				return true;
+			}
 			SubmitRecordedWorkIfGpuIdle();
 			return true;
 		}
