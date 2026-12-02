@@ -5001,9 +5001,6 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				                   ? GpuMemoryClassifyDepthD16Source(overlaps, needs_provenance ? &provenance : nullptr, stale_render_textures,
 				                                                     stale_storage_textures)
 				                   : GpuMemoryDepthD16Source::Unsupported;
-				// The storage-backed detile is a 16-bit equation.
-				const bool source_ok = depth_source == GpuMemoryDepthD16Source::Guest ||
-				                       (depth_source == GpuMemoryDepthD16Source::StorageBuffer && fmt == 7u && depth == 1u);
 				DepthMetaPatternSnapshot htile_pattern {};
 				uint32_t                 htile_map  = 0u;
 				const uint64_t           htile_addr = static_cast<uint64_t>(r.MetaAddr()) << 8u;
@@ -5013,6 +5010,10 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				    InspectGuestDepthHtileClear(htile_addr, fmt, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
 				                                &htile_clear_depth, &htile_pattern, &htile_map);
 				const bool has_metadata = htile_meta && !htile_uniform_clear;
+				// A uniform HTILE fast-clear defines every texel directly without reading
+				// guest depth bytes or overlapping cached views; otherwise use guest/storage.
+				const bool source_ok = htile_uniform_clear || depth_source == GpuMemoryDepthD16Source::Guest ||
+				                       (depth_source == GpuMemoryDepthD16Source::StorageBuffer && fmt == 7u && depth == 1u);
 				const bool shape_ok =
 				    State::CanMaterializeGen5DepthSample(
 				        fmt, tile, static_cast<uint32_t>(r.Type()), static_cast<uint32_t>(r.Depth()),
