@@ -206,17 +206,35 @@ PipelineCacheStoreSaveResult PipelineCacheStoreSave(VkDevice device, VkPipelineC
 
 	std::vector<uint8_t> data;
 	{
-		// Only the driver read excludes pipeline creation; hashing and the file write run unlocked.
-		std::unique_lock cache_access(PipelineCacheAccess());
-		size_t           size   = 0;
-		auto             result = vkGetPipelineCacheData(device, cache, &size, nullptr);
-		if (result != VK_SUCCESS || size < sizeof(PipelineCacheHeaderV1) || size > PipelineCacheStoreMaxBytes())
+		// VkPipelineCache is internally synchronized by the Vulkan driver for
+		// vkGetPipelineCacheData and vkCreate*Pipelines; taking a shared lock
+		// prevents writer-preference starvation of the command thread behind
+		// long background precompile workers. Retry if a concurrent compile
+		// grows the cache between the size query and the copy.
+		std::shared_lock cache_access(PipelineCacheAccess());
+		bool             fetched = false;
+		for (int attempt = 0; attempt < 4; ++attempt)
 		{
-			return PipelineCacheStoreSaveResult::Failed;
+			size_t size   = 0;
+			auto   result = vkGetPipelineCacheData(device, cache, &size, nullptr);
+			if (result != VK_SUCCESS || size < sizeof(PipelineCacheHeaderV1) || size > PipelineCacheStoreMaxBytes())
+			{
+				return PipelineCacheStoreSaveResult::Failed;
+			}
+			data.resize(size);
+			result = vkGetPipelineCacheData(device, cache, &size, data.data());
+			if (result == VK_SUCCESS && size >= sizeof(PipelineCacheHeaderV1))
+			{
+				data.resize(size);
+				fetched = true;
+				break;
+			}
+			if (result != VK_INCOMPLETE)
+			{
+				return PipelineCacheStoreSaveResult::Failed;
+			}
 		}
-		data.resize(size);
-		result = vkGetPipelineCacheData(device, cache, &size, data.data());
-		if (result != VK_SUCCESS || size != data.size())
+		if (!fetched)
 		{
 			return PipelineCacheStoreSaveResult::Failed;
 		}
