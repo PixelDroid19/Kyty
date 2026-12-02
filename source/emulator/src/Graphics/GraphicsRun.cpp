@@ -3302,16 +3302,22 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 			// so host GPU schedulers (e.g. 640 ms preemption timeout) can preempt between
 			// submissions without stalling the command processor on a CPU fence wait.
 			bool split_submission = false;
+			bool drain_submission = false;
 			{
 				Core::LockGuard lock(m_mutex);
 				split_submission = indirect_args_address != 0u || m_recorded_dispatch_groups >= 256u || m_recorded_dispatches >= 8u;
+				drain_submission = m_recorded_dispatch_groups >= 1024u;
 			}
 			if (split_submission)
 			{
 				SubmissionId latest_completed;
 				{
 					Core::LockGuard lock(m_mutex);
-					(void)SubmitCurrentLocked(&latest_completed);
+					const SubmissionId submitted_id = SubmitCurrentLocked(&latest_completed);
+					if (drain_submission)
+					{
+						CompleteSubmittedThroughLocked(submitted_id, &latest_completed);
+					}
 				}
 				PublishCompletedSubmissions();
 				return true;
