@@ -1511,7 +1511,7 @@ void PipelineCache::SaveDriverCacheIfDue(bool force)
 {
 	if (m_driver_cache_checkpoint.valid())
 	{
-		if (m_driver_cache_checkpoint.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+		if (!force && m_driver_cache_checkpoint.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
 		{
 			return;
 		}
@@ -1551,19 +1551,27 @@ void PipelineCache::SaveDriverCacheIfDue(bool force)
 	// Pipelines added while the checkpoint runs mark the cache dirty again.
 	m_driver_cache_dirty = false;
 
+	auto run_checkpoint = [device = ctx->device, cache = ctx->pipeline_cache, properties, remaining_budget]()
+	{
+		DriverCacheCheckpoint checkpoint;
+		const auto            start = DebugStatsClock::now();
+		checkpoint.result =
+		    PipelineCacheStoreSave(device, cache, properties, remaining_budget, &checkpoint.attempted_size);
+		checkpoint.elapsed_ns = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(DebugStatsClock::now() - start).count());
+		return checkpoint;
+	};
+	if (force)
+	{
+		// Persist expensive (>=2s) compilations immediately before the next compile
+		// acquires PipelineCacheAccess() shared and starves an async checkpoint.
+		FinishDriverCacheCheckpoint(run_checkpoint());
+		return;
+	}
+
 	// Serializing and writing a large blob takes hundreds of milliseconds on a slow volume, so it
 	// never runs on the thread that missed.
-	m_driver_cache_checkpoint = std::async(std::launch::async,
-	                                       [device = ctx->device, cache = ctx->pipeline_cache, properties, remaining_budget]()
-	                                       {
-		                                       DriverCacheCheckpoint checkpoint;
-		                                       const auto            start = DebugStatsClock::now();
-		                                       checkpoint.result =
-		                                           PipelineCacheStoreSave(device, cache, properties, remaining_budget, &checkpoint.attempted_size);
-		                                       checkpoint.elapsed_ns = static_cast<uint64_t>(
-		                                           std::chrono::duration_cast<std::chrono::nanoseconds>(DebugStatsClock::now() - start).count());
-		                                       return checkpoint;
-	                                       });
+	m_driver_cache_checkpoint = std::async(std::launch::async, std::move(run_checkpoint));
 }
 
 void PipelineCache::FinishDriverCacheCheckpoint(const DriverCacheCheckpoint& checkpoint)
