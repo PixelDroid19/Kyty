@@ -296,9 +296,9 @@ KYTY_SHADER_PARSER(shader_parse_vop1)
 		default: KYTY_UNKNOWN_OP();
 	}
 
-	// DPP VOP1 is represented only where the emitter routes the source through
-	// the generic operand load. Other VOP1 operations need their own modifiers.
-	EXIT_NOT_IMPLEMENTED(dpp && inst.type != ShaderInstructionType::VMovB32 && inst.type != ShaderInstructionType::VCvtU32F32);
+	// VOP1 emitters load src[0] through operand_load_*, which applies DPP
+	// lane permutation and rejects unmodeled DPP modifiers.
+	EXIT_NOT_IMPLEMENTED(dpp && (inst.type == ShaderInstructionType::VNop || inst.type == ShaderInstructionType::VReadfirstlaneB32));
 
 	dst->GetInstructions().Add(inst);
 
