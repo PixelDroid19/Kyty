@@ -2316,7 +2316,7 @@ bool TileTryGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, ui
 		}
 		return true;
 	}
-	if (tile == 0x18u && levels > 1u && (format == 7u || format == 22u))
+	if (tile == 0x18u && levels > 1u && (format == 7u || format == 20u || format == 22u))
 	{
 		Gen5TextureMipLayout mip_layout {};
 		if (!Gen5GetDepth64KBTextureMipLayout(format, width, height, pitch, levels, &mip_layout))
@@ -2401,7 +2401,7 @@ bool TileTryGetTextureSize2(uint32_t format, uint32_t width, uint32_t height, ui
 			// Tile 24 also carries the 8-bit stencil plane of a depth-stencil
 			// surface (the guest samples it as an 8-bit unsigned format). Its
 			// 64 KiB block grid uses the same sizing math as the depth formats.
-			if (tile == 0x18u && format != 5u && format != 7u && format != 22u)
+			if (tile == 0x18u && format != 5u && format != 7u && format != 20u && format != 22u)
 			{
 				return false;
 			}
