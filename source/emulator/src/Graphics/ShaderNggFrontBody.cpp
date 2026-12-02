@@ -898,7 +898,10 @@ bool Body::MatchWaterfallLoop(uint32_t header, uint32_t back, WaterfallLoop* out
 	{
 		return false;
 	}
-	if ((h1.type != Type::VCmpEqU32 && h1.type != Type::VCmpEqI32) || h1.src_num < 2 || h1.vop_sdwa) { return false; }
+	const bool h1_sdwa_identity =
+	    !h1.vop_sdwa || (h1.src[0].swizzle == 6u && h1.src[1].swizzle == 6u && !h1.src[0].sdwa_sext && !h1.src[1].sdwa_sext &&
+	                     !h1.src[0].absolute && !h1.src[1].absolute && !h1.src[0].negate && !h1.src[1].negate);
+	if ((h1.type != Type::VCmpEqU32 && h1.type != Type::VCmpEqI32) || h1.src_num < 2 || !h1_sdwa_identity) { return false; }
 	unsigned mask_first = 0, mask_count = 0;
 	if (!ScalarRange(LaneMask(h1.dst), &mask_first, &mask_count) || mask_count != mask_words) { return false; }
 	const auto is_s_idx = [&](const ShaderOperand& op) {
