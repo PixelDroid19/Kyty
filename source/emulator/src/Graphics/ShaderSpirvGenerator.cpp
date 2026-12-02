@@ -3380,7 +3380,8 @@ void Spirv::WriteInstructions()
 			continue;
 		}
 
-		String8 dst = MaterializeAssembledDescriptors(inst);
+		String8 restore_assembled;
+		String8 dst = MaterializeAssembledDescriptors(inst, &restore_assembled);
 		if (m_bind != nullptr && m_bind->bindless_heap.used)
 		{
 			dst += SpirvBindlessMaterializeLoad(inst, static_cast<uint32_t>(index), this);
@@ -3470,6 +3471,7 @@ void Spirv::WriteInstructions()
 			dst = GuardImageDestinationStores(dst, inst, static_cast<uint32_t>(index));
 		}
 		dst = GuardVectorLoadDestinations(dst, inst, static_cast<uint32_t>(index));
+		dst += restore_assembled;
 		if (UsesSplitComputeWave())
 		{
 			dst = SplitWaveDsOrder(static_cast<uint32_t>(index), dst);

@@ -298,7 +298,7 @@ public:
 	[[nodiscard]] String8 EmitMetadataLoad(int row, int field, const String8& id) const;
 	// Writes the metadata of each assembled V# the instruction consumes into its
 	// descriptor SGPRs (see ShaderAssembledDescriptor).
-	[[nodiscard]] String8 MaterializeAssembledDescriptors(const ShaderInstruction& inst) const;
+	[[nodiscard]] String8 MaterializeAssembledDescriptors(const ShaderInstruction& inst, String8* restore = nullptr) const;
 	// Keeps the record index of each heap read and writes the metadata of the
 	// texture its record binds into its T# SGPRs (see ShaderHeapTexture).
 	[[nodiscard]] String8 MaterializeHeapTextures(const ShaderInstruction& inst) const;

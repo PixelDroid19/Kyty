@@ -6132,7 +6132,12 @@ String8 Spirv::MaterializeHeapTextures(const ShaderInstruction& inst) const
 	return source;
 }
 
-String8 Spirv::MaterializeAssembledDescriptors(const ShaderInstruction& inst) const
+static bool OperandWritesSgpr(const ShaderOperand& operand, int reg)
+{
+	return operand.type == ShaderOperandType::Sgpr && reg >= operand.register_id && reg < operand.register_id + operand.size;
+}
+
+String8 Spirv::MaterializeAssembledDescriptors(const ShaderInstruction& inst, String8* restore) const
 {
 	String8 source;
 	if (m_bind == nullptr)
@@ -6147,12 +6152,21 @@ String8 Spirv::MaterializeAssembledDescriptors(const ShaderInstruction& inst) co
 		}
 		for (int field = 0; field < 4; ++field)
 		{
+			const int     reg = record.register_id + field;
 			ShaderOperand word;
 			word.type        = ShaderOperandType::Sgpr;
-			word.register_id = record.register_id + field;
+			word.register_id = reg;
 			word.size        = 1;
 			const auto variable = operand_variable_to_str(word);
 			const auto id       = String8::FromPrintf("assembled_vsharp_%u_%d", inst.pc, field);
+			// Preserve the guest V# words across the consumer so a later spill or
+			// guest-address read sees the original descriptor instead of our slot.
+			if (restore != nullptr && !OperandWritesSgpr(inst.dst, reg) && !OperandWritesSgpr(inst.dst2, reg))
+			{
+				const auto saved = String8::FromPrintf("assembled_vsharp_saved_%u_%d", inst.pc, field);
+				source += String8::FromPrintf("%%%s = OpLoad %%uint %%%s\n", saved.c_str(), variable.value.c_str());
+				*restore += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), saved.c_str());
+			}
 			source += EmitMetadataLoad(record.resource_index, field, id);
 			source += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), id.c_str());
 		}
@@ -6169,6 +6183,14 @@ String8 Spirv::MaterializeAssembledDescriptors(const ShaderInstruction& inst) co
 		{
 			const auto variable = operand_variable_to_str(inst.src[2], field);
 			const auto id       = String8::FromPrintf("constant_ssharp_%u_%d", inst.pc, field);
+			if (restore != nullptr && inst.src[2].type == ShaderOperandType::Sgpr &&
+			    !OperandWritesSgpr(inst.dst, inst.src[2].register_id + field) &&
+			    !OperandWritesSgpr(inst.dst2, inst.src[2].register_id + field))
+			{
+				const auto saved = String8::FromPrintf("constant_ssharp_saved_%u_%d", inst.pc, field);
+				source += String8::FromPrintf("%%%s = OpLoad %%uint %%%s\n", saved.c_str(), variable.value.c_str());
+				*restore += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), saved.c_str());
+			}
 			source += EmitMetadataLoad(row, field, id);
 			source += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), id.c_str());
 		}
