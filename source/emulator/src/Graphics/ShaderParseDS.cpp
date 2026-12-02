@@ -418,6 +418,21 @@ KYTY_SHADER_PARSER(shader_parse_ds)
 		case 0x8D: KYTY_NI("ds_write_src2_b32"); break;
 		case 0x92: KYTY_NI("ds_min_src2_f32"); break;
 		case 0x93: KYTY_NI("ds_max_src2_f32"); break;
+		case 0xA1:
+			if (!next_gen) { KYTY_UNKNOWN_OP(); }
+			DecodeDsWrite(&inst, addr, data0, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsWriteB16D16Hi;
+			break;
+		case 0xA6:
+			if (!next_gen) { KYTY_UNKNOWN_OP(); }
+			DecodeDsRead(&inst, vdst, addr, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsReadU16D16;
+			break;
+		case 0xA7:
+			if (!next_gen) { KYTY_UNKNOWN_OP(); }
+			DecodeDsRead(&inst, vdst, addr, DsSingleOffset(offset0, offset1), 1);
+			inst.type = ShaderInstructionType::DsReadU16D16Hi;
+			break;
 		case 0xB3:
 		{
 			// ds_bpermute_b32: the backward lane permute. Each lane gathers the

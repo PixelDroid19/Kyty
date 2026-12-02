@@ -4377,9 +4377,11 @@ void Spirv::FindConstants()
 		// 8/16-bit DS reads/writes: field masks and the LDS atomic semantics (small values are always declared).
 		if (inst.type == ShaderInstructionType::DsReadI8 || inst.type == ShaderInstructionType::DsReadU8 ||
 		    inst.type == ShaderInstructionType::DsReadI16 || inst.type == ShaderInstructionType::DsReadU16 ||
-		    inst.type == ShaderInstructionType::DsWriteB8 || inst.type == ShaderInstructionType::DsWriteB16)
+		    inst.type == ShaderInstructionType::DsReadU16D16 || inst.type == ShaderInstructionType::DsReadU16D16Hi ||
+		    inst.type == ShaderInstructionType::DsWriteB8 || inst.type == ShaderInstructionType::DsWriteB16 ||
+		    inst.type == ShaderInstructionType::DsWriteB16D16Hi)
 		{
-			for (uint32_t value: {0xffu, 0xffffu, 0x108u})
+			for (uint32_t value: {16u, 0xffu, 0xffffu, 0xffff0000u, 0x108u})
 			{
 				AddConstantUint(value);
 			}

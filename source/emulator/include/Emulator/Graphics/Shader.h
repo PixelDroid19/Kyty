@@ -115,6 +115,8 @@ enum class ShaderInstructionType : uint32_t
 	DsReadU8,
 	DsReadI16,
 	DsReadU16,
+	DsReadU16D16,
+	DsReadU16D16Hi,
 	DsBpermuteB32,
 	// ds_swizzle_b32: a lane permute fixed by the offset; it does not access LDS.
 	DsSwizzleB32,
@@ -123,6 +125,7 @@ enum class ShaderInstructionType : uint32_t
 	DsWriteB32,
 	DsWriteB8,
 	DsWriteB16,
+	DsWriteB16D16Hi,
 	// ds_write2[st64]_b32: two dwords at ADDR + OFFSET0 * 4 and ADDR + OFFSET1 * 4 (times 64 for st64).
 	DsWrite2B32,
 	DsWrite2St64B32,

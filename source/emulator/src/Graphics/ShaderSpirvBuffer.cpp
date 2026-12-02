@@ -4405,10 +4405,41 @@ KYTY_RECOMPILER_FUNC(Recompile_DsReadNarrow_VdstVaddrOffset)
 	}
 	const uint32_t bits        = DsNarrowBits(inst.type);
 	const bool     sign_extend = inst.type == ShaderInstructionType::DsReadI8 || inst.type == ShaderInstructionType::DsReadI16;
+	const bool     d16_lo      = inst.type == ShaderInstructionType::DsReadU16D16;
+	const bool     d16_hi      = inst.type == ShaderInstructionType::DsReadU16D16Hi;
 	const auto     address     = operand_variable_to_str(inst.src[0]);
 	const auto     dst         = operand_variable_to_str(inst.dst);
 	const auto     index_str   = String8::FromPrintf("%u", index);
-	const auto     read        = String8(R"(
+	String8        store_expr;
+	if (d16_lo)
+	{
+		store_expr = String8(R"(%lds_prev_f_<tag> = OpLoad %float %<dst>
+%lds_prev_u_<tag> = OpBitcast %uint %lds_prev_f_<tag>
+%lds_prev_hi_<tag> = OpBitwiseAnd %uint %lds_prev_u_<tag> %<hi_mask>
+%lds_merged_<tag> = OpBitwiseOr %uint %lds_prev_hi_<tag> %lds_result_<tag>
+%lds_data_f_<tag> = OpBitcast %float %lds_merged_<tag>
+               OpStore %<dst> %lds_data_f_<tag>
+)")
+		                 .ReplaceStr("<hi_mask>", spirv->GetConstantUint(0xffff0000u));
+	} else if (d16_hi)
+	{
+		store_expr = String8(R"(%lds_prev_f_<tag> = OpLoad %float %<dst>
+%lds_prev_u_<tag> = OpBitcast %uint %lds_prev_f_<tag>
+%lds_prev_lo_<tag> = OpBitwiseAnd %uint %lds_prev_u_<tag> %<lo_mask>
+%lds_shifted_<tag> = OpShiftLeftLogical %uint %lds_result_<tag> %<c16>
+%lds_merged_<tag> = OpBitwiseOr %uint %lds_prev_lo_<tag> %lds_shifted_<tag>
+%lds_data_f_<tag> = OpBitcast %float %lds_merged_<tag>
+               OpStore %<dst> %lds_data_f_<tag>
+)")
+		                 .ReplaceStr("<lo_mask>", spirv->GetConstantUint(0xffffu))
+		                 .ReplaceStr("<c16>", spirv->GetConstantUint(16u));
+	} else
+	{
+		store_expr = R"(%lds_data_f_<tag> = OpBitcast %float %lds_result_<tag>
+               OpStore %<dst> %lds_data_f_<tag>
+)";
+	}
+	const auto read = (String8(R"(
                OpSelectionMerge %lds_read_merge_<tag> None
                OpBranchConditional %lds_valid_<tag> %lds_read_then_<tag> %lds_read_else_<tag>
 %lds_read_then_<tag> = OpLabel
@@ -4422,13 +4453,11 @@ KYTY_RECOMPILER_FUNC(Recompile_DsReadNarrow_VdstVaddrOffset)
                OpBranch %lds_read_merge_<tag>
 %lds_read_merge_<tag> = OpLabel
 %lds_result_<tag> = OpPhi %uint %lds_field_<tag> %lds_read_then_<tag> %uint_0 %lds_read_else_<tag>
-%lds_data_f_<tag> = OpBitcast %float %lds_result_<tag>
-               OpStore %<dst> %lds_data_f_<tag>
-)")
-	                               .ReplaceStr("<extract>", sign_extend ? "OpBitFieldSExtract" : "OpBitFieldUExtract")
-	                               .ReplaceStr("<bits>", spirv->GetConstantUint(bits))
-	                               .ReplaceStr("<dst>", dst.value)
-	                               .ReplaceStr("<tag>", index_str);
+)") + store_expr)
+	                      .ReplaceStr("<extract>", sign_extend ? "OpBitFieldSExtract" : "OpBitFieldUExtract")
+	                      .ReplaceStr("<bits>", spirv->GetConstantUint(bits))
+	                      .ReplaceStr("<dst>", dst.value)
+	                      .ReplaceStr("<tag>", index_str);
 	const auto body = LdsAddressSnapshot(address.value, index_str) +
 	                  EmitLdsAddressCheck(spirv, "lds_addr_u_" + index_str, inst.ds_offset, 1, index_str, bits / 8u - 1u) + read;
 	*dst_source += GateLdsByExec(body, index_str);
@@ -4448,9 +4477,15 @@ KYTY_RECOMPILER_FUNC(Recompile_DsWriteNarrow_VaddrVdataOffset)
 		return false;
 	}
 	const uint32_t bits      = DsNarrowBits(inst.type);
+	const bool     d16_hi    = inst.type == ShaderInstructionType::DsWriteB16D16Hi;
 	const auto     address   = operand_variable_to_str(inst.src[0]);
 	const auto     data      = operand_variable_to_str(inst.src[1]);
 	const auto     index_str = String8::FromPrintf("%u", index);
+	const String8  data_expr = d16_hi
+	                               ? String8("%lds_data_raw_<tag> = OpBitcast %uint %lds_data_f_<tag>\n"
+	                                         "%lds_data_u_<tag> = OpShiftRightLogical %uint %lds_data_raw_<tag> %<c16>")
+	                                     .ReplaceStr("<c16>", spirv->GetConstantUint(16u))
+	                               : String8("%lds_data_u_<tag> = OpBitcast %uint %lds_data_f_<tag>");
 	const auto     write     = String8(R"(
 %lds_ptr_<tag> = OpAccessChain %_ptr_Workgroup_uint %lds %lds_index_<tag>
 %lds_byte_<tag> = OpBitwiseAnd %uint %lds_byte_addr_<tag> %uint_3
@@ -4458,7 +4493,7 @@ KYTY_RECOMPILER_FUNC(Recompile_DsWriteNarrow_VaddrVdataOffset)
 %lds_mask_<tag> = OpShiftLeftLogical %uint %<field_mask> %lds_shift_<tag>
 %lds_keep_<tag> = OpNot %uint %lds_mask_<tag>
 %lds_data_f_<tag> = OpLoad %float %<data>
-%lds_data_u_<tag> = OpBitcast %uint %lds_data_f_<tag>
+<data_expr>
 %lds_data_s_<tag> = OpShiftLeftLogical %uint %lds_data_u_<tag> %lds_shift_<tag>
 %lds_data_m_<tag> = OpBitwiseAnd %uint %lds_data_s_<tag> %lds_mask_<tag>
                OpBranch %lds_pre_<tag>
@@ -4479,6 +4514,7 @@ KYTY_RECOMPILER_FUNC(Recompile_DsWriteNarrow_VaddrVdataOffset)
                OpBranchConditional %lds_done_<tag> %lds_exit_<tag> %lds_loop_<tag>
 %lds_exit_<tag> = OpLabel
 )")
+	                             .ReplaceStr("<data_expr>", data_expr)
 	                             .ReplaceStr("<field_mask>", spirv->GetConstantUint(bits == 8u ? 0xffu : 0xffffu))
 	                             .ReplaceStr("<scope>", spirv->GetConstantUint(2u))
 	                             .ReplaceStr("<semantics>", spirv->GetConstantUint(0x108u))

@@ -189,8 +189,11 @@ bool ShaderLdsMemoryInstructionSupported(const ShaderInstruction& instruction)
 		case ShaderInstructionType::DsReadU8: opcode = 0x3au; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
 		case ShaderInstructionType::DsReadI16: opcode = 0x3bu; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
 		case ShaderInstructionType::DsReadU16: opcode = 0x3cu; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
+		case ShaderInstructionType::DsReadU16D16: opcode = 0xa6u; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
+		case ShaderInstructionType::DsReadU16D16Hi: opcode = 0xa7u; sources = 1; result = true; format = ShaderInstructionFormat::VdstVaddrOffset; break;
 		case ShaderInstructionType::DsWriteB8: opcode = 0x1eu; break;
 		case ShaderInstructionType::DsWriteB16: opcode = 0x1fu; break;
+		case ShaderInstructionType::DsWriteB16D16Hi: opcode = 0xa1u; break;
 		case ShaderInstructionType::DsRead2B32:
 		case ShaderInstructionType::DsRead2St64B32:
 			opcode = instruction.type == ShaderInstructionType::DsRead2B32 ? 0x37u : 0x38u;
