@@ -5765,8 +5765,15 @@ void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderReg
 		                                : 0u;
 		const auto user_sgpr_num =
 		    ShaderResolveGen5UserSgprCount(regs->cs_regs.user_sgpr, regs->cs_user_sgpr.count, data.user_data->eud_size_dw);
-		ShaderParseUsage2(data.user_data, &usage, &info->bind, regs->cs_user_sgpr, static_cast<int>(user_sgpr_num), &code, 0, false,
-		                  nullptr, program->scalar_flow.get(), nullptr, memo);
+		{
+			std::optional<Kernel::TimePort::GuestClockHold> usage_clock_hold;
+			if (code.GetInstructions().Size() >= 512u)
+			{
+				usage_clock_hold.emplace();
+			}
+			ShaderParseUsage2(data.user_data, &usage, &info->bind, regs->cs_user_sgpr, static_cast<int>(user_sgpr_num), &code, 0, false,
+			                  nullptr, program->scalar_flow.get(), nullptr, memo);
+		}
 		if (info->wave_layout.strategy == ShaderComputeWaveStrategy::Native && info->wave_layout.guest_wave_size == 32u)
 		{
 			info->native_wave_sensitive  = program->uses_native_wave_state;
