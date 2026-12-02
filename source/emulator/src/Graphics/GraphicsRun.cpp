@@ -3316,7 +3316,12 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 					const SubmissionId submitted_id = SubmitCurrentLocked(&latest_completed);
 					if (drain_submission)
 					{
-						CompleteSubmittedThroughLocked(submitted_id, &latest_completed);
+						uint32_t slot = 0;
+						if (m_submission_slots.FindSlot(submitted_id, &slot) == GpuSubmissionResult::Success &&
+						    m_buffer[slot]->IsExecute())
+						{
+							CompleteSubmittedThroughLocked(submitted_id, &latest_completed);
+						}
 					}
 				}
 				PublishCompletedSubmissions();
