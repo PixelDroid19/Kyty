@@ -515,6 +515,14 @@ private:
 	bool CloseLoop(uint32_t header, bool* again);
 	void RestartLoop(uint32_t header);
 	void ExitLoops(uint32_t join);
+	struct WaterfallLoop
+	{
+		uint32_t header     = 0;
+		uint32_t back       = 0;
+		unsigned index_vgpr = 0;
+	};
+	[[nodiscard]] bool MatchWaterfallLoop(uint32_t header, uint32_t back, WaterfallLoop* out) const;
+	bool ProveWaterfallLoop(const WaterfallLoop& wf);
 	[[nodiscard]] const MaxReduction* ReductionAt(uint32_t index) const;
 	bool MaxReductionPart(const ShaderInstruction& inst, const MaxReduction& unit, bool* done);
 	bool MaxReductionAtomic(const ShaderInstruction& inst);
@@ -548,10 +556,11 @@ private:
 		// Spill slot taints when the pass began: a write late in the body reaches reads early in the next iteration.
 		std::map<std::pair<int, int>, uint8_t> spills;
 	};
-	std::map<uint32_t, uint32_t> m_back_edges; // header index -> back-edge index
-	std::map<uint32_t, uint32_t> m_loop_ends;  // back-edge index -> header index
-	std::set<uint32_t>           m_scc_back_edges; // back-edge indices that branch on SCC
-	std::map<uint32_t, Loop>     m_loops;
+	std::map<uint32_t, uint32_t>      m_back_edges; // header index -> back-edge index
+	std::map<uint32_t, uint32_t>      m_loop_ends;  // back-edge index -> header index
+	std::set<uint32_t>                m_scc_back_edges; // back-edge indices that branch on SCC
+	std::map<uint32_t, Loop>          m_loops;
+	std::map<uint32_t, WaterfallLoop> m_waterfalls; // header index -> waterfall loop
 	std::map<uint32_t, ExecShape> m_pending_shape;
 	std::set<uint32_t>          m_uniform_targets; // joins also reached by an edge every lane takes
 	ExecPartition               m_partition;
@@ -818,6 +827,15 @@ bool Body::FindLoops()
 		branches.emplace_back(index, found->second);
 		if (target > static_cast<int64_t>(inst.pc)) { continue; }
 		const bool scc = inst.type == Type::SCbranchScc0 || inst.type == Type::SCbranchScc1;
+		if (inst.type == Type::SCbranchExecnz)
+		{
+			WaterfallLoop wf {};
+			if (MatchWaterfallLoop(found->second, index, &wf))
+			{
+				if (!m_waterfalls.emplace(found->second, wf).second) { return Fail(inst, "loop with several back edges"); }
+				continue;
+			}
+		}
 		if (inst.type != Type::SBranch && !scc) { return Fail(inst, "only unconditional and SCC back edges are supported"); }
 		if (!m_back_edges.emplace(found->second, index).second) { return Fail(inst, "loop with several back edges"); }
 		m_loop_ends[index] = found->second;
@@ -841,6 +859,196 @@ bool Body::FindLoops()
 			if (to > header && to <= back && (from < header || from > back)) { return Fail(instructions.At(from), "branch enters a loop below its header"); }
 		}
 	}
+	for (const auto& [wf_header, wf]: m_waterfalls)
+	{
+		for (const auto& [from, to]: branches)
+		{
+			if (to > wf_header && to <= wf.back && (from < wf_header || from > wf.back))
+			{
+				return Fail(instructions.At(from), "branch enters a waterfall loop below its header");
+			}
+		}
+	}
+	return true;
+}
+
+// Matches a width-neutral LLVM resource-waterfall loop:
+//   v_readfirstlane_b32 s_idx, v_idx
+//   v_cmp_eq_{u32,i32} mask, s_idx, v_idx
+//   s_and_saveexec_{b64,b32} saved, mask
+//   <lane-local body: scalar loads/ALU deriving a descriptor from s_idx + image/vector reads>
+//   s_andn2_{b64,b32} exec, saved, mask  (or s_xor_{b64,b32} exec, saved, exec)
+//   s_cbranch_execnz header
+bool Body::MatchWaterfallLoop(uint32_t header, uint32_t back, WaterfallLoop* out) const
+{
+	const auto& instructions = m_code->GetInstructions();
+	if (back < header + 4u || back >= instructions.Size()) { return false; }
+	const bool     wave32     = m_guest_wave_size == 32u;
+	const unsigned mask_words = wave32 ? 1u : 2u;
+
+	const auto& h0 = instructions.At(header);
+	const auto& h1 = instructions.At(header + 1u);
+	const auto& h2 = instructions.At(header + 2u);
+	const auto& b1 = instructions.At(back - 1u);
+	const auto& b0 = instructions.At(back);
+
+	unsigned idx_v = 0, idx_vc = 0, s_first = 0, s_count = 0;
+	if (h0.type != Type::VReadfirstlaneB32 || h0.src_num != 1 || !VgprRange(h0.src[0], &idx_v, &idx_vc) || idx_vc != 1u ||
+	    !ScalarRange(h0.dst, &s_first, &s_count) || s_count != 1u)
+	{
+		return false;
+	}
+	if ((h1.type != Type::VCmpEqU32 && h1.type != Type::VCmpEqI32) || h1.src_num != 2 || h1.vop_sdwa) { return false; }
+	unsigned mask_first = 0, mask_count = 0;
+	if (!ScalarRange(LaneMask(h1.dst), &mask_first, &mask_count) || mask_count != mask_words) { return false; }
+	const auto is_s_idx = [&](const ShaderOperand& op) {
+		unsigned f = 0, c = 0;
+		return ScalarRange(op, &f, &c) && f == s_first && c == 1u;
+	};
+	const auto is_v_idx = [&](const ShaderOperand& op) {
+		unsigned f = 0, c = 0;
+		return VgprRange(op, &f, &c) && f == idx_v && c == 1u;
+	};
+	if (!((is_s_idx(h1.src[0]) && is_v_idx(h1.src[1])) || (is_v_idx(h1.src[0]) && is_s_idx(h1.src[1])))) { return false; }
+
+	const Type saveexec_op = wave32 ? Type::SAndSaveexecB32 : Type::SAndSaveexecB64;
+	unsigned   a_first = 0, a_count = 0, saved_first = 0, saved_count = 0;
+	if (h2.type != saveexec_op || h2.src_num != 1 || !ScalarRange(LaneMask(h2.src[0]), &a_first, &a_count) || a_first != mask_first ||
+	    a_count != mask_count || !ScalarRange(LaneMask(h2.dst), &saved_first, &saved_count) || saved_count != mask_words)
+	{
+		return false;
+	}
+
+	const bool exec_dst = b1.dst.type == Operand::ExecLo && b1.dst.size == static_cast<int>(mask_words);
+	const bool is_andn2 = b1.type == (wave32 ? Type::SAndn2B32 : Type::SAndn2B64);
+	const bool is_xor   = b1.type == (wave32 ? Type::SXorB32 : Type::SXorB64);
+	if (!exec_dst || b1.src_num != 2 || (!is_andn2 && !is_xor)) { return false; }
+	unsigned s0f = 0, s0c = 0, s1f = 0, s1c = 0;
+	const bool s0_saved = ScalarRange(LaneMask(b1.src[0]), &s0f, &s0c) && s0f == saved_first && s0c == saved_count;
+	const bool s1_mask  = ScalarRange(LaneMask(b1.src[1]), &s1f, &s1c) && s1f == mask_first && s1c == mask_count;
+	const bool s0_exec  = b1.src[0].type == Operand::ExecLo && b1.src[0].size == static_cast<int>(mask_words);
+	const bool s1_exec  = b1.src[1].type == Operand::ExecLo && b1.src[1].size == static_cast<int>(mask_words);
+	const bool s1_saved = ScalarRange(LaneMask(b1.src[1]), &s1f, &s1c) && s1f == saved_first && s1c == saved_count;
+	const bool update_ok = (is_andn2 && s0_saved && s1_mask) || (is_xor && ((s0_saved && s1_exec) || (s0_exec && s1_saved)));
+	if (!update_ok || b0.type != Type::SCbranchExecnz) { return false; }
+
+	const auto overlaps = [](unsigned a_f, unsigned a_c, unsigned b_f, unsigned b_c) {
+		return a_f < b_f + b_c && b_f < a_f + a_c;
+	};
+	for (uint32_t i = header + 3u; i < back - 1u; ++i)
+	{
+		const auto& ci = instructions.At(i);
+		if (ci.type == Type::SBranch || StartsWith(ci.type, "SCbranch") || ci.type == Type::SEndpgm || ci.type == Type::Exp ||
+		    ci.type == Type::SBarrier || ci.type == Type::VReadfirstlaneB32 || ci.type == Type::VReadlaneB32 ||
+		    ci.type == Type::VWritelaneB32 || ShaderInstructionTypeChangesExec(ci.type))
+		{
+			return false;
+		}
+		unsigned df = 0, dc = 0;
+		if (ScalarRange(ci.dst, &df, &dc) &&
+		    (overlaps(df, dc, saved_first, saved_count) || overlaps(df, dc, mask_first, mask_count)))
+		{
+			return false;
+		}
+		if (VgprRange(ci.dst, &df, &dc) && overlaps(df, dc, idx_v, 1u)) { return false; }
+	}
+	out->header     = header;
+	out->back       = back;
+	out->index_vgpr = idx_v;
+	return true;
+}
+
+bool Body::ProveWaterfallLoop(const WaterfallLoop& wf)
+{
+	const auto& instructions = m_code->GetInstructions();
+	const auto& header_inst  = instructions.At(wf.header);
+	if (m_shape.exec < 0) { return Fail(header_inst, "waterfall loop under untracked EXEC"); }
+	if (!VgprDefined(wf.index_vgpr)) { return Fail(header_inst, "waterfall loop index VGPR is undefined"); }
+
+	std::bitset<kWords> loop_scalars;
+	std::bitset<kVgprs> body_vgprs;
+	const auto mark_scalar_dst = [&](const ShaderOperand& op) {
+		unsigned f = 0, c = 0;
+		if (!ScalarRange(op, &f, &c)) { return; }
+		for (unsigned w = 0; w < c && f + w < kWords; ++w) { loop_scalars.set(f + w); }
+	};
+	mark_scalar_dst(instructions.At(wf.header).dst);
+	mark_scalar_dst(LaneMask(instructions.At(wf.header + 1u).dst));
+	mark_scalar_dst(LaneMask(instructions.At(wf.header + 2u).dst));
+
+	for (uint32_t i = wf.header + 3u; i < wf.back - 1u; ++i)
+	{
+		const auto& ci = instructions.At(i);
+		if (ci.type == Type::SWaitcnt || ci.type == Type::SInstPrefetch) { continue; }
+		for (int s = 0; s < ci.src_num; ++s)
+		{
+			const auto& src = ci.src[s];
+			if (IsConstant(src)) { continue; }
+			unsigned f = 0, c = 0;
+			if (ScalarRange(src, &f, &c))
+			{
+				for (unsigned w = 0; w < c && f + w < kWords; ++w)
+				{
+					if (!loop_scalars.test(f + w) && m_state.scalar[f + w] != kClean)
+					{
+						return Fail(ci, "waterfall loop reads launch-dependent scalar");
+					}
+				}
+			} else if (VgprRange(src, &f, &c))
+			{
+				for (unsigned w = 0; w < c && f + w < static_cast<unsigned>(kVgprs); ++w)
+				{
+					if (!VgprDefined(f + w) && !body_vgprs.test(f + w))
+					{
+						return Fail(ci, "waterfall loop reads undefined VGPR");
+					}
+				}
+			}
+		}
+		unsigned df = 0, dc = 0;
+		if (ScalarRange(ci.dst, &df, &dc))
+		{
+			for (unsigned w = 0; w < dc && df + w < kWords; ++w) { loop_scalars.set(df + w); }
+		} else if (VgprRange(ci.dst, &df, &dc))
+		{
+			for (unsigned w = 0; w < dc && df + w < static_cast<unsigned>(kVgprs); ++w) { body_vgprs.set(df + w); }
+		}
+		if (ci.dst2.type != Operand::Unknown)
+		{
+			if (ScalarRange(ci.dst2, &df, &dc))
+			{
+				for (unsigned w = 0; w < dc && df + w < kWords; ++w) { loop_scalars.set(df + w); }
+			} else if (VgprRange(ci.dst2, &df, &dc))
+			{
+				for (unsigned w = 0; w < dc && df + w < static_cast<unsigned>(kVgprs); ++w) { body_vgprs.set(df + w); }
+			}
+		}
+	}
+
+	for (unsigned v = 0; v < static_cast<unsigned>(kVgprs); ++v)
+	{
+		if (!body_vgprs.test(v)) { continue; }
+		DefineVgpr(v);
+		m_state.uniform.reset(v);
+		m_shape.uniform_under.erase(v);
+	}
+	for (unsigned w = 0; w < kWords; ++w)
+	{
+		if (!loop_scalars.test(w) || w == kExecLoWord || w == kExecLoWord + 1u) { continue; }
+		m_state.scalar[w] = kInfo;
+		m_state.uniform_mask.reset(w);
+		m_shape.scope.erase(w);
+		const unsigned pair_base = m_guest_wave_size == 32u ? w : (w > 0u ? w - 1u : w);
+		for (unsigned base: {w, pair_base})
+		{
+			m_shape.saved.erase(base);
+			m_shape.compare.erase(base);
+		}
+		m_shape.restored_compare.erase(w);
+		m_shape.restored_saved.erase(w);
+	}
+	m_state.scalar[kSccWord] = kMask;
+	m_shape.exec             = -1;
 	return true;
 }
 
@@ -1837,6 +2045,12 @@ ShaderNggFrontBodyProof Body::Run(const ShaderCode& code, uint32_t first_index, 
 			}
 			// The back edge holds: the joined header state covers it. A uniform SCC exit leaves with the back edge's state.
 			m_state.reachable = scc;
+			continue;
+		}
+		if (const auto wf = m_waterfalls.find(index); wf != m_waterfalls.end())
+		{
+			if (!ProveWaterfallLoop(wf->second)) { return m_result; }
+			index = wf->second.back;
 			continue;
 		}
 		if (!Step(inst))
