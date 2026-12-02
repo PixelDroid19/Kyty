@@ -80,6 +80,19 @@ static void StorageStoreComponentOrder(const ShaderCode& code, uint32_t instruct
 	}
 }
 
+static bool ShaderSampledTextureShapeFromMimgDim(uint8_t mimg_dimension, ShaderGen5SampledTextureShape* shape)
+{
+	switch (mimg_dimension)
+	{
+		case 0u:
+		case 1u: *shape = ShaderGen5SampledTextureShape::TwoDimensional; return true;
+		case 2u: *shape = ShaderGen5SampledTextureShape::ThreeDimensional; return true;
+		case 3u:
+		case 5u: *shape = ShaderGen5SampledTextureShape::TwoDimensionalArray; return true;
+		default: return false;
+	}
+}
+
 static ImageSampleLzPlan PlanImageSampleLz(const ShaderInstruction& inst, const ShaderBindResources& bind, int user_data_register_base)
 {
 	const int descriptor_index = ShaderFindImageSampledTextureDescriptor(inst, bind, user_data_register_base);
@@ -88,6 +101,20 @@ static ImageSampleLzPlan PlanImageSampleLz(const ShaderInstruction& inst, const 
 		const auto& descriptor = bind.textures2D.desc[descriptor_index];
 		const auto  shape      = ShaderResolvedSampledTextureShape(descriptor);
 		return {shape, shape == ShaderGen5SampledTextureShape::TwoDimensional ? 2u : 3u, inst.mimg_dimension == 3u};
+	}
+
+	ShaderGen5SampledTextureShape shape = ShaderGen5SampledTextureShape::TwoDimensional;
+	if (ShaderSampledTextureShapeFromMimgDim(inst.mimg_dimension, &shape))
+	{
+		const int sampled_num =
+		    shape == ShaderGen5SampledTextureShape::TwoDimensional
+		        ? bind.textures2D.textures2d_sampled_num
+		        : (shape == ShaderGen5SampledTextureShape::TwoDimensionalArray ? bind.textures2D.textures2d_array_sampled_num
+		                                                                       : bind.textures2D.textures3d_sampled_num);
+		if (sampled_num > 0)
+		{
+			return {shape, shape == ShaderGen5SampledTextureShape::TwoDimensional ? 2u : 3u, inst.mimg_dimension == 3u};
+		}
 	}
 
 	EXIT("image_sample_lz has no sampled descriptor: srsrc=s%d pc=0x%08" PRIx32 "\n", inst.src[1].register_id, inst.pc);
@@ -436,16 +463,7 @@ static bool EmitTypedImageSample(String8* dst_source, uint32_t index, const Shad
 	if (descriptor_index >= 0)
 	{
 		shape = ShaderResolvedSampledTextureShape(bind->textures2D.desc[descriptor_index]);
-	} else if (inst.mimg_dimension == 0u || inst.mimg_dimension == 1u)
-	{
-		shape = ShaderGen5SampledTextureShape::TwoDimensional;
-	} else if (inst.mimg_dimension == 3u || inst.mimg_dimension == 5u)
-	{
-		shape = ShaderGen5SampledTextureShape::TwoDimensionalArray;
-	} else if (inst.mimg_dimension == 2u)
-	{
-		shape = ShaderGen5SampledTextureShape::ThreeDimensional;
-	} else
+	} else if (!ShaderSampledTextureShapeFromMimgDim(inst.mimg_dimension, &shape))
 	{
 		return false;
 	}
@@ -2954,10 +2972,16 @@ KYTY_RECOMPILER_FUNC(Recompile_ImageSampleLz_Vdata4Vaddr3StSsDmaskF)
 	    bind_info->textures2D.textures2d_array_sampled_num > 0)
 	{
 		const int descriptor = ShaderFindImageSampledTextureDescriptor(inst, *bind_info, user_data_register_base);
-		if (Config::IsNextGen() &&
-		    VulkanGen5ImageNumericType(bind_info->textures2D.desc[descriptor].texture.Format()) != GuestImageNumericType::FloatingPoint)
+		if (Config::IsNextGen())
 		{
-			return false;
+			const bool non_float =
+			    descriptor >= 0
+			        ? VulkanGen5ImageNumericType(bind_info->textures2D.desc[descriptor].texture.Format()) != GuestImageNumericType::FloatingPoint
+			        : (UsesUnsignedIntegerImages(bind_info) || UsesMixedSampledImageNumericTypes(bind_info));
+			if (non_float)
+			{
+				return false;
+			}
 		}
 		ValidateImageSampleLzAddresses(inst, plan.coordinate_num);
 		const SpirvValue destinations[] = {operand_variable_to_str(inst.dst, 0), operand_variable_to_str(inst.dst, 1),
