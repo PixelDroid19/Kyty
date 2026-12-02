@@ -3946,7 +3946,7 @@ static bool HtileClearMatchesGuestDepth(uint64_t htile_addr, uint64_t depth_addr
 	const uint32_t z_format  = fmt == 22u ? 3u : 1u;
 	if (htile_addr == 0u || bytes == 0u || layer == 0u ||
 	    !TileGetDepthSize(width, height, 0, z_format, 0, true, true, true, &stencil, &htile, &depth) || htile.size == 0u ||
-	    !RangeIsMappedReadable(htile_addr, htile.size, out_hmap) || !RangeIsPhysical(depth_addr, layer))
+	    !RangeIsMappedReadable(htile_addr, htile.size, out_hmap) || !RangeIsMappedReadable(depth_addr, layer))
 	{
 		return false;
 	}
