@@ -3306,7 +3306,7 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 			{
 				Core::LockGuard lock(m_mutex);
 				split_submission = indirect_args_address != 0u || m_recorded_dispatch_groups >= 256u || m_recorded_dispatches >= 8u;
-				drain_submission = m_recorded_dispatch_groups >= 1024u;
+				drain_submission = indirect_args_address != 0u || m_recorded_dispatch_groups >= 512u;
 			}
 			if (split_submission)
 			{
