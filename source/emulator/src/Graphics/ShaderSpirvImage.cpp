@@ -432,13 +432,24 @@ static bool EmitTypedImageSample(String8* dst_source, uint32_t index, const Shad
 	const auto* vs_info = spirv->GetVsInputInfo();
 	const int   user_data_register_base = (vs_info != nullptr && vs_info->gs_prolog ? 8 : 0);
 	const int   descriptor_index = ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base);
-	if (descriptor_index < 0)
+	ShaderGen5SampledTextureShape shape = ShaderGen5SampledTextureShape::TwoDimensional;
+	if (descriptor_index >= 0)
+	{
+		shape = ShaderResolvedSampledTextureShape(bind->textures2D.desc[descriptor_index]);
+	} else if (inst.mimg_dimension == 0u || inst.mimg_dimension == 1u)
+	{
+		shape = ShaderGen5SampledTextureShape::TwoDimensional;
+	} else if (inst.mimg_dimension == 3u || inst.mimg_dimension == 5u)
+	{
+		shape = ShaderGen5SampledTextureShape::TwoDimensionalArray;
+	} else if (inst.mimg_dimension == 2u)
+	{
+		shape = ShaderGen5SampledTextureShape::ThreeDimensional;
+	} else
 	{
 		return false;
 	}
-	const auto& descriptor       = bind->textures2D.desc[descriptor_index];
-	const auto  shape            = ShaderResolvedSampledTextureShape(descriptor);
-	const bool  cube_coordinates = inst.mimg_dimension == 3u;
+	const bool cube_coordinates = inst.mimg_dimension == 3u;
 	const int   sampled_num =
 	    (shape == ShaderGen5SampledTextureShape::TwoDimensional
 	         ? bind->textures2D.textures2d_sampled_num
