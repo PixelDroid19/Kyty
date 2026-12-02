@@ -2078,7 +2078,7 @@ struct ShaderStorageResources
 {
 	// Guest programs are not limited to 16 V#s: a compute program reads 17 distinct buffers through nested tables.
 	// The host limits are checked against the device when the descriptor layout is planned.
-	static constexpr int BUFFERS_MAX = 32;
+	static constexpr int BUFFERS_MAX = 64;
 
 	ShaderBufferResource       buffers[BUFFERS_MAX];
 	ShaderStorageUsage         usages[BUFFERS_MAX]                  = {};
