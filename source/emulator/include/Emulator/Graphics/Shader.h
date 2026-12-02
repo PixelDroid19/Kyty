@@ -270,6 +270,7 @@ enum class ShaderInstructionType : uint32_t
 	SBrevB32,
 	// SOP1: each source bit fills two adjacent destination bits (SCC unchanged).
 	SBitreplicateB64B32,
+	SQuadmaskB32,
 	SQuadmaskB64,
 	SMulHiU32,
 	SMulI32,

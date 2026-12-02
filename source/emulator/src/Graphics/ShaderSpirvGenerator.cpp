@@ -3953,7 +3953,7 @@ void Spirv::FindConstants()
 		// Numeric MBCNT constructs a prefix even in metadata-free fixtures.
 		AddConstantUint(0xffffffffu);
 	}
-	if (m_code.HasAnyOf({ShaderInstructionType::SQuadmaskB64}))
+	if (m_code.HasAnyOf({ShaderInstructionType::SQuadmaskB32, ShaderInstructionType::SQuadmaskB64}))
 	{
 		for (uint32_t value: {0u, 1u, 2u, 3u, 6u, 8u, 12u, 0xffu, 0x11111111u, 0x03030303u, 0x000f000fu}) { AddConstantUint(value); }
 	}

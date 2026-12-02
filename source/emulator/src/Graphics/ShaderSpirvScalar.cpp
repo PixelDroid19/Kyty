@@ -558,6 +558,60 @@ OpStore %<dst_hi> %bfm_result_hi_<index>
 	return true;
 }
 
+// S_QUADMASK_B32: bit i of D is the OR of S0 bits 4i..4i+3, so the 32 lane bits
+// give 8 quad bits in bits [7:0] and bits [31:8] are zero; SCC = (D != 0).
+KYTY_RECOMPILER_FUNC(Recompile_S_Quadmask_B32_SVdstSVsrc0)
+{
+	const auto& inst      = code.GetInstructions().At(index);
+	const auto  index_str = String8::FromPrintf("%u", index);
+	const auto  dst       = operand_variable_to_str(inst.dst);
+	if (dst.type != SpirvType::Uint)
+	{
+		return false;
+	}
+	String8 load0;
+	if (!operand_load_uint(spirv, inst.src[0], "t0_<index>", index_str, &load0))
+	{
+		return false;
+	}
+	String8 text = R"(<load0>
+%qm0_a_<index> = OpShiftRightLogical %uint %t0_<index> <c1>
+%qm0_b_<index> = OpBitwiseOr %uint %t0_<index> %qm0_a_<index>
+%qm0_c_<index> = OpShiftRightLogical %uint %qm0_b_<index> <c2>
+%qm0_d_<index> = OpBitwiseOr %uint %qm0_b_<index> %qm0_c_<index>
+%qm0_e_<index> = OpBitwiseAnd %uint %qm0_d_<index> <c0x11111111>
+%qm0_f_<index> = OpShiftRightLogical %uint %qm0_e_<index> <c3>
+%qm0_g_<index> = OpBitwiseOr %uint %qm0_e_<index> %qm0_f_<index>
+%qm0_h_<index> = OpBitwiseAnd %uint %qm0_g_<index> <c0x03030303>
+%qm0_i_<index> = OpShiftRightLogical %uint %qm0_h_<index> <c6>
+%qm0_j_<index> = OpBitwiseOr %uint %qm0_h_<index> %qm0_i_<index>
+%qm0_k_<index> = OpBitwiseAnd %uint %qm0_j_<index> <c0x000f000f>
+%qm0_l_<index> = OpShiftRightLogical %uint %qm0_k_<index> <c12>
+%qm0_m_<index> = OpBitwiseOr %uint %qm0_k_<index> %qm0_l_<index>
+%qm0_r_<index> = OpBitwiseAnd %uint %qm0_m_<index> <c0xff>
+OpStore %<dst> %qm0_r_<index>
+<execz>
+<scc>
+)";
+	static constexpr const char* kNames[]  = {"<c1>", "<c2>", "<c3>", "<c6>", "<c12>", "<c0xff>", "<c0x11111111>", "<c0x03030303>", "<c0x000f000f>"};
+	static constexpr uint32_t    kValues[] = {1u, 2u, 3u, 6u, 12u, 0xffu, 0x11111111u, 0x03030303u, 0x000f000fu};
+	for (size_t c = 0; c < std::size(kNames); ++c)
+	{
+		const auto id = spirv->GetConstantUint(kValues[c]);
+		if (id == "unknown_uint_constant")
+		{
+			return false;
+		}
+		text = text.ReplaceStr(kNames[c], "%" + id);
+	}
+	*dst_source += text.ReplaceStr("<load0>", load0)
+	                   .ReplaceStr("<execz>", operand_is_exec(inst.dst) ? EXECZ : "")
+	                   .ReplaceStr("<scc>", get_scc_check(scc_check, 1))
+	                   .ReplaceStr("<dst>", dst.value)
+	                   .ReplaceStr("<index>", index_str);
+	return true;
+}
+
 // S_BITREPLICATE_B64_B32 copies source bit i to destination bits 2i and 2i+1, so
 // each 16-bit source half spreads into one dword. SCC is unchanged.
 // S_QUADMASK_B64: bit i of D is the OR of S0 bits 4i..4i+3, so the 64 lane bits

@@ -2923,12 +2923,13 @@ static bool ShaderMaskedSamplerWord3(const ShaderCode& code, const ShaderControl
 		return false;
 	}
 	const auto& mask = instructions.At(mask_index);
-	if (mask.type != ShaderInstructionType::SQuadmaskB64 || mask.dst.type != shift.src[0].type ||
-	    mask.dst.register_id != shift.src[0].register_id)
+	if ((mask.type != ShaderInstructionType::SQuadmaskB64 && mask.type != ShaderInstructionType::SQuadmaskB32) ||
+	    mask.dst.type != shift.src[0].type || mask.dst.register_id != shift.src[0].register_id)
 	{
 		return false;
 	}
-	const uint32_t reachable = 0xFFFFu << (shift.src[1].constant.u & 31u);
+	const uint32_t mask_bits = mask.type == ShaderInstructionType::SQuadmaskB32 ? 0xFFu : 0xFFFFu;
+	const uint32_t reachable = mask_bits << (shift.src[1].constant.u & 31u);
 	if ((reachable & kShaderSamplerWord3DecodedBits) != 0u)
 	{
 		return false;

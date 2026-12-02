@@ -492,6 +492,7 @@ const RecompilerFunc* RecompFunc(ShaderInstructionType type, ShaderInstructionFo
     {Recompile_S_Bfe_I64_Sdst2Ssrc02Ssrc1,  ShaderInstructionType::SBfeI64,     ShaderInstructionFormat::Sdst2Ssrc02Ssrc1,  {"", ""} , SccCheck::NonZero},
     {Recompile_S_Bfm_B64_Sdst2Ssrc0Ssrc1,   ShaderInstructionType::SBfmB64,     ShaderInstructionFormat::SmaskVsrc0Vsrc1, {"", ""}, SccCheck::None},
     {Recompile_S_Bitreplicate_B64_B32_Sdst2Ssrc0, ShaderInstructionType::SBitreplicateB64B32, ShaderInstructionFormat::Sdst2Ssrc0, {""}, SccCheck::None},
+    {Recompile_S_Quadmask_B32_SVdstSVsrc0, ShaderInstructionType::SQuadmaskB32, ShaderInstructionFormat::SVdstSVsrc0, {""}, SccCheck::NonZero},
     {Recompile_S_Quadmask_B64_Sdst2Ssrc02, ShaderInstructionType::SQuadmaskB64, ShaderInstructionFormat::Sdst2Ssrc02, {""}, SccCheck::NonZero},
     {Recompile_S_Lshl_B64_Sdst2Ssrc02Ssrc1, ShaderInstructionType::SLshlB64,    ShaderInstructionFormat::Sdst2Ssrc02Ssrc1,  {"", ""} , SccCheck::NonZero},
     {Recompile_S_Lshr_B64_Sdst2Ssrc02Ssrc1, ShaderInstructionType::SLshrB64,    ShaderInstructionFormat::Sdst2Ssrc02Ssrc1,  {"", ""} , SccCheck::NonZero},

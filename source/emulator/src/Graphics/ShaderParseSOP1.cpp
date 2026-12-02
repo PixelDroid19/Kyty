@@ -205,7 +205,11 @@ KYTY_SHADER_PARSER(shader_parse_sop1)
 			inst.dst.size    = 2;
 			inst.src[0].size = 2;
 			break;
-		case 0x2C: KYTY_NI("s_quadmask_b32"); break;
+		case 0x2C:
+			if (!next_gen) { KYTY_UNKNOWN_OP(); }
+			inst.type   = ShaderInstructionType::SQuadmaskB32;
+			inst.format = ShaderInstructionFormat::SVdstSVsrc0;
+			break;
 		case 0x2D:
 			if (!next_gen) { KYTY_UNKNOWN_OP(); }
 			inst.type        = ShaderInstructionType::SQuadmaskB64;
