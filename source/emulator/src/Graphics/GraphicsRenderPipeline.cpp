@@ -1618,8 +1618,12 @@ static uint32_t TransportColorMask(const PipelineStaticParameters& state)
 	return mask;
 }
 
-static bool TransportColorTargetsWritable(const RenderColorInfo& color)
+static void TransportResolveColorFormats(const RenderColorInfo& color, FragmentTransport::ResolveColorFormat formats[8])
 {
+	for (uint32_t target = 0; target < 8u; ++target)
+	{
+		formats[target] = FragmentTransport::ResolveColorFormat::Float;
+	}
 	for (uint32_t target = 0; target < std::min(color.targets_num, 8u); ++target)
 	{
 		if (!RenderColorSlotActive(color, target))
@@ -1636,17 +1640,19 @@ static bool TransportColorTargetsWritable(const RenderColorInfo& color)
 			case VK_FORMAT_R16G16B16A16_UINT:
 			case VK_FORMAT_R32_UINT:
 			case VK_FORMAT_R32G32_UINT:
-			case VK_FORMAT_R32G32B32A32_UINT:
+			case VK_FORMAT_R32G32B32A32_UINT: formats[target] = FragmentTransport::ResolveColorFormat::Uint; break;
+			case VK_FORMAT_R8_SINT:
+			case VK_FORMAT_R8G8_SINT:
+			case VK_FORMAT_R8G8B8A8_SINT:
 			case VK_FORMAT_R16_SINT:
 			case VK_FORMAT_R16G16_SINT:
 			case VK_FORMAT_R16G16B16A16_SINT:
 			case VK_FORMAT_R32_SINT:
 			case VK_FORMAT_R32G32_SINT:
-			case VK_FORMAT_R32G32B32A32_SINT: return false;
+			case VK_FORMAT_R32G32B32A32_SINT: formats[target] = FragmentTransport::ResolveColorFormat::Sint; break;
 			default: break;
 		}
 	}
-	return true;
 }
 
 // One transported draw state: the host capture and resolve graphics pipelines
@@ -1670,10 +1676,8 @@ static FragmentTransportPasses* CreateFragmentTransportPasses(VulkanFramebuffer*
 	{
 		EXIT("fragment transport needs single-sample rasterization: %s\n", requirement_facts.c_str());
 	}
-	if (!TransportColorTargetsWritable(color))
-	{
-		EXIT("fragment transport has no integer color export interface: %s\n", requirement_facts.c_str());
-	}
+	FragmentTransport::ResolveColorFormat resolve_formats[8] {};
+	TransportResolveColorFormats(color, resolve_formats);
 	VkPhysicalDeviceProperties properties {};
 	vkGetPhysicalDeviceProperties(gctx->physical_device, &properties);
 	if (static_cast<uint64_t>(ps_input.bind.push_constant_offset) + FragmentTransport::KERNEL_PARAMETER_BYTES >
@@ -1731,7 +1735,7 @@ static FragmentTransportPasses* CreateFragmentTransportPasses(VulkanFramebuffer*
 		EXIT("fragment transport capture assembly failed: %s %s\n", error.c_str(), requirement_facts.c_str());
 	}
 	const auto resolve_source = FragmentTransport::GenerateResolveSource(2u, ps_input.bind.push_constant_offset, TransportColorMask(static_params),
-	                                                                    ShaderHasPixelDepthExport(ps_code));
+	                                                                    ShaderHasPixelDepthExport(ps_code), resolve_formats);
 	if (!ShaderToolchain::Run(resolve_source, &resolve_binary, &error))
 	{
 		EXIT("fragment transport resolve assembly failed: %s %s\n", error.c_str(), requirement_facts.c_str());
