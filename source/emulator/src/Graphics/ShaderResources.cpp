@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -2823,9 +2824,13 @@ struct ShaderConstantSgprState
 {
 	std::array<uint32_t, kShaderScalarLivenessSgprs> values {};
 	std::bitset<kShaderScalarLivenessSgprs>          known;
+	std::vector<uint32_t>                            spill_values;
+	std::vector<uint8_t>                             spill_known;
 	bool                                             reachable = false;
 	bool                                             queued    = false;
 };
+
+using ShaderConstantWorklist = std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>>;
 
 static void ShaderForgetSgprs(const ShaderOperand& operand, ShaderConstantSgprState* state)
 {
@@ -2840,29 +2845,48 @@ static void ShaderForgetSgprs(const ShaderOperand& operand, ShaderConstantSgprSt
 }
 
 static void ShaderMergeConstantSgprs(uint32_t index, const ShaderConstantSgprState& outgoing, std::vector<ShaderConstantSgprState>* states,
-                                     std::vector<uint32_t>* work)
+                                     ShaderConstantWorklist* work)
 {
 	auto& state = (*states)[index];
-	auto  known = outgoing.known;
-	if (state.reachable)
+	if (!state.reachable)
 	{
-		known &= state.known;
-		for (int reg = 0; reg < kShaderScalarLivenessSgprs; ++reg)
+		state.values       = outgoing.values;
+		state.known        = outgoing.known;
+		state.spill_values = outgoing.spill_values;
+		state.spill_known  = outgoing.spill_known;
+		state.reachable    = true;
+		if (!state.queued)
 		{
-			if (known.test(static_cast<size_t>(reg)) && state.values[static_cast<size_t>(reg)] != outgoing.values[static_cast<size_t>(reg)])
-			{
-				known.reset(static_cast<size_t>(reg));
-			}
+			state.queued = true;
+			work->push(index);
+		}
+		return;
+	}
+	auto known = state.known & outgoing.known;
+	for (int reg = 0; reg < kShaderScalarLivenessSgprs; ++reg)
+	{
+		if (known.test(static_cast<size_t>(reg)) && state.values[static_cast<size_t>(reg)] != outgoing.values[static_cast<size_t>(reg)])
+		{
+			known.reset(static_cast<size_t>(reg));
 		}
 	}
-	const bool changed = !state.reachable || known != state.known;
-	state.values    = outgoing.values;
-	state.known     = known;
-	state.reachable = true;
+	bool changed = known != state.known;
+	state.known  = known;
+	for (size_t slot = 0; slot < state.spill_known.size(); ++slot)
+	{
+		const uint8_t merged =
+		    (state.spill_known[slot] != 0u && outgoing.spill_known[slot] != 0u && state.spill_values[slot] == outgoing.spill_values[slot]) ? 1u
+		                                                                                                                                   : 0u;
+		if (merged != state.spill_known[slot])
+		{
+			state.spill_known[slot] = merged;
+			changed                 = true;
+		}
+	}
 	if (changed && !state.queued)
 	{
 		state.queued = true;
-		work->push_back(index);
+		work->push(index);
 	}
 }
 
@@ -2913,6 +2937,182 @@ static bool ShaderMaskedSamplerWord3(const ShaderCode& code, const ShaderControl
 	return true;
 }
 
+struct ShaderConstantSpillTable
+{
+	std::unordered_map<uint32_t, uint32_t>            slot_by_key;
+	std::unordered_map<int, std::vector<uint32_t>>    slots_by_vgpr;
+
+	static uint32_t Key(int vgpr, int lane)
+	{
+		return (static_cast<uint32_t>(vgpr) << 6u) | static_cast<uint32_t>(lane & 63);
+	}
+
+	uint32_t FindSlot(int vgpr, int lane) const
+	{
+		const auto it = slot_by_key.find(Key(vgpr, lane));
+		return it == slot_by_key.end() ? UINT32_MAX : it->second;
+	}
+
+	uint32_t Size() const { return static_cast<uint32_t>(slot_by_key.size()); }
+};
+
+static ShaderConstantSpillTable ShaderBuildConstantSpillTable(const ShaderCode& code)
+{
+	ShaderConstantSpillTable       table;
+	std::unordered_set<uint32_t>   written;
+	const auto&                    instructions = code.GetInstructions();
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto& inst = instructions.At(index);
+		int         lane = 0;
+		if (inst.type == ShaderInstructionType::VWritelaneB32 && inst.dst.type == ShaderOperandType::Vgpr && inst.dst.register_id >= 0 &&
+		    inst.src_num >= 2 && ShaderStaticLane(inst.src[1], &lane))
+		{
+			written.insert(ShaderConstantSpillTable::Key(inst.dst.register_id, lane));
+		}
+	}
+	if (written.empty())
+	{
+		return table;
+	}
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto& inst = instructions.At(index);
+		int         lane = 0;
+		if (inst.type != ShaderInstructionType::VReadlaneB32 || inst.dst.type != ShaderOperandType::Sgpr || inst.dst.size != 1 ||
+		    inst.src_num < 2 || inst.src[0].type != ShaderOperandType::Vgpr || inst.src[0].register_id < 0 ||
+		    !ShaderStaticLane(inst.src[1], &lane))
+		{
+			continue;
+		}
+		const uint32_t key = ShaderConstantSpillTable::Key(inst.src[0].register_id, lane);
+		if (written.count(key) == 0u || table.slot_by_key.count(key) != 0u)
+		{
+			continue;
+		}
+		const uint32_t slot = table.Size();
+		table.slot_by_key.emplace(key, slot);
+		table.slots_by_vgpr[inst.src[0].register_id].push_back(slot);
+	}
+	return table;
+}
+
+static void ShaderForgetSpillVgprRange(const ShaderOperand& operand, const ShaderConstantSpillTable& spills, ShaderConstantSgprState* state)
+{
+	if (operand.type != ShaderOperandType::Vgpr || spills.slots_by_vgpr.empty())
+	{
+		return;
+	}
+	const int count = std::max(operand.size, 1);
+	for (int reg = operand.register_id; reg < operand.register_id + count; ++reg)
+	{
+		const auto it = spills.slots_by_vgpr.find(reg);
+		if (it == spills.slots_by_vgpr.end())
+		{
+			continue;
+		}
+		for (const uint32_t slot: it->second)
+		{
+			state->spill_known[slot] = 0u;
+		}
+	}
+}
+
+static void ShaderTransferConstantSgprs(const ShaderInstruction& inst, const ShaderConstantSgprState& incoming,
+                                        const ShaderConstantSpillTable& spills, ShaderConstantSgprState* outgoing)
+{
+	ShaderForgetSgprs(inst.dst, outgoing);
+	ShaderForgetSgprs(inst.dst2, outgoing);
+
+	uint32_t value = 0;
+	if (ShaderConstantSgprWrite(inst, &value) && inst.dst.register_id >= 0 && inst.dst.register_id < kShaderScalarLivenessSgprs)
+	{
+		outgoing->values[static_cast<size_t>(inst.dst.register_id)] = value;
+		outgoing->known.set(static_cast<size_t>(inst.dst.register_id));
+	}
+	uint64_t pair_value = 0;
+	if (ShaderConstantSgprPairWrite(inst, &pair_value) && inst.dst.register_id >= 0 &&
+	    inst.dst.register_id + 2 <= kShaderScalarLivenessSgprs)
+	{
+		const auto reg            = static_cast<size_t>(inst.dst.register_id);
+		outgoing->values[reg]     = static_cast<uint32_t>(pair_value);
+		outgoing->values[reg + 1] = static_cast<uint32_t>(pair_value >> 32u);
+		outgoing->known.set(reg);
+		outgoing->known.set(reg + 1);
+	}
+	// Propagate SGPR-to-SGPR copies of known constants.
+	if (inst.type == ShaderInstructionType::SMovB32 && inst.dst.type == ShaderOperandType::Sgpr && inst.dst.size == 1 &&
+	    inst.src_num == 1 && inst.src[0].type == ShaderOperandType::Sgpr && inst.src[0].size == 1 && inst.dst.register_id >= 0 &&
+	    inst.dst.register_id < kShaderScalarLivenessSgprs && inst.src[0].register_id >= 0 &&
+	    inst.src[0].register_id < kShaderScalarLivenessSgprs && incoming.known.test(static_cast<size_t>(inst.src[0].register_id)))
+	{
+		outgoing->values[static_cast<size_t>(inst.dst.register_id)] = incoming.values[static_cast<size_t>(inst.src[0].register_id)];
+		outgoing->known.set(static_cast<size_t>(inst.dst.register_id));
+	}
+	if (inst.type == ShaderInstructionType::SMovB64 && inst.dst.type == ShaderOperandType::Sgpr && inst.dst.size == 2 &&
+	    inst.src_num == 1 && inst.src[0].type == ShaderOperandType::Sgpr && inst.src[0].size == 2 && inst.dst.register_id >= 0 &&
+	    inst.dst.register_id + 2 <= kShaderScalarLivenessSgprs && inst.src[0].register_id >= 0 &&
+	    inst.src[0].register_id + 2 <= kShaderScalarLivenessSgprs)
+	{
+		for (int word = 0; word < 2; ++word)
+		{
+			const auto src_reg = static_cast<size_t>(inst.src[0].register_id + word);
+			if (incoming.known.test(src_reg))
+			{
+				const auto dst_reg       = static_cast<size_t>(inst.dst.register_id + word);
+				outgoing->values[dst_reg] = incoming.values[src_reg];
+				outgoing->known.set(dst_reg);
+			}
+		}
+	}
+	if (spills.Size() == 0u)
+	{
+		return;
+	}
+	// Track SGPR constants spilled to static VGPR lanes (V_WRITELANE_B32 / V_READLANE_B32, which ignore EXEC).
+	int lane = 0;
+	if (inst.type == ShaderInstructionType::VWritelaneB32 && inst.dst.type == ShaderOperandType::Vgpr && inst.src_num >= 2)
+	{
+		if (!ShaderStaticLane(inst.src[1], &lane))
+		{
+			ShaderForgetSpillVgprRange(inst.dst, spills, outgoing);
+			return;
+		}
+		const uint32_t slot = spills.FindSlot(inst.dst.register_id, lane);
+		if (slot == UINT32_MAX)
+		{
+			return;
+		}
+		if (inst.src[0].type == ShaderOperandType::Sgpr && inst.src[0].size == 1 && inst.src[0].register_id >= 0 &&
+		    inst.src[0].register_id < kShaderScalarLivenessSgprs && incoming.known.test(static_cast<size_t>(inst.src[0].register_id)))
+		{
+			outgoing->spill_values[slot] = incoming.values[static_cast<size_t>(inst.src[0].register_id)];
+			outgoing->spill_known[slot]  = 1u;
+		} else if (ShaderOperandIsPlainConstant(inst.src[0]))
+		{
+			outgoing->spill_values[slot] = inst.src[0].constant.u;
+			outgoing->spill_known[slot]  = 1u;
+		} else
+		{
+			outgoing->spill_known[slot] = 0u;
+		}
+		return;
+	}
+	ShaderForgetSpillVgprRange(inst.dst, spills, outgoing);
+	ShaderForgetSpillVgprRange(inst.dst2, spills, outgoing);
+	if (inst.type == ShaderInstructionType::VReadlaneB32 && inst.dst.type == ShaderOperandType::Sgpr && inst.dst.size == 1 &&
+	    inst.dst.register_id >= 0 && inst.dst.register_id < kShaderScalarLivenessSgprs && inst.src_num >= 2 &&
+	    inst.src[0].type == ShaderOperandType::Vgpr && ShaderStaticLane(inst.src[1], &lane))
+	{
+		const uint32_t slot = spills.FindSlot(inst.src[0].register_id, lane);
+		if (slot != UINT32_MAX && incoming.spill_known[slot] != 0u)
+		{
+			outgoing->values[static_cast<size_t>(inst.dst.register_id)] = incoming.spill_values[slot];
+			outgoing->known.set(static_cast<size_t>(inst.dst.register_id));
+		}
+	}
+}
+
 // A forward flow of the SGPR words constant scalar writes leave; joins keep a
 // word only when every incoming path agrees on it.
 std::vector<ShaderConstantSamplerRead> ShaderFindConstantSamplerReads(const ShaderCode& code)
@@ -2929,13 +3129,17 @@ std::vector<ShaderConstantSamplerRead> ShaderFindConstantSamplerReads(const Shad
 	{
 		by_pc.emplace(instructions.At(index).pc, index);
 	}
+	const auto                           spills = ShaderBuildConstantSpillTable(code);
 	std::vector<ShaderConstantSgprState> states(instructions.Size());
-	std::vector<uint32_t>                work;
-	ShaderMergeConstantSgprs(0, ShaderConstantSgprState {}, &states, &work);
+	ShaderConstantWorklist               work;
+	ShaderConstantSgprState              entry;
+	entry.spill_values.assign(spills.Size(), 0u);
+	entry.spill_known.assign(spills.Size(), 0u);
+	ShaderMergeConstantSgprs(0, entry, &states, &work);
 	while (!work.empty())
 	{
-		const uint32_t index = work.back();
-		work.pop_back();
+		const uint32_t index = work.top();
+		work.pop();
 		states[index].queued = false;
 		const auto& inst     = instructions.At(index);
 		// Calls and computed jumps leave the static flow: no word is proven.
@@ -2944,23 +3148,7 @@ std::vector<ShaderConstantSamplerRead> ShaderFindConstantSamplerReads(const Shad
 			return {};
 		}
 		auto outgoing = states[index];
-		ShaderForgetSgprs(inst.dst, &outgoing);
-		ShaderForgetSgprs(inst.dst2, &outgoing);
-		uint32_t value = 0;
-		if (ShaderConstantSgprWrite(inst, &value))
-		{
-			outgoing.values[static_cast<size_t>(inst.dst.register_id)] = value;
-			outgoing.known.set(static_cast<size_t>(inst.dst.register_id));
-		}
-		uint64_t pair_value = 0;
-		if (ShaderConstantSgprPairWrite(inst, &pair_value))
-		{
-			const auto reg = static_cast<size_t>(inst.dst.register_id);
-			outgoing.values[reg]     = static_cast<uint32_t>(pair_value);
-			outgoing.values[reg + 1] = static_cast<uint32_t>(pair_value >> 32u);
-			outgoing.known.set(reg);
-			outgoing.known.set(reg + 1);
-		}
+		ShaderTransferConstantSgprs(inst, states[index], spills, &outgoing);
 		if (ShaderInstructionHasStaticBranchTarget(inst.type))
 		{
 			const auto target = by_pc.find(ShaderLabel(inst).GetDst());
