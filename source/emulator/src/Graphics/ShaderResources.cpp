@@ -3121,17 +3121,28 @@ static std::vector<uint8_t> ShaderReachingWriteEntries(const ShaderCode& code, c
 {
 	const auto&           blocks = cfg.blocks;
 	std::vector<uint8_t>  entry(blocks.size(), 0u);
+	// Per-block transfer summary computed lazily on first visit:
+	// 0xff = uncomputed, 0 = transparent (passes entry unchanged),
+	// otherwise kills entry and emits kShaderReachLoad or kShaderReachOther.
+	constexpr uint8_t     kUncomputed = 0xffu;
+	std::vector<uint8_t>  summary(blocks.size(), kUncomputed);
 	std::vector<uint32_t> work {0u};
 	entry[0] = kShaderReachOther;
 	while (!work.empty())
 	{
 		const uint32_t b = work.back();
 		work.pop_back();
-		uint8_t holds = entry[b];
-		for (uint32_t index = ShaderCfgBlockFirstIndex(cfg, b); index <= blocks[b].last; ++index)
+		uint8_t gen = summary[b];
+		if (gen == kUncomputed)
 		{
-			holds = ShaderReachTransfer(code, index, load_index, range, holds);
+			gen = 0u;
+			for (uint32_t index = ShaderCfgBlockFirstIndex(cfg, b); index <= blocks[b].last; ++index)
+			{
+				gen = ShaderReachTransfer(code, index, load_index, range, gen);
+			}
+			summary[b] = gen;
 		}
+		const uint8_t holds = gen != 0u ? gen : entry[b];
 		for (const uint32_t succ: blocks[b].succ)
 		{
 			if (succ != kShaderCfgNone && (entry[succ] | holds) != entry[succ])
@@ -3460,27 +3471,51 @@ static uint32_t ShaderUniqueReachingWrite(const ShaderCode& code, const ShaderCo
 	{
 		return UINT32_MAX;
 	}
+	const bool     wave32      = code.UsesWave32Masks();
+	const uint32_t block_first = ShaderCfgBlockFirstIndex(cfg, block);
+	// Fast path: a write earlier in the same basic block is the unique reaching
+	// write on every path into `index`, avoiding a full-program CFG pass.
+	for (uint32_t at = index; at > block_first;)
+	{
+		--at;
+		if (ShaderInstructionWritesLoadBase(instructions.At(at), range, wave32))
+		{
+			return at;
+		}
+	}
 	// One forward pass for every writer at once: a block entry holds the writer
 	// all paths into it agree on, kUnreached, or kMixed when paths disagree or
 	// one carries the value the program started with.
-	constexpr uint32_t kUnreached = UINT32_MAX;
-	constexpr uint32_t kMixed     = UINT32_MAX - 1u;
-	const bool         wave32     = code.UsesWave32Masks();
-	const auto         transfer   = [&](uint32_t at, uint32_t holds)
-	{ return ShaderInstructionWritesLoadBase(instructions.At(at), range, wave32) ? at : holds; };
-	const auto&           blocks = cfg.blocks;
+	constexpr uint32_t    kUnreached   = UINT32_MAX;
+	constexpr uint32_t    kMixed       = UINT32_MAX - 1u;
+	constexpr uint32_t    kUncomputed  = UINT32_MAX;
+	constexpr uint32_t    kTransparent = UINT32_MAX - 1u;
+	const auto&           blocks       = cfg.blocks;
 	std::vector<uint32_t> entry(blocks.size(), kUnreached);
+	std::vector<uint32_t> summary(blocks.size(), kUncomputed);
 	std::vector<uint32_t> work {0u};
 	entry[0] = kMixed;
 	while (!work.empty())
 	{
 		const uint32_t b = work.back();
 		work.pop_back();
-		uint32_t holds = entry[b];
-		for (uint32_t at = ShaderCfgBlockFirstIndex(cfg, b); at <= blocks[b].last; ++at)
+		uint32_t gen = summary[b];
+		if (gen == kUncomputed)
 		{
-			holds = transfer(at, holds);
+			gen = kTransparent;
+			const uint32_t first = ShaderCfgBlockFirstIndex(cfg, b);
+			for (uint32_t at = blocks[b].last + 1u; at > first;)
+			{
+				--at;
+				if (ShaderInstructionWritesLoadBase(instructions.At(at), range, wave32))
+				{
+					gen = at;
+					break;
+				}
+			}
+			summary[b] = gen;
 		}
+		const uint32_t holds = gen != kTransparent ? gen : entry[b];
 		for (const uint32_t succ: blocks[b].succ)
 		{
 			if (succ == kShaderCfgNone || entry[succ] == holds || entry[succ] == kMixed)
@@ -3491,11 +3526,7 @@ static uint32_t ShaderUniqueReachingWrite(const ShaderCode& code, const ShaderCo
 			work.push_back(succ);
 		}
 	}
-	uint32_t holds = entry[block];
-	for (uint32_t at = ShaderCfgBlockFirstIndex(cfg, block); at < index; ++at)
-	{
-		holds = transfer(at, holds);
-	}
+	const uint32_t holds = entry[block];
 	return holds == kMixed || holds == kUnreached ? UINT32_MAX : holds;
 }
 

@@ -1,5 +1,6 @@
 #include "Kyty/Core/MagicEnum.h"
 #include "Emulator/Graphics/Shader.h"
+#include "Emulator/Kernel/TimePort.h"
 
 #include "Kyty/Core/Common.h"
 #include "Kyty/Core/DbgAssert.h"
@@ -760,10 +761,20 @@ bool ShaderNativePackedResult(const ShaderInstruction& inst)
 
 ShaderInstruction ShaderWave32LaneMasks(const ShaderInstruction& inst)
 {
-	auto narrowed = inst;
+	switch (inst.format)
+	{
+		case ShaderInstructionFormat::SmaskVsrc0Vsrc1:
+		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1:
+		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Vsrc2:
+		case ShaderInstructionFormat::Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair:
+		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2:
+		case ShaderInstructionFormat::VdstVsrc0Vsrc1Smask2: break;
+		default: return inst;
+	}
 	// S_BFM_B64 shares the compare format but writes 64 bits of data.
-	if (!ShaderInstructionTypeStartsWith(inst.type, "V")) { return narrowed; }
-	const auto narrow = [](ShaderOperand* operand)
+	if (!ShaderInstructionTypeStartsWith(inst.type, "V")) { return inst; }
+	auto       narrowed = inst;
+	const auto narrow   = [](ShaderOperand* operand)
 	{
 		if (operand->size == 2 && (operand->type == ShaderOperandType::Sgpr || operand->type == ShaderOperandType::VccLo))
 		{
@@ -5619,6 +5630,7 @@ private:
 		}
 		const uint32_t guest_wave_size = std::get<2>(key);
 		const bool     linked          = std::get<3>(key) != 0u;
+		const Kernel::TimePort::GuestClockHold clock_hold;
 		auto           code            = std::make_shared<ShaderCode>();
 		code->SetType(ShaderType::Compute);
 		auto analysis = std::make_shared<ComputeProgramAnalysis>();
