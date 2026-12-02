@@ -1079,6 +1079,15 @@ void Spirv::WriteHeader()
 			capabilities.Add("OpCapability ShaderNonUniform");
 			capabilities.Add("OpCapability SampledImageArrayNonUniformIndexing");
 			capabilities.Add("OpCapability RuntimeDescriptorArray");
+			if (SpirvBindlessUsesStorageWrite(m_code, m_bind))
+			{
+				capabilities.Add("OpCapability StorageImageArrayDynamicIndexing");
+				capabilities.Add("OpCapability StorageImageArrayNonUniformIndexing");
+				if (!UsesFormatlessStorageImages(m_code, m_bind))
+				{
+					capabilities.Add("OpCapability StorageImageWriteWithoutFormat");
+				}
+			}
 			SpirvBindlessAppendHeaderVars(m_code, m_bind, &vars);
 		}
 	}

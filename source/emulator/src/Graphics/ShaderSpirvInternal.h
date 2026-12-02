@@ -773,6 +773,7 @@ bool EmitZeroImageRead(const ShaderInstruction& inst, const Spirv* spirv, String
 bool EmitZeroScalarLoad(const ShaderInstruction& inst, const Spirv* spirv, String8* dst_source);
 // Bindless descriptor heap SPIR-V helpers (ShaderSpirvBindless.cpp).
 bool    SpirvBindlessUsesDepthCompare(const ShaderCode& code, const ShaderBindResources* bind);
+bool    SpirvBindlessUsesStorageWrite(const ShaderCode& code, const ShaderBindResources* bind);
 void    SpirvBindlessAppendHeaderVars(const ShaderCode& code, const ShaderBindResources* bind, Core::StringList8* vars);
 String8 SpirvBindlessAnnotations(const ShaderCode& code, const ShaderBindResources* bind);
 String8 SpirvBindlessTypes(const ShaderCode& code, const ShaderBindResources* bind);

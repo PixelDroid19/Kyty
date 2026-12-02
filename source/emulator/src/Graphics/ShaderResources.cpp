@@ -5140,14 +5140,15 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 	for (uint32_t index = 0; index < instructions.Size(); ++index)
 	{
 		const auto& inst = instructions.At(index);
-		if (!ShaderInstructionReadsImageResource(inst.type))
+		if (!ShaderInstructionReadsImageResource(inst.type) && inst.type != ShaderInstructionType::ImageStore)
 		{
 			continue;
 		}
 		const bool tex_resolved =
 		    ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base) >= 0 ||
 		    ShaderFindImageStorageTextureDescriptor(code, index, *bind, user_data_register_base) >= 0 ||
-		    ShaderImageReadsZeroResource(*bind, inst);
+		    ShaderImageReadsZeroResource(*bind, inst) ||
+		    ShaderImageWriteTargetsZeroResource(*bind, inst);
 		const bool needs_sampler = ShaderInstructionUsesImageSampler(inst.type);
 		const bool samp_resolved = !needs_sampler || ShaderFindImageSamplerDescriptor(inst, *bind, user_data_register_base) >= 0;
 		if (!tex_resolved || !samp_resolved)
@@ -5201,14 +5202,15 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 	for (uint32_t index = 0; index < instructions.Size(); ++index)
 	{
 		const auto& inst = instructions.At(index);
-		if (!ShaderInstructionReadsImageResource(inst.type))
+		if (!ShaderInstructionReadsImageResource(inst.type) && inst.type != ShaderInstructionType::ImageStore)
 		{
 			continue;
 		}
 		const bool tex_resolved =
 		    ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base) >= 0 ||
 		    ShaderFindImageStorageTextureDescriptor(code, index, *bind, user_data_register_base) >= 0 ||
-		    ShaderImageReadsZeroResource(*bind, inst);
+		    ShaderImageReadsZeroResource(*bind, inst) ||
+		    ShaderImageWriteTargetsZeroResource(*bind, inst);
 		const bool needs_sampler = ShaderInstructionUsesImageSampler(inst.type);
 		const bool samp_resolved = !needs_sampler || ShaderFindImageSamplerDescriptor(inst, *bind, user_data_register_base) >= 0;
 		if (tex_resolved && samp_resolved)
@@ -5324,6 +5326,16 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 	bind->bindless_heap.sampler_heap_bytes  = samp_heap_bytes;
 	bind->bindless_heap.uses_texture_heap   = has_tex_heap;
 	bind->bindless_heap.uses_sampler_heap   = has_samp_heap;
+	bool has_storage_write                  = false;
+	for (const uint32_t idx: consumer_indices)
+	{
+		if (instructions.At(idx).type == ShaderInstructionType::ImageStore)
+		{
+			has_storage_write = true;
+			break;
+		}
+	}
+	bind->bindless_heap.uses_storage_write  = has_storage_write;
 	for (const auto& l: loads)
 	{
 		const int  dwords        = l.sampler ? 4 : 8;

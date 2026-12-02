@@ -1101,7 +1101,246 @@ bool EmitBindlessSampleOrGather(const ShaderInstruction& inst, uint32_t index, c
 	return EmitBindlessStores(inst, index, dmask, String8::FromPrintf("%%bl_final_%u", index), false, d16_is_u, spirv, dst_source);
 }
 
+// Emits bindless image_store (bindings 9..14: storage image arrays with formatless Unknown).
+bool EmitBindlessStore(const ShaderInstruction& inst, uint32_t index, Spirv* spirv, String8* dst_source)
+{
+	const uint8_t dmask = inst.format == ShaderInstructionFormat::Vdata4Vaddr3StDmaskF ? 0xfu : inst.mimg_dmask;
+	if (dmask == 0u || inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr || inst.src[1].size != 8)
+	{
+		return false;
+	}
+	const bool is_1d_dim = (inst.mimg_dimension == 0u);
+	const bool is_2d_dim = (inst.mimg_dimension == 1u || inst.mimg_dimension == 4u);
+	const bool has_y_lane = !is_1d_dim && HasAddressLane(inst, 1);
+	const bool has_z_lane = !is_1d_dim && !is_2d_dim && HasAddressLane(inst, 2);
+	const auto x          = mimg_address_to_str(inst, 0);
+	const auto y          = has_y_lane ? mimg_address_to_str(inst, 1) : SpirvValue {};
+	const auto z          = has_z_lane ? mimg_address_to_str(inst, 2) : SpirvValue {};
+	if (x.type != SpirvType::Float)
+	{
+		return false;
+	}
+	const int  tex_reg = inst.src[1].register_id;
+	const auto f0      = spirv->GetConstantFloat(0.0f);
+	const auto u0      = spirv->GetConstantUint(0u);
+	const auto u36     = spirv->GetConstantUint(36u);
+	if (f0.StartsWith("unknown_") || u0.StartsWith("unknown_") || u36.StartsWith("unknown_"))
+	{
+		return false;
+	}
+
+	String8 comp_loads;
+	String8 float_vals[4];
+	String8 uint_vals[4];
+	int     source_component = 0;
+	for (uint32_t component = 0; component < 4; ++component)
+	{
+		if ((dmask & (1u << component)) == 0u)
+		{
+			float_vals[component] = String8::FromPrintf("%%%s", f0.c_str());
+			uint_vals[component]  = String8::FromPrintf("%%%s", u0.c_str());
+			continue;
+		}
+		const auto src = operand_variable_to_str(inst.dst, inst.mimg_d16 ? source_component / 2 : source_component);
+		if (src.type != SpirvType::Float)
+		{
+			return false;
+		}
+		if (inst.mimg_d16)
+		{
+			const int  packed_half = source_component % 2;
+			const auto half_offset = spirv->GetConstantUint(packed_half == 0 ? 0u : 16u);
+			const auto half_bits   = spirv->GetConstantUint(16u);
+			if (half_offset.StartsWith("unknown_") || half_bits.StartsWith("unknown_"))
+			{
+				return false;
+			}
+			comp_loads += String8::FromPrintf(
+			    "%%bl_st_raw_%u_%u = OpLoad %%float %%%s\n"
+			    "%%bl_st_pack_%u_%u = OpBitcast %%uint %%bl_st_raw_%u_%u\n"
+			    "%%bl_st_u_%u_%u = OpBitFieldUExtract %%uint %%bl_st_pack_%u_%u %%%s %%%s\n"
+			    "%%bl_st_f2_%u_%u = OpExtInst %%v2float %%1 UnpackHalf2x16 %%bl_st_pack_%u_%u\n"
+			    "%%bl_st_f_%u_%u = OpCompositeExtract %%float %%bl_st_f2_%u_%u %d\n",
+			    index, component, src.value.c_str(),
+			    index, component, index, component,
+			    index, component, index, component, half_offset.c_str(), half_bits.c_str(),
+			    index, component, index, component,
+			    index, component, index, component, packed_half);
+		} else
+		{
+			comp_loads += String8::FromPrintf(
+			    "%%bl_st_f_%u_%u = OpLoad %%float %%%s\n"
+			    "%%bl_st_u_%u_%u = OpBitcast %%uint %%bl_st_f_%u_%u\n",
+			    index, component, src.value.c_str(),
+			    index, component, index, component);
+		}
+		float_vals[component] = String8::FromPrintf("%%bl_st_f_%u_%u", index, component);
+		uint_vals[component]  = String8::FromPrintf("%%bl_st_u_%u_%u", index, component);
+		source_component++;
+	}
+
+	const auto slot_id = String8::FromPrintf("%%bl_slot_%u", index);
+	const auto mptr_id = String8::FromPrintf("%%bl_mptr_%u", index);
+
+	*dst_source += comp_loads;
+	*dst_source += String8::FromPrintf(
+	    "%%bl_st_vf_%u = OpCompositeConstruct %%v4float %s %s %s %s\n"
+	    "%%bl_st_vu_%u = OpCompositeConstruct %%v4uint %s %s %s %s\n"
+	    "%%bl_xf_%u = OpLoad %%float %%%s\n"
+	    "%%bl_x_%u = OpBitcast %%uint %%bl_xf_%u\n",
+	    index, float_vals[0].c_str(), float_vals[1].c_str(), float_vals[2].c_str(), float_vals[3].c_str(),
+	    index, uint_vals[0].c_str(), uint_vals[1].c_str(), uint_vals[2].c_str(), uint_vals[3].c_str(),
+	    index, x.value.c_str(), index, index);
+	if (y.type == SpirvType::Float)
+	{
+		*dst_source += String8::FromPrintf("%%bl_yf_%u = OpLoad %%float %%%s\n%%bl_y_%u = OpBitcast %%uint %%bl_yf_%u\n", index,
+		                                   y.value.c_str(), index, index);
+	} else
+	{
+		*dst_source += String8::FromPrintf("%%bl_y_%u = OpCopyObject %%uint %%%s\n", index, u0.c_str());
+	}
+	if (z.type == SpirvType::Float)
+	{
+		*dst_source += String8::FromPrintf("%%bl_zf_%u = OpLoad %%float %%%s\n%%bl_z_%u = OpBitcast %%uint %%bl_zf_%u\n", index,
+		                                   z.value.c_str(), index, index);
+	} else
+	{
+		*dst_source += String8::FromPrintf("%%bl_z_%u = OpCopyObject %%uint %%%s\n", index, u0.c_str());
+	}
+	*dst_source += String8::FromPrintf(
+	    "%%bl_c2_%u = OpCompositeConstruct %%v2uint %%bl_x_%u %%bl_y_%u\n"
+	    "%%bl_c3_%u = OpCompositeConstruct %%v3uint %%bl_x_%u %%bl_y_%u %%bl_z_%u\n",
+	    index, index, index, index, index, index, index);
+
+	*dst_source += String8::FromPrintf(R"(
+%%bl_exec_%u = OpLoad %%uint %%exec_lo
+%%bl_exec_on_%u = OpINotEqual %%bool %%bl_exec_%u %%%s
+%%bl_slot_%u = OpLoad %%uint %%bindless_tex_s%d
+%%bl_cnt_ptr_%u = OpAccessChain %%_ptr_StorageBuffer_uint %%bindless_meta %%int_0 %%%s
+%%bl_cnt_%u = OpLoad %%uint %%bl_cnt_ptr_%u
+%%bl_in_range_%u = OpULessThan %%bool %%bl_slot_%u %%bl_cnt_%u
+%%bl_st_go_%u = OpLogicalAnd %%bool %%bl_exec_on_%u %%bl_in_range_%u
+               OpSelectionMerge %%bl_range_merge_%u None
+               OpBranchConditional %%bl_st_go_%u %%bl_in_range_blk_%u %%bl_range_merge_%u
+%%bl_in_range_blk_%u = OpLabel
+%%bl_midx_%u = OpIAdd %%uint %%bl_slot_%u %%%s
+%%bl_mptr_%u = OpAccessChain %%_ptr_StorageBuffer_uint %%bindless_meta %%int_0 %%bl_midx_%u
+%%bl_meta_%u = OpLoad %%uint %%bl_mptr_%u
+               OpSelectionMerge %%bl_sw_merge_%u None
+               OpSwitch %%bl_meta_%u %%bl_sw_def_%u 0 %%bl_sw_miss_%u 1 %%bl_sw_c1_%u 2 %%bl_sw_c2_%u 3 %%bl_sw_c3_%u 4 %%bl_sw_c4_%u 5 %%bl_sw_c5_%u 6 %%bl_sw_c6_%u
+)",
+	                                   index,
+	                                   index, index, u0.c_str(),
+	                                   index, tex_reg,
+	                                   index, u0.c_str(),
+	                                   index, index,
+	                                   index, index, index,
+	                                   index, index, index,
+	                                   index,
+	                                   index, index, index,
+	                                   index,
+	                                   index, index, u36.c_str(),
+	                                   index, index,
+	                                   index, index,
+	                                   index,
+	                                   index, index, index, index, index, index, index, index, index);
+
+	const auto emit_case = [&](int cls, const char* var_name, const char* img_type, const char* ptr_type, bool has_z, bool is_uint)
+	{
+		const auto nu_slot = String8::FromPrintf("bl_nu_%u_c%d", index, cls);
+		const auto img_ptr = String8::FromPrintf("bl_iptr_%u_c%d", index, cls);
+		spirv->AddNonUniformDecoration(nu_slot);
+		spirv->AddNonUniformDecoration(img_ptr);
+		const char* val_id   = is_uint ? "bl_st_vu" : "bl_st_vf";
+		const char* coord_id = has_z ? "bl_c3" : "bl_c2";
+		*dst_source += String8::FromPrintf(
+		    "%%bl_sw_c%d_%u = OpLabel\n"
+		    "%%%s = OpCopyObject %%uint %%bl_slot_%u\n"
+		    "%%%s = OpAccessChain %%%s %%%s %%%s\n"
+		    "%%bl_img_%u_c%d = OpLoad %%%s %%%s\n",
+		    cls, index, nu_slot.c_str(), index, img_ptr.c_str(), ptr_type, var_name, nu_slot.c_str(), index, cls, img_type,
+		    img_ptr.c_str());
+		if (has_z)
+		{
+			*dst_source += String8::FromPrintf(
+			    "%%bl_ext_%u_c%d = OpImageQuerySize %%v3uint %%bl_img_%u_c%d\n"
+			    "%%bl_ex_%u_c%d = OpCompositeExtract %%uint %%bl_ext_%u_c%d 0\n"
+			    "%%bl_ey_%u_c%d = OpCompositeExtract %%uint %%bl_ext_%u_c%d 1\n"
+			    "%%bl_ez_%u_c%d = OpCompositeExtract %%uint %%bl_ext_%u_c%d 2\n"
+			    "%%bl_bx_%u_c%d = OpULessThan %%bool %%bl_x_%u %%bl_ex_%u_c%d\n"
+			    "%%bl_by_%u_c%d = OpULessThan %%bool %%bl_y_%u %%bl_ey_%u_c%d\n"
+			    "%%bl_bz_%u_c%d = OpULessThan %%bool %%bl_z_%u %%bl_ez_%u_c%d\n"
+			    "%%bl_bxy_%u_c%d = OpLogicalAnd %%bool %%bl_bx_%u_c%d %%bl_by_%u_c%d\n"
+			    "%%bl_bok_%u_c%d = OpLogicalAnd %%bool %%bl_bxy_%u_c%d %%bl_bz_%u_c%d\n",
+			    index, cls, index, cls,
+			    index, cls, index, cls,
+			    index, cls, index, cls,
+			    index, cls, index, cls,
+			    index, cls, index, index, cls,
+			    index, cls, index, index, cls,
+			    index, cls, index, index, cls,
+			    index, cls, index, cls, index, cls,
+			    index, cls, index, cls, index, cls);
+		} else
+		{
+			*dst_source += String8::FromPrintf(
+			    "%%bl_ext_%u_c%d = OpImageQuerySize %%v2uint %%bl_img_%u_c%d\n"
+			    "%%bl_ex_%u_c%d = OpCompositeExtract %%uint %%bl_ext_%u_c%d 0\n"
+			    "%%bl_ey_%u_c%d = OpCompositeExtract %%uint %%bl_ext_%u_c%d 1\n"
+			    "%%bl_bx_%u_c%d = OpULessThan %%bool %%bl_x_%u %%bl_ex_%u_c%d\n"
+			    "%%bl_by_%u_c%d = OpULessThan %%bool %%bl_y_%u %%bl_ey_%u_c%d\n"
+			    "%%bl_bok_%u_c%d = OpLogicalAnd %%bool %%bl_bx_%u_c%d %%bl_by_%u_c%d\n",
+			    index, cls, index, cls,
+			    index, cls, index, cls,
+			    index, cls, index, cls,
+			    index, cls, index, index, cls,
+			    index, cls, index, index, cls,
+			    index, cls, index, cls, index, cls);
+		}
+		*dst_source += String8::FromPrintf(
+		    "               OpSelectionMerge %%bl_st_done_%u_c%d None\n"
+		    "               OpBranchConditional %%bl_bok_%u_c%d %%bl_st_wr_%u_c%d %%bl_st_done_%u_c%d\n"
+		    "%%bl_st_wr_%u_c%d = OpLabel\n"
+		    "               OpImageWrite %%bl_img_%u_c%d %%%s_%u %%%s_%u\n"
+		    "               OpBranch %%bl_st_done_%u_c%d\n"
+		    "%%bl_st_done_%u_c%d = OpLabel\n"
+		    "               OpBranch %%bl_sw_merge_%u\n",
+		    index, cls,
+		    index, cls, index, cls, index, cls,
+		    index, cls,
+		    index, cls, coord_id, index, val_id, index,
+		    index, cls,
+		    index, cls,
+		    index);
+	};
+
+	emit_case(1, "bindless_s2d_f", "BindlessSImg2DF", "_ptr_UC_bl_s2df", false, false);
+	emit_case(2, "bindless_s2da_f", "BindlessSImg2DAF", "_ptr_UC_bl_s2daf", true, false);
+	emit_case(3, "bindless_s3d_f", "BindlessSImg3DF", "_ptr_UC_bl_s3df", true, false);
+	emit_case(4, "bindless_s2d_u", "BindlessSImg2DU", "_ptr_UC_bl_s2du", false, true);
+	emit_case(5, "bindless_s2da_u", "BindlessSImg2DAU", "_ptr_UC_bl_s2dau", true, true);
+	emit_case(6, "bindless_s3d_u", "BindlessSImg3DU", "_ptr_UC_bl_s3du", true, true);
+
+	*dst_source += String8::FromPrintf("%%bl_sw_miss_%u = OpLabel\n", index);
+	*dst_source += EmitBindlessMissBlock(index, slot_id, mptr_id, spirv);
+	*dst_source += String8::FromPrintf(R"(
+               OpBranch %%bl_sw_merge_%u
+%%bl_sw_def_%u = OpLabel
+               OpBranch %%bl_sw_merge_%u
+%%bl_sw_merge_%u = OpLabel
+               OpBranch %%bl_range_merge_%u
+%%bl_range_merge_%u = OpLabel
+)",
+	                                   index, index, index, index, index, index);
+	return true;
+}
+
 } // namespace
+
+bool SpirvBindlessUsesStorageWrite(const ShaderCode& /*code*/, const ShaderBindResources* bind)
+{
+	return bind != nullptr && bind->bindless_heap.used && bind->bindless_heap.uses_storage_write;
+}
 
 bool SpirvBindlessUsesDepthCompare(const ShaderCode& code, const ShaderBindResources* bind)
 {
@@ -1136,6 +1375,15 @@ void SpirvBindlessAppendHeaderVars(const ShaderCode& code, const ShaderBindResou
 	{
 		vars->Add("%bindless_2d_d");
 		vars->Add("%bindless_2da_d");
+	}
+	if (SpirvBindlessUsesStorageWrite(code, bind))
+	{
+		vars->Add("%bindless_s2d_f");
+		vars->Add("%bindless_s2da_f");
+		vars->Add("%bindless_s3d_f");
+		vars->Add("%bindless_s2d_u");
+		vars->Add("%bindless_s2da_u");
+		vars->Add("%bindless_s3d_u");
 	}
 	vars->Add("%bindless_samplers");
 	vars->Add("%bindless_meta");
@@ -1187,6 +1435,24 @@ String8 SpirvBindlessAnnotations(const ShaderCode& code, const ShaderBindResourc
 )",
 		                           set, set);
 	}
+	if (SpirvBindlessUsesStorageWrite(code, bind))
+	{
+		out += String8::FromPrintf(R"(
+       OpDecorate %%bindless_s2d_f DescriptorSet %u
+       OpDecorate %%bindless_s2d_f Binding 9
+       OpDecorate %%bindless_s2da_f DescriptorSet %u
+       OpDecorate %%bindless_s2da_f Binding 10
+       OpDecorate %%bindless_s3d_f DescriptorSet %u
+       OpDecorate %%bindless_s3d_f Binding 11
+       OpDecorate %%bindless_s2d_u DescriptorSet %u
+       OpDecorate %%bindless_s2d_u Binding 12
+       OpDecorate %%bindless_s2da_u DescriptorSet %u
+       OpDecorate %%bindless_s2da_u Binding 13
+       OpDecorate %%bindless_s3d_u DescriptorSet %u
+       OpDecorate %%bindless_s3d_u Binding 14
+)",
+		                           set, set, set, set, set, set);
+	}
 	return out;
 }
 
@@ -1223,6 +1489,24 @@ String8 SpirvBindlessTypes(const ShaderCode& code, const ShaderBindResources* bi
 		emit_img(t.img_2dd, t.smp_2dd, t.decl_2dd, "float", "2D", 1u, 0u, "2dd");
 		emit_img(t.img_2dad, t.smp_2dad, t.decl_2dad, "float", "2D", 1u, 1u, "2dad");
 	}
+	if (SpirvBindlessUsesStorageWrite(code, bind))
+	{
+		const auto emit_simg = [&](const char* img, const char* scalar, const char* dim, uint32_t arrayed, const char* suffix)
+		{
+			out += String8::FromPrintf(
+			    "%%%s = OpTypeImage %%%s %s 0 %u 0 2 Unknown\n"
+			    "%%_rtarr_bl_%s = OpTypeRuntimeArray %%%s\n"
+			    "%%_ptr_UC_bl_arr_%s = OpTypePointer UniformConstant %%_rtarr_bl_%s\n"
+			    "%%_ptr_UC_bl_%s = OpTypePointer UniformConstant %%%s\n",
+			    img, scalar, dim, arrayed, suffix, img, suffix, suffix, suffix, img);
+		};
+		emit_simg("BindlessSImg2DF", "float", "2D", 0u, "s2df");
+		emit_simg("BindlessSImg2DAF", "float", "2D", 1u, "s2daf");
+		emit_simg("BindlessSImg3DF", "float", "3D", 0u, "s3df");
+		emit_simg("BindlessSImg2DU", "uint", "2D", 0u, "s2du");
+		emit_simg("BindlessSImg2DAU", "uint", "2D", 1u, "s2dau");
+		emit_simg("BindlessSImg3DU", "uint", "3D", 0u, "s3du");
+	}
 	if (t.decl_sampler)
 	{
 		out += String8::FromPrintf("%%%s = OpTypeSampler\n", t.sampler);
@@ -1257,6 +1541,15 @@ void SpirvBindlessAppendGlobalVars(const ShaderCode& code, const ShaderBindResou
 	{
 		vars->Add("%bindless_2d_d = OpVariable %_ptr_UC_bl_arr_2dd UniformConstant");
 		vars->Add("%bindless_2da_d = OpVariable %_ptr_UC_bl_arr_2dad UniformConstant");
+	}
+	if (SpirvBindlessUsesStorageWrite(code, bind))
+	{
+		vars->Add("%bindless_s2d_f = OpVariable %_ptr_UC_bl_arr_s2df UniformConstant");
+		vars->Add("%bindless_s2da_f = OpVariable %_ptr_UC_bl_arr_s2daf UniformConstant");
+		vars->Add("%bindless_s3d_f = OpVariable %_ptr_UC_bl_arr_s3df UniformConstant");
+		vars->Add("%bindless_s2d_u = OpVariable %_ptr_UC_bl_arr_s2du UniformConstant");
+		vars->Add("%bindless_s2da_u = OpVariable %_ptr_UC_bl_arr_s2dau UniformConstant");
+		vars->Add("%bindless_s3d_u = OpVariable %_ptr_UC_bl_arr_s3du UniformConstant");
 	}
 	vars->Add("%bindless_samplers = OpVariable %_ptr_UC_bl_arr_sampler UniformConstant");
 	vars->Add("%bindless_meta = OpVariable %_ptr_SB_BindlessMetaBlock StorageBuffer");
@@ -1396,6 +1689,10 @@ bool SpirvBindlessEmitImageInstruction(const ShaderCode& code, uint32_t index, S
 	if (inst.type == ShaderInstructionType::ImageLoad)
 	{
 		return EmitBindlessLoad(inst, index, spirv, dst_source);
+	}
+	if (inst.type == ShaderInstructionType::ImageStore)
+	{
+		return EmitBindlessStore(inst, index, spirv, dst_source);
 	}
 	return EmitBindlessSampleOrGather(inst, index, *consumer, spirv, dst_source);
 }

@@ -270,6 +270,7 @@ struct GraphicContext
 	// Vulkan 1.2 descriptor indexing for GPU-indexed descriptor heaps.
 	bool     bindless_descriptors_supported = false;
 	uint32_t bindless_max_sampled_images    = 0;
+	uint32_t bindless_max_storage_images    = 0;
 	uint32_t bindless_max_samplers          = 0;
 };
 

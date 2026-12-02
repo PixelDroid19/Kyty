@@ -6635,6 +6635,7 @@ Vector<uint32_t> ShaderRecompileCS(const ShaderCode& code, const ShaderComputeIn
 	Vector<uint32_t> ret;
 
 	log.DumpOriginalShader(code);
+	ShaderProbeWrite("cs", code, nullptr, nullptr);
 
 	String8 source;
 	{
@@ -6922,6 +6923,10 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 		ids->Add(bind.bindless_heap.descriptor_set_slot);
 		ids->Add(static_cast<uint32_t>(bind.bindless_heap.uses_texture_heap));
 		ids->Add(static_cast<uint32_t>(bind.bindless_heap.uses_sampler_heap));
+		if (bind.bindless_heap.uses_storage_write)
+		{
+			ids->Add(1u);
+		}
 		ids->Add(bind.bindless_heap.loads.Size());
 		for (const auto& load: bind.bindless_heap.loads)
 		{

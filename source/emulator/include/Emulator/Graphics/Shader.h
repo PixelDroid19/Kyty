@@ -2430,8 +2430,9 @@ struct ShaderBindlessHeapResources
 	uint64_t sampler_heap_base   = 0;
 	uint64_t sampler_heap_bytes  = 0;
 	// Static program structure (part of ShaderGetBindIds).
-	bool                               uses_texture_heap = false;
-	bool                               uses_sampler_heap = false;
+	bool                               uses_texture_heap  = false;
+	bool                               uses_sampler_heap  = false;
+	bool                               uses_storage_write = false;
 	Vector<ShaderBindlessHeapLoad>     loads;
 	Vector<ShaderBindlessHeapConsumer> consumers;
 };

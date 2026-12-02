@@ -242,6 +242,7 @@ void BindlessHeapCache::EnsureLayoutAndPoolLocked(GraphicContext* gctx)
 		EXIT("bindless descriptor heap requires Vulkan 1.2 descriptor indexing features\n");
 	}
 	m_max_sampled_images = gctx->bindless_max_sampled_images;
+	m_max_storage_images = gctx->bindless_max_storage_images;
 	m_max_samplers       = gctx->bindless_max_samplers;
 
 	constexpr VkShaderStageFlags kAllStages =
@@ -250,8 +251,9 @@ void BindlessHeapCache::EnsureLayoutAndPoolLocked(GraphicContext* gctx)
 	                                                    VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
 	                                                    VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
 
-	VkDescriptorSetLayoutBinding bindings[9] = {};
-	VkDescriptorBindingFlags     flags[9]    = {};
+	const uint32_t               binding_count = m_max_storage_images > 0u ? 15u : 9u;
+	VkDescriptorSetLayoutBinding bindings[15]  = {};
+	VkDescriptorBindingFlags     flags[15]     = {};
 	for (uint32_t i = 0; i < 6u; ++i)
 	{
 		bindings[i].binding         = i;
@@ -278,16 +280,28 @@ void BindlessHeapCache::EnsureLayoutAndPoolLocked(GraphicContext* gctx)
 	bindings[8].stageFlags      = kAllStages;
 	flags[8]                    = 0u;
 
+	if (m_max_storage_images > 0u)
+	{
+		for (uint32_t i = 0; i < 6u; ++i)
+		{
+			bindings[9u + i].binding         = 9u + i;
+			bindings[9u + i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			bindings[9u + i].descriptorCount = m_max_storage_images;
+			bindings[9u + i].stageFlags      = kAllStages;
+			flags[9u + i]                    = kBindlessFlags;
+		}
+	}
+
 	VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info {};
 	flags_info.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-	flags_info.bindingCount  = 9u;
+	flags_info.bindingCount  = binding_count;
 	flags_info.pBindingFlags = flags;
 
 	VkDescriptorSetLayoutCreateInfo layout_info {};
 	layout_info.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
 	layout_info.pNext        = &flags_info;
 	layout_info.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-	layout_info.bindingCount = 9u;
+	layout_info.bindingCount = binding_count;
 	layout_info.pBindings    = bindings;
 
 	const VkResult layout_res = vkCreateDescriptorSetLayout(gctx->device, &layout_info, nullptr, &m_layout);
@@ -296,19 +310,25 @@ void BindlessHeapCache::EnsureLayoutAndPoolLocked(GraphicContext* gctx)
 		EXIT("vkCreateDescriptorSetLayout failed for bindless heap: VkResult=%d\n", static_cast<int>(layout_res));
 	}
 
-	VkDescriptorPoolSize pool_sizes[3] = {};
+	const uint32_t       pool_size_count = m_max_storage_images > 0u ? 4u : 3u;
+	VkDescriptorPoolSize pool_sizes[4]   = {};
 	pool_sizes[0].type            = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	pool_sizes[0].descriptorCount = 6u * m_max_sampled_images * MAX_HEAPS;
 	pool_sizes[1].type            = VK_DESCRIPTOR_TYPE_SAMPLER;
 	pool_sizes[1].descriptorCount = m_max_samplers * MAX_HEAPS;
 	pool_sizes[2].type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	pool_sizes[2].descriptorCount = 2u * MAX_HEAPS;
+	if (m_max_storage_images > 0u)
+	{
+		pool_sizes[3].type            = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		pool_sizes[3].descriptorCount = 6u * m_max_storage_images * MAX_HEAPS;
+	}
 
 	VkDescriptorPoolCreateInfo pool_info {};
 	pool_info.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	pool_info.flags         = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
 	pool_info.maxSets       = MAX_HEAPS;
-	pool_info.poolSizeCount = 3u;
+	pool_info.poolSizeCount = pool_size_count;
 	pool_info.pPoolSizes    = pool_sizes;
 
 	const VkResult pool_res = vkCreateDescriptorPool(gctx->device, &pool_info, nullptr, &m_pool);
@@ -477,11 +497,12 @@ void BindlessHeapCache::UnbindSlotLocked(Heap& heap, uint32_t slot, uint32_t new
 			}
 		}
 	}
-	st.image      = nullptr;
-	st.image_id   = 0u;
-	st.vk_view    = VK_NULL_HANDLE;
-	st.vk_layout  = VK_IMAGE_LAYOUT_UNDEFINED;
-	st.gpu_owned  = false;
+	st.image           = nullptr;
+	st.image_id        = 0u;
+	st.vk_view         = VK_NULL_HANDLE;
+	st.storage_vk_view = VK_NULL_HANDLE;
+	st.vk_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
+	st.gpu_owned       = false;
 	if (st.meta_class != new_meta)
 	{
 		st.meta_class                  = new_meta;
@@ -500,7 +521,7 @@ void BindlessHeapCache::BindSlotLocked(Heap& heap, uint32_t slot, const Resolved
 	}
 	const uint64_t new_id = resolved.image->memory.unique_id;
 	if (st.meta_class == resolved.meta_class && st.image == resolved.image && st.image_id == new_id &&
-	    st.vk_view == resolved.vk_view && st.vk_layout == resolved.vk_layout)
+	    st.vk_view == resolved.vk_view && st.storage_vk_view == resolved.storage_vk_view && st.vk_layout == resolved.vk_layout)
 	{
 		return;
 	}
@@ -526,12 +547,13 @@ void BindlessHeapCache::BindSlotLocked(Heap& heap, uint32_t slot, const Resolved
 	{
 		heap.gpu_owned_images[new_id] = resolved.image;
 	}
-	st.image      = resolved.image;
-	st.image_id   = new_id;
-	st.vk_view    = resolved.vk_view;
-	st.vk_layout  = resolved.vk_layout;
-	st.gpu_owned  = resolved.gpu_owned;
-	st.meta_class = resolved.meta_class;
+	st.image           = resolved.image;
+	st.image_id        = new_id;
+	st.vk_view         = resolved.vk_view;
+	st.storage_vk_view = resolved.storage_vk_view;
+	st.vk_layout       = resolved.vk_layout;
+	st.gpu_owned       = resolved.gpu_owned;
+	st.meta_class      = resolved.meta_class;
 	heap.pending_meta_updates[slot] = resolved.meta_class;
 
 	const size_t info_idx = image_infos->size();
@@ -546,6 +568,21 @@ void BindlessHeapCache::BindSlotLocked(Heap& heap, uint32_t slot, const Resolved
 	// pImageInfo is patched once all pushes finish (vector reallocation safety).
 	w.pImageInfo      = reinterpret_cast<const VkDescriptorImageInfo*>(info_idx);
 	writes->push_back(w);
+
+	if (resolved.storage_vk_view != VK_NULL_HANDLE && slot < m_max_storage_images)
+	{
+		const size_t sinfo_idx = image_infos->size();
+		image_infos->push_back({VK_NULL_HANDLE, resolved.storage_vk_view, VK_IMAGE_LAYOUT_GENERAL});
+		VkWriteDescriptorSet sw {};
+		sw.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		sw.dstSet          = heap.descriptor_set;
+		sw.dstBinding      = 9u + (resolved.meta_class - 1u);
+		sw.dstArrayElement = slot;
+		sw.descriptorCount = 1u;
+		sw.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		sw.pImageInfo      = reinterpret_cast<const VkDescriptorImageInfo*>(sinfo_idx);
+		writes->push_back(sw);
+	}
 }
 
 void BindlessHeapCache::SyncTextureHeapGuestBytesLocked(Heap& heap)
@@ -1240,8 +1277,28 @@ bool BindlessHeapCache::ResolveTextureSlot(uint64_t submit_id, CommandBuffer* bu
 		return false;
 	}
 
-	out->image      = tex;
-	out->vk_view    = tex->image_view[view_index];
+	out->image           = tex;
+	out->vk_view         = tex->image_view[view_index];
+	out->storage_vk_view = VK_NULL_HANDLE;
+	if (!depth_texture && (tex->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 && base_level < tex->mip_levels)
+	{
+		VulkanImageViewDescriptor sdesc {};
+		sdesc.image            = tex->image;
+		sdesc.view_type        = three_dimensional ? VK_IMAGE_VIEW_TYPE_3D
+		                                           : (arrayed_2d ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+		sdesc.format           = (reinterpret_format != VK_FORMAT_UNDEFINED) ? reinterpret_format : tex->format;
+		sdesc.aspect_mask      = VK_IMAGE_ASPECT_COLOR_BIT;
+		sdesc.base_mip_level   = base_level;
+		sdesc.level_count      = 1u;
+		sdesc.base_array_layer = arrayed_2d ? base_array : 0u;
+		sdesc.layer_count      = arrayed_2d ? std::max<uint32_t>(1u, depth - base_array) : 1u;
+		sdesc.usage            = VK_IMAGE_USAGE_STORAGE_BIT;
+		const int sview_index  = VulkanGetOrCreateCachedImageView(gctx->device, tex, sdesc);
+		if (sview_index >= 0 && static_cast<size_t>(sview_index) < tex->image_view.size())
+		{
+			out->storage_vk_view = tex->image_view[sview_index];
+		}
+	}
 	out->vk_layout  = vk_layout;
 	out->meta_class = cls;
 	out->gpu_owned  = (tex->type != VulkanImageType::Texture);
@@ -1436,7 +1493,7 @@ void BindlessHeapCache::FlushMetaUpdatesLocked(CommandBuffer* buffer, Heap& heap
 
 void BindlessHeapCache::TransitionGpuOwnedImagesLocked(CommandBuffer* buffer, Heap& heap, const VulkanImage* stencil_attached_depth,
                                                        const RenderColorInfo* pass_color, VulkanImage* const* storage_images,
-                                                       int storage_images_num)
+                                                       int storage_images_num, bool storage_write)
 {
 	for (const auto& [id, img]: heap.gpu_owned_images)
 	{
@@ -1449,6 +1506,10 @@ void BindlessHeapCache::TransitionGpuOwnedImagesLocked(CommandBuffer* buffer, He
 		if (img->type == VulkanImageType::DepthStencil)
 		{
 			GraphicsRenderDepthStencilBarrier(buffer, img);
+		} else if (storage_write && (img->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0)
+		{
+			GraphicsRenderStorageImageBarrier(buffer, img);
+			img->storage_write_stamp = VulkanImageNextStamp();
 		} else if (img->type == VulkanImageType::RenderTexture || img->type == VulkanImageType::VideoOut ||
 		           img->type == VulkanImageType::StorageTexture)
 		{
@@ -1481,10 +1542,11 @@ void BindlessHeapCache::DrainDeletedImagesLocked()
 			for (const uint32_t slot: slots)
 			{
 				auto& st = heap->tex_state[slot];
-				st.image     = nullptr;
-				st.image_id  = 0u;
-				st.vk_view   = VK_NULL_HANDLE;
-				st.vk_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+				st.image           = nullptr;
+				st.image_id        = 0u;
+				st.vk_view         = VK_NULL_HANDLE;
+				st.storage_vk_view = VK_NULL_HANDLE;
+				st.vk_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 				st.gpu_owned = false;
 				const uint32_t next_meta = (st.guest_addr != 0u) ? 0u : 7u;
 				if (st.meta_class != next_meta)
@@ -1590,7 +1652,8 @@ void BindlessHeapCache::PrepareAndBind(uint64_t submit_id, CommandBuffer* buffer
 	}
 
 	PinBoundImagesForSubmissionLocked(buffer, *heap);
-	TransitionGpuOwnedImagesLocked(buffer, *heap, stencil_attached_depth, pass_color, storage_images, storage_images_num);
+	TransitionGpuOwnedImagesLocked(buffer, *heap, stencil_attached_depth, pass_color, storage_images, storage_images_num,
+	                               bind.bindless_heap.uses_storage_write);
 	FlushMetaUpdatesLocked(buffer, *heap);
 
 	buffer->DeferredState(buffer->StateTarget())
@@ -1648,6 +1711,7 @@ void BindlessHeapCache::DeleteAllForTesting(GraphicContext* ctx)
 		m_layout = VK_NULL_HANDLE;
 	}
 	m_max_sampled_images = 0u;
+	m_max_storage_images = 0u;
 	m_max_samplers       = 0u;
 }
 

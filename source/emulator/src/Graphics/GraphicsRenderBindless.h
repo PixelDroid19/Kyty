@@ -58,8 +58,9 @@ private:
 		uint64_t     guest_size = 0;
 		VulkanImage* image      = nullptr;
 		uint64_t     image_id   = 0;
-		VkImageView  vk_view    = VK_NULL_HANDLE;
-		VkImageLayout vk_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		VkImageView  vk_view         = VK_NULL_HANDLE;
+		VkImageView  storage_vk_view = VK_NULL_HANDLE;
+		VkImageLayout vk_layout      = VK_IMAGE_LAYOUT_UNDEFINED;
 		uint32_t     meta_class = 7u; // 0 = unmaterialized, 1..6 = bound class, 7 = empty/invalid
 		bool         gpu_owned  = false;
 	};
@@ -120,11 +121,12 @@ private:
 
 	struct ResolvedSlot
 	{
-		VulkanImage*  image     = nullptr;
-		VkImageView   vk_view   = VK_NULL_HANDLE;
-		VkImageLayout vk_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-		uint32_t      meta_class = 7u;
-		bool          gpu_owned  = false;
+		VulkanImage*  image           = nullptr;
+		VkImageView   vk_view         = VK_NULL_HANDLE;
+		VkImageView   storage_vk_view = VK_NULL_HANDLE;
+		VkImageLayout vk_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
+		uint32_t      meta_class      = 7u;
+		bool          gpu_owned       = false;
 	};
 
 	void EnsureLayoutAndPoolLocked(GraphicContext* gctx);
@@ -145,7 +147,7 @@ private:
 	void  FlushMetaUpdatesLocked(CommandBuffer* buffer, Heap& heap);
 	void  TransitionGpuOwnedImagesLocked(CommandBuffer* buffer, Heap& heap, const VulkanImage* stencil_attached_depth,
 	                                     const RenderColorInfo* pass_color, VulkanImage* const* storage_images,
-	                                     int storage_images_num);
+	                                     int storage_images_num, bool storage_write);
 	void  DrainDeletedImagesLocked();
 	void  PinBoundImagesForSubmissionLocked(CommandBuffer* buffer, Heap& heap);
 
@@ -155,6 +157,7 @@ private:
 	VkDescriptorSetLayout m_layout              = VK_NULL_HANDLE;
 	VkDescriptorPool      m_pool                = VK_NULL_HANDLE;
 	uint32_t              m_max_sampled_images  = 0;
+	uint32_t              m_max_storage_images  = 0;
 	uint32_t              m_max_samplers        = 0;
 	std::vector<Heap*>    m_heaps;
 };
