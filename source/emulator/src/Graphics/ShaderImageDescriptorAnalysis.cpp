@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
+#include <queue>
 #include <unordered_map>
 #include <vector>
 
@@ -300,7 +302,9 @@ struct FlowState
 	bool queued = false;
 };
 
-void Merge(uint32_t index, const Origins& outgoing, std::vector<FlowState>* states, std::vector<uint32_t>* work)
+using WorkQueue = std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>>;
+
+void Merge(uint32_t index, const Origins& outgoing, std::vector<FlowState>* states, WorkQueue* work)
 {
 	auto& state = (*states)[index];
 	bool changed = !state.reachable;
@@ -315,7 +319,7 @@ void Merge(uint32_t index, const Origins& outgoing, std::vector<FlowState>* stat
 	if (changed && !state.queued)
 	{
 		state.queued = true;
-		work->push_back(index);
+		work->push(index);
 	}
 }
 
@@ -330,13 +334,15 @@ bool Analyze(const ShaderCode& code, const ShaderBindResources& bind, int shift,
 	states->resize(instructions.Size());
 	Origins entry;
 	if (!InitialOrigins(bind, shift, &entry)) { return false; }
-	const bool            wave32 = code.UsesWave32Masks();
-	std::vector<uint32_t> work;
+	const bool wave32 = code.UsesWave32Masks();
+	// Process lowest instruction index first so forward diamonds converge
+	// before their join is visited instead of re-traversing exponentially.
+	WorkQueue work;
 	Merge(0, entry, states, &work);
 	while (!work.empty())
 	{
-		const uint32_t index = work.back();
-		work.pop_back();
+		const uint32_t index = work.top();
+		work.pop();
 		(*states)[index].queued = false;
 		const auto instruction  = wave32 ? ShaderWave32LaneMasks(instructions.At(index)) : instructions.At(index);
 		Origins outgoing;
