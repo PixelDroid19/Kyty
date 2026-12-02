@@ -236,20 +236,21 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 			// RDNA2 MIMG DIM: 0=1D (1 coord), 1=2D / 4=1D_ARRAY (2 coords), 2=3D / 3=CUBE / 5=2D_ARRAY (3 coords).
 			const uint32_t coords  = dim == 0u ? 1u : (dim == 1u || dim == 4u ? 2u : (dim == 2u || dim == 3u || dim == 5u ? 3u : 0u));
 			const uint32_t max_nsa = coords > 1u ? 1u : 0u;
-			if (!next_gen || coords == 0u || dmask != 1u || nsa > max_nsa || (buffer[1] & 0x80000000u) != 0)
+			if (!next_gen || coords == 0u || (dmask != 1u && dmask != 3u) || nsa > max_nsa || (buffer[1] & 0x80000000u) != 0)
 			{
 				EXIT("unsupported image atomic: op=0x%02" PRIx32 " dim=%" PRIu32 " dmask=0x%" PRIx32 " nsa=%" PRIu32
 				     " w1=0x%08" PRIx32 " pc=0x%08" PRIx32 "\n",
 				     opcode, dim, dmask, nsa, buffer[1], pc);
 			}
+			const int data_dwords      = dmask == 3u ? 2 : 1;
 			inst.type                  = image_atomic;
 			inst.format                = ShaderInstructionFormat::Vdata1Vaddr2StVsrc2Dmask1;
-			inst.dst.size              = 1;
+			inst.dst.size              = data_dwords;
 			inst.src[0].size           = nsa != 0u ? 1 : static_cast<int>(coords);
 			inst.src[1].size           = 8;
 			inst.src[2]                = inst.dst;
 			inst.src_num               = 3;
-			inst.mimg_dmask            = 1;
+			inst.mimg_dmask            = static_cast<uint8_t>(dmask);
 			if (nsa != 0u) { inst.mimg_address_num = static_cast<int>(coords); }
 			inst.mimg_return_old_value = glc != 0;
 			EXIT_NOT_IMPLEMENTED(!ShaderImageAtomicSupported(inst));

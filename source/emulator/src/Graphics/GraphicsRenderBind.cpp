@@ -5353,15 +5353,33 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				tex->storage_write_stamp = VulkanImageNextStamp();
 				g_storage_write_generation.fetch_add(1, std::memory_order_relaxed);
 			}
+			const bool atomic_64bit_view = textures.desc[i].atomic_64bit && tex != nullptr && tex->format == VK_FORMAT_R32G32_UINT &&
+			                               g_render_ctx->GetGraphicCtx()->shader_image_int64_atomics_supported;
 			const bool storage_array = arrayed_2d && tex != nullptr && tex->type == VulkanImageType::StorageTexture;
-			if (storage_array)
+			if (atomic_64bit_view)
+			{
+				VulkanImageViewDescriptor atomic_desc {};
+				atomic_desc.image            = tex->image;
+				atomic_desc.view_type        = three_dimensional ? VK_IMAGE_VIEW_TYPE_3D
+				                                                 : (arrayed_2d ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+				atomic_desc.format           = VK_FORMAT_R64_UINT;
+				atomic_desc.aspect_mask      = VK_IMAGE_ASPECT_COLOR_BIT;
+				atomic_desc.base_mip_level   = base_level;
+				atomic_desc.level_count      = 1u;
+				atomic_desc.base_array_layer = arrayed_2d ? base_array : 0u;
+				atomic_desc.layer_count      = arrayed_2d ? std::max<uint32_t>(1u, static_cast<uint32_t>(depth)) : 1u;
+				atomic_desc.usage            = VK_IMAGE_USAGE_STORAGE_BIT;
+				images_storage_view[index_storage] =
+				    VulkanGetOrCreateCachedImageView(g_render_ctx->GetGraphicCtx()->device, tex, atomic_desc);
+			} else if (storage_array)
 			{
 				images_storage_view[index_storage] = StorageTextureResolveArrayStorageView(
 				    g_render_ctx->GetGraphicCtx()->device, static_cast<StorageTextureVulkanImage*>(tex), depth, base_array, base_level);
 			}
-			if (storage_array ? images_storage_view[index_storage] < 0
-			                  : !VulkanResolveStorageImageView(tex, three_dimensional, arrayed_2d, &images_storage_view[index_storage],
-			                                                   base_level))
+			if ((atomic_64bit_view || storage_array)
+			        ? images_storage_view[index_storage] < 0
+			        : !VulkanResolveStorageImageView(tex, three_dimensional, arrayed_2d, &images_storage_view[index_storage],
+			                                         base_level))
 			{
 				EXIT("storage image has no compatible Vulkan view: backing{kind=%u provenance=%s vk_format=%u %ux%u samples=%u "
 				     "scaled=%d mips=%u layers=%u usage=0x%08x} compute=%d "

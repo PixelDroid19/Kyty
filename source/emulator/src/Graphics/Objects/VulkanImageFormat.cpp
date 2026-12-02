@@ -291,6 +291,7 @@ uint32_t VulkanColorTexelBytes(VkFormat format)
 		case VK_FORMAT_R8G8B8A8_UINT:
 		case VK_FORMAT_B8G8R8A8_UNORM:
 		case VK_FORMAT_B8G8R8A8_SRGB: return 4u;
+		case VK_FORMAT_R64_UINT:
 		case VK_FORMAT_R32G32_UINT:
 		case VK_FORMAT_R32G32_SINT:
 		case VK_FORMAT_R32G32_SFLOAT:

@@ -2290,6 +2290,7 @@ struct ShaderTextureDescriptor
 	// no image read for this descriptor. The dispatch still has to prove full
 	// coverage before the backing upload can be omitted.
 	bool                  storage_image_write_only   = false;
+	bool                  atomic_64bit               = false;
 };
 
 constexpr ShaderGen5SampledTextureShape ShaderResolvedSampledTextureShape(const ShaderTextureDescriptor& descriptor)
@@ -2540,6 +2541,7 @@ struct ShaderBindResources
 // IMAGE_ATOMIC_ADD and IMAGE_ATOMIC_SWAP: 32-bit read-modify-writes of one storage image texel.
 [[nodiscard]] bool ShaderIsImageAtomic(ShaderInstructionType type);
 [[nodiscard]] bool ShaderHasImageAtomic(const ShaderCode& code);
+[[nodiscard]] bool ShaderHasImageAtomic64(const ShaderCode& code);
 // True when a pixel program exports depth (target Z) on any path.
 [[nodiscard]] bool ShaderHasPixelDepthExport(const ShaderCode& code);
 [[nodiscard]] bool ShaderImageAtomicSupported(const ShaderInstruction& instruction);

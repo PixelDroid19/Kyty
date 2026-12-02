@@ -5514,6 +5514,21 @@ void ShaderGetInputInfoPS(const HW::PixelShaderInfo* regs, const HW::ShaderRegis
 		    std::any_of(loads.begin(), loads.end(), [&instructions, &bind = ps_info->bind](uint32_t index) {
 			    return ShaderPixelLoadNeedsGuestAddress(instructions.At(index), bind);
 		    });
+		if (ShaderHasImageAtomic64(*analysis.code))
+		{
+			for (uint32_t idx = 0; idx < instructions.Size(); ++idx)
+			{
+				const auto& inst = instructions.At(idx);
+				if (ShaderIsImageAtomic(inst.type) && inst.mimg_dmask == 3u)
+				{
+					const int descriptor = ShaderFindImageStorageTextureDescriptor(*analysis.code, idx, ps_info->bind, 0);
+					if (descriptor >= 0 && descriptor < ps_info->bind.textures2D.textures_num)
+					{
+						ps_info->bind.textures2D.desc[descriptor].atomic_64bit = true;
+					}
+				}
+			}
+		}
 	} else
 	{
 		ShaderParseUsage(regs->ps_regs.data_addr, &usage, &ps_info->bind, regs->ps_user_sgpr, regs->ps_regs.rsrc2.user_sgpr);
@@ -5920,6 +5935,21 @@ void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderReg
 			}
 		}
 		info->empty_gate = ResolveShaderComputeEmptyGate(program->empty_gate_candidates, info->bind);
+		if (ShaderHasImageAtomic64(code))
+		{
+			for (uint32_t idx = 0; idx < code.GetInstructions().Size(); ++idx)
+			{
+				const auto& inst = code.GetInstructions().At(idx);
+				if (ShaderIsImageAtomic(inst.type) && inst.mimg_dmask == 3u)
+				{
+					const int descriptor = ShaderFindImageStorageTextureDescriptor(code, idx, info->bind, 0);
+					if (descriptor >= 0 && descriptor < info->bind.textures2D.textures_num)
+					{
+						info->bind.textures2D.desc[descriptor].atomic_64bit = true;
+					}
+				}
+			}
+		}
 	} else
 	{
 		ShaderParseUsage(regs->cs_regs.data_addr, &usage, &info->bind, regs->cs_user_sgpr, regs->cs_regs.user_sgpr);
@@ -6994,7 +7024,8 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].extended));
 		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].dynamic_sload));
 		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].usage));
-		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].textures2d_without_sampler));
+		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].textures2d_without_sampler) |
+		         (bind.textures2D.desc[i].atomic_64bit ? 2u : 0u));
 		ids->Add(static_cast<uint32_t>(ShaderResolvedSampledTextureShape(bind.textures2D.desc[i])));
 		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].sample_operation));
 	}

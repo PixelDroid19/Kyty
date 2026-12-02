@@ -973,6 +973,19 @@ void Spirv::WriteHeader()
 		}
 		capabilities.Add("OpCapability Int64Atomics");
 	}
+	if (ShaderHasImageAtomic64(m_code))
+	{
+		if (!spirv_uses_f64(m_code) && !UsesPhysicalStorageBuffer() && !spirv_uses_buffer_atomics64(m_code))
+		{
+			capabilities.Add("OpCapability Int64");
+		}
+		if (!spirv_uses_buffer_atomics64(m_code))
+		{
+			capabilities.Add("OpCapability Int64Atomics");
+		}
+		capabilities.Add("OpCapability Int64ImageEXT");
+		extensions.Add("OpExtension \"SPV_EXT_shader_image_int64\"");
+	}
 	if (spirv_uses_f16(m_code) || native_half)
 	{
 		capabilities.Add("OpCapability Float16");
@@ -1788,7 +1801,7 @@ static const char* compute_types = R"(
 	{
 		optional_types += "\n %short = OpTypeInt 16 1\n %ushort = OpTypeInt 16 0\n";
 	}
-	if (spirv_uses_f64(m_code) || spirv_uses_buffer_atomics64(m_code))
+	if (spirv_uses_f64(m_code) || spirv_uses_buffer_atomics64(m_code) || ShaderHasImageAtomic64(m_code))
 	{
 		optional_types += "\n %ulong = OpTypeInt 64 0\n %slong = OpTypeInt 64 1\n";
 	}
@@ -1797,7 +1810,8 @@ static const char* compute_types = R"(
 	// Guest addressing types build on %uint from the base types.
 	if (UsesPhysicalStorageBuffer())
 	{
-		m_source += GuestDeviceAddressTypes(spirv_uses_f64(m_code) || spirv_uses_buffer_atomics64(m_code));
+		m_source += GuestDeviceAddressTypes(spirv_uses_f64(m_code) || spirv_uses_buffer_atomics64(m_code) ||
+		                                    ShaderHasImageAtomic64(m_code));
 	}
 
 	switch (HostType())
@@ -2073,7 +2087,7 @@ static const char* textures_loaded_types = R"(
 				                            "%ImageL = OpTypeImage %<image_scalar> <image_dimension> 0 <arrayed> 0 2 <image_format>")
 				                .ReplaceStr("<image_type>", "ImageL")
 				                .ReplaceStr("<buffers_num>", String8::FromPrintf("%d", m_bind->textures2D.textures2d_storage_num))
-				                .ReplaceStr("<image_scalar>", view.unsigned_integer ? "uint" : "float")
+				                .ReplaceStr("<image_scalar>", view.uint64 ? "ulong" : (view.unsigned_integer ? "uint" : "float"))
 				                .ReplaceStr("<image_format>", view.image_format)
 				                .ReplaceStr("<image_dimension>", volume ? "3D" : "2D")
 				                .ReplaceStr("<arrayed>", arrayed ? "1" : "0")
@@ -2083,6 +2097,10 @@ static const char* textures_loaded_types = R"(
 			if (ShaderHasImageAtomic(m_code))
 			{
 				m_source += "%_ptr_Image_uint = OpTypePointer Image %uint\n";
+			}
+			if (ShaderHasImageAtomic64(m_code))
+			{
+				m_source += "%_ptr_Image_ulong = OpTypePointer Image %ulong\n";
 			}
 		}
 		if (m_bind->samplers.samplers_num > 0)
@@ -3773,6 +3791,7 @@ void Spirv::FindConstants()
 		for (const uint32_t value: {0u, 1u, 3u, 8u, 0xffu}) { AddConstantUint(value); }
 	}
 	if (spirv_uses_buffer_atomics64(m_code)) { AddConstantUint(3u); }
+	if (ShaderHasImageAtomic64(m_code)) { AddConstantUint(32u); }
 	if (m_code.HasAnyOf({ShaderInstructionType::BufferLoadSbyte}))
 	{
 		for (const uint32_t value: {0u, 8u}) { AddConstantUint(value); }

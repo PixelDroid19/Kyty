@@ -812,15 +812,17 @@ struct StorageImageUintFormat
 	const char* image_format;
 	const char* name;
 	bool        extended;
+	bool        uint64;
 };
 static constexpr StorageImageUintFormat STORAGE_IMAGE_UINT_FORMATS[ShaderStorageImagePlan::TYPES - 1] = {
-    {5u, "R8ui", "U8", true},          {11u, "R16ui", "U16", true},     {18u, "Rg8ui", "U8x2", true},
-    {20u, "R32ui", "U", false},        {60u, "Rgba8ui", "U8x4", false}, {62u, "Rg32ui", "U32x2", true},
-    {69u, "Rgba16ui", "U16x4", false}, {75u, "Rgba32ui", "U32x4", false}};
+    {5u, "R8ui", "U8", true, false},          {11u, "R16ui", "U16", true, false},     {18u, "Rg8ui", "U8x2", true, false},
+    {20u, "R32ui", "U", false, false},        {60u, "Rgba8ui", "U8x4", false, false}, {62u, "Rg32ui", "U32x2", true, false},
+    {69u, "Rgba16ui", "U16x4", false, false}, {75u, "Rgba32ui", "U32x4", false, false},
+    {62u, "R64ui", "U64", false, true}};
 
 // The view type of a writable Gen5 format: 0 is the formatless float type,
 // 1 + i is STORAGE_IMAGE_UINT_FORMATS[i]. Returns -1 with the refusal reason.
-static int StorageImageViewType(uint16_t format, const char** reason)
+static int StorageImageViewType(uint16_t format, bool atomic_64bit, const char** reason)
 {
 	const auto numeric = VulkanGen5ImageNumericType(format);
 	if (numeric == GuestImageNumericType::SignedInteger)
@@ -833,10 +835,17 @@ static int StorageImageViewType(uint16_t format, const char** reason)
 		*reason = "unsupported writable image format";
 		return -1;
 	}
+	if (atomic_64bit && format == 62u)
+	{
+		return ShaderStorageImagePlan::TYPES - 1;
+	}
 	if (numeric == GuestImageNumericType::FloatingPoint) { return 0; }
 	for (int type = 1; type < ShaderStorageImagePlan::TYPES; ++type)
 	{
-		if (STORAGE_IMAGE_UINT_FORMATS[type - 1].guest_format == format) { return type; }
+		if (!STORAGE_IMAGE_UINT_FORMATS[type - 1].uint64 && STORAGE_IMAGE_UINT_FORMATS[type - 1].guest_format == format)
+		{
+			return type;
+		}
 	}
 	*reason = "writable uint format has no exact SPIR-V declaration";
 	return -1;
@@ -863,6 +872,22 @@ ShaderStorageImagePlan ShaderPlanStorageImages(const ShaderCode& code, const Sha
 	{
 		return reject("invalid writable descriptor count");
 	}
+	bool atomic_64bit_descriptor[ShaderTextureResources::RES_MAX] = {};
+	if (Config::IsNextGen())
+	{
+		for (uint32_t inst_idx = 0; inst_idx < code.GetInstructions().Size(); ++inst_idx)
+		{
+			const auto& inst = code.GetInstructions().At(inst_idx);
+			if (ShaderIsImageAtomic(inst.type) && inst.mimg_dmask == 3u)
+			{
+				const int descriptor = ShaderFindImageStorageTextureDescriptor(code, inst_idx, *bind, 0);
+				if (descriptor >= 0 && descriptor < ShaderTextureResources::RES_MAX)
+				{
+					atomic_64bit_descriptor[descriptor] = true;
+				}
+			}
+		}
+	}
 	int writable_count = 0;
 	bool has_array = false;
 	bool has_volume = false;
@@ -875,7 +900,8 @@ ShaderStorageImagePlan ShaderPlanStorageImages(const ShaderCode& code, const Sha
 		const char* reason = nullptr;
 		// Gen4 binds every storage image as a formatless float 2D view.
 		const bool gen5 = Config::IsNextGen();
-		const int type = gen5 ? StorageImageViewType(format, &reason) : 0;
+		const bool use_atomic_64 = descriptor.atomic_64bit || atomic_64bit_descriptor[index];
+		const int type = gen5 ? StorageImageViewType(format, use_atomic_64, &reason) : 0;
 		if (type < 0) { return reject(reason, index, format); }
 		const auto shape = gen5 ? ShaderResolvedSampledTextureShape(descriptor) : ShaderGen5SampledTextureShape::TwoDimensional;
 		has_volume |= shape == ShaderGen5SampledTextureShape::ThreeDimensional;
@@ -922,6 +948,7 @@ ShaderStorageImageView ShaderStorageImageViewOf(const ShaderStorageImagePlan& pl
 	ShaderStorageImageView result;
 	result.shape = static_cast<ShaderGen5SampledTextureShape>(view / ShaderStorageImagePlan::TYPES);
 	result.unsigned_integer = type != 0;
+	result.uint64 = type > 0 && STORAGE_IMAGE_UINT_FORMATS[type - 1].uint64;
 	result.image_format = type == 0 ? "Unknown" : STORAGE_IMAGE_UINT_FORMATS[type - 1].image_format;
 	// The primary view keeps the plain names; the others are named by shape and type.
 	const auto name = view == plan.primary_view ? String8("") :

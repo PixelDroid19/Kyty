@@ -2328,7 +2328,8 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
                                    bool depth_clip_control_supported,
                                    ShaderComputeWaveVulkanState* compute_wave_state, bool guest_device_address,
                                    bool compute_derivative_group_linear, bool maximal_reconvergence_supported,
-                                   bool image_view_min_lod_supported, bool device_fault_supported,
+                                   bool image_view_min_lod_supported, bool shader_image_int64_atomics_supported,
+                                   bool device_fault_supported,
                                    VulkanBlendFeatures* enabled_blend_features, VulkanSamplerFeatures* enabled_sampler_features,
                                    bool* bindless_features_enabled)
 {
@@ -2483,6 +2484,14 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
 	{
 		image_view_min_lod.pNext = device_feature_chain;
 		device_feature_chain     = &image_view_min_lod;
+	}
+	VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64 {};
+	image_atomic_int64.sType                   = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+	image_atomic_int64.shaderImageInt64Atomics = VK_TRUE;
+	if (shader_image_int64_atomics_supported)
+	{
+		image_atomic_int64.pNext = device_feature_chain;
+		device_feature_chain     = &image_atomic_int64;
 	}
 	VkPhysicalDeviceFaultFeaturesEXT device_fault {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
 	device_fault.deviceFault = VK_TRUE;
@@ -3324,6 +3333,13 @@ static void VulkanCreate(WindowContext* ctx)
 			image_view_min_lod.pNext = query_chain;
 			query_chain              = &image_view_min_lod;
 		}
+		VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64 {};
+		image_atomic_int64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+		if (has_ext(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME))
+		{
+			image_atomic_int64.pNext = query_chain;
+			query_chain              = &image_atomic_int64;
+		}
 		if (has_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
 		{
 			device_fault.pNext = query_chain;
@@ -3354,6 +3370,12 @@ static void VulkanCreate(WindowContext* ctx)
 		if (ctx->graphic_ctx.image_view_min_lod_supported)
 		{
 			device_extensions.Add(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+		}
+		ctx->graphic_ctx.shader_image_int64_atomics_supported =
+		    has_ext(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) && image_atomic_int64.shaderImageInt64Atomics == VK_TRUE;
+		if (ctx->graphic_ctx.shader_image_int64_atomics_supported)
+		{
+			device_extensions.Add(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
 		}
 		ctx->graphic_ctx.device_fault_supported = has_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && device_fault.deviceFault == VK_TRUE;
 		if (ctx->graphic_ctx.device_fault_supported)
@@ -3617,7 +3639,8 @@ static void VulkanCreate(WindowContext* ctx)
 	                       &ctx->graphic_ctx.compute_wave_vulkan_state, ctx->graphic_ctx.guest_device_address_supported,
 	                       ctx->graphic_ctx.compute_derivative_group_linear_supported,
 	                       ctx->graphic_ctx.shader_maximal_reconvergence_supported,
-	                       ctx->graphic_ctx.image_view_min_lod_supported, ctx->graphic_ctx.device_fault_supported,
+	                       ctx->graphic_ctx.image_view_min_lod_supported, ctx->graphic_ctx.shader_image_int64_atomics_supported,
+	                       ctx->graphic_ctx.device_fault_supported,
 	                       &ctx->graphic_ctx.blend_capabilities.enabled, &ctx->graphic_ctx.enabled_sampler_features,
 	                       &bindless_features_enabled);
 	if (ctx->graphic_ctx.device == nullptr)

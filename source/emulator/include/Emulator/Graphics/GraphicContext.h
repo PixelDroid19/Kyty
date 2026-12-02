@@ -222,6 +222,8 @@ struct GraphicContext
 	// VK_EXT_image_view_min_lod clamps sampled LOD per view; it carries the
 	// guest T# MIN_LOD, which streaming titles raise above non-resident mips.
 	bool image_view_min_lod_supported = false;
+	// VK_EXT_shader_image_atomic_int64 enables 64-bit integer atomics on R64_UINT storage images.
+	bool shader_image_int64_atomics_supported = false;
 	// VK_EXT_device_fault describes a device loss (faulting addresses, vendor fault codes).
 	bool device_fault_supported = false;
 	// Intel parts lose the device (engine reset, fixed-function units busy, shader units idle) in depth passes that

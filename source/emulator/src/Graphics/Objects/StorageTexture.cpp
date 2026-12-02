@@ -779,13 +779,19 @@ static void* create_func(GraphicContext* ctx, const uint64_t* params, const uint
 	VkFormat                    view_formats[24] = {};
 	VkImageFormatListCreateInfo format_list {};
 	format_list.sType           = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
-	format_list.viewFormatCount = VulkanColorTexelFormatList(image_info.format, view_formats, 24);
+	format_list.viewFormatCount = VulkanColorTexelFormatList(image_info.format, view_formats, 23);
+	const bool add_r64_view =
+	    ctx->shader_image_int64_atomics_supported && VulkanColorTexelBytes(image_info.format) == 8u && format_list.viewFormatCount < 24u;
+	if (add_r64_view)
+	{
+		view_formats[format_list.viewFormatCount++] = VK_FORMAT_R64_UINT;
+	}
 	format_list.pViewFormats    = view_formats;
 	bool mutable_format         = false;
 	if (format_list.viewFormatCount > 1u && image_info.pNext == nullptr)
 	{
 		auto mutable_info = image_info;
-		mutable_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+		mutable_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (add_r64_view ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u);
 		mutable_info.pNext = &format_list;
 		if (VulkanImageFormatSupported(ctx, mutable_info))
 		{
