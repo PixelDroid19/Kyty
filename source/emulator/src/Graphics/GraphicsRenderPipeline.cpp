@@ -1511,7 +1511,7 @@ void PipelineCache::SaveDriverCacheIfDue(bool force)
 {
 	if (m_driver_cache_checkpoint.valid())
 	{
-		if (!force && m_driver_cache_checkpoint.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+		if (m_driver_cache_checkpoint.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
 		{
 			return;
 		}
@@ -1561,16 +1561,9 @@ void PipelineCache::SaveDriverCacheIfDue(bool force)
 		    std::chrono::duration_cast<std::chrono::nanoseconds>(DebugStatsClock::now() - start).count());
 		return checkpoint;
 	};
-	if (force)
-	{
-		// Persist expensive (>=2s) compilations immediately before the next compile
-		// acquires PipelineCacheAccess() shared and starves an async checkpoint.
-		FinishDriverCacheCheckpoint(run_checkpoint());
-		return;
-	}
-
-	// Serializing and writing a large blob takes hundreds of milliseconds on a slow volume, so it
-	// never runs on the thread that missed.
+	// Serializing and writing a large blob takes hundreds of milliseconds on a slow volume, and
+	// PipelineCacheStoreSave takes PipelineCacheAccess() exclusively, which can wait behind
+	// background precompile workers; never block the command thread on it.
 	m_driver_cache_checkpoint = std::async(std::launch::async, std::move(run_checkpoint));
 }
 
