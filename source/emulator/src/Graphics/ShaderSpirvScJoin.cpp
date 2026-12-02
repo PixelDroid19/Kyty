@@ -1099,12 +1099,13 @@ static const ScJoinSkip* SkipAt(const std::vector<ScJoinSkip>& skips, uint32_t b
 
 // The arm closes at the join and the head guard at the target, so an edge
 // leaving either one must close with it:
-// - onto the target, only skips that share the join (a structured edge there
-//   would open a selection that merges after the guard closes);
+// - onto the target, skips that share the join, or a conditional branch inside
+//   the head (its sc_join merge closes before the head guard at the target);
 // - past the target, only loop or program exits, and from the head also
 //   skips whose arm closes at this target, before the guard.
 static bool SkipEdgesNest(const ShaderCode& code, const std::vector<ScJoinSkip>& skips, const ScJoinSkip& skip)
 {
+	const auto& instructions = code.GetInstructions();
 	for (const auto& label: code.GetLabels())
 	{
 		const uint32_t src = label.GetSrc();
@@ -1115,8 +1116,28 @@ static bool SkipEdgesNest(const ShaderCode& code, const std::vector<ScJoinSkip>&
 		}
 		const auto* other   = SkipAt(skips, src);
 		const bool  in_head = src >= skip.join;
-		if (dst == skip.target ? (other == nullptr || (!in_head && other->join != skip.join))
-		                       : !IsStructuredExit(code, src) && !(in_head && other != nullptr && other->join == skip.target))
+		if (dst == skip.target)
+		{
+			if (other != nullptr)
+			{
+				if (!in_head && other->join != skip.join)
+				{
+					return false;
+				}
+				continue;
+			}
+			const uint32_t idx = instruction_index(code, src);
+			const bool     head_conditional =
+			    in_head && idx < instructions.Size() && instruction_is_conditional_branch(instructions.At(idx)) &&
+			    operand_is_constant(instructions.At(idx).src[0]) && !code.ReadBlock(dst).is_discard &&
+			    !IsStructuredExit(code, src);
+			if (!head_conditional)
+			{
+				return false;
+			}
+			continue;
+		}
+		if (!IsStructuredExit(code, src) && !(in_head && other != nullptr && other->join == skip.target))
 		{
 			return false;
 		}

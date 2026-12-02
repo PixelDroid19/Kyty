@@ -206,7 +206,9 @@ void Spirv::WriteLabel(int index)
 
 	// Join skips: the skipping arms reconverge before the join, then the heads
 	// they skip end at their guard merges, which clear the flags for the next
-	// pass. Both close innermost (latest branch) first.
+	// pass. Both close innermost (latest branch) first. When sc_join merges
+	// share the target, head-local sc_joins (src >= skip.join) close inside
+	// the head guard before it, and outer sc_joins (src < skip.join) after it.
 	const auto& join_skips = ScJoinSkips(m_code);
 	for (auto skip = join_skips.rbegin(); skip != join_skips.rend(); ++skip)
 	{
@@ -217,15 +219,25 @@ void Spirv::WriteLabel(int index)
 			                                skip->branch, skip->branch);
 		}
 	}
+	Vector<ScJoinSkip> target_skips;
 	for (auto skip = join_skips.rbegin(); skip != join_skips.rend(); ++skip)
 	{
 		if (skip->target == inst.pc)
 		{
+			target_skips.Add(*skip);
+		}
+	}
+	if (target_skips.Size() > 0 && sc_join_order.Size() == 0)
+	{
+		for (uint32_t k = 0; k < target_skips.Size(); k++)
+		{
+			const uint32_t branch = target_skips[k].branch;
 			m_source += String8::FromPrintf("               OpBranch %%join_skip_guard_%04" PRIx32 "\n"
 			                                "       %%join_skip_guard_%04" PRIx32 " = OpLabel\n"
 			                                "               OpStore %%join_skip_%04" PRIx32 " %%false\n",
-			                                skip->branch, skip->branch, skip->branch);
+			                                branch, branch, branch);
 		}
+		target_skips.Clear();
 	}
 
 	// ----- Phase 1: loop-merge guest labels --------------------------------
@@ -261,34 +273,101 @@ void Spirv::WriteLabel(int index)
 		}
 	}
 
-	// ----- Phase 2: synthetic sc_join merges -------------------------------
+	// ----- Phase 2: synthetic sc_join merges (interleaved with target skip guards)
 	bool sc_joins_branch_to_guest = false;
 	if (sc_join_order.Size() > 0)
 	{
-		// Linear fallthrough (no loop merges) enters the owning sc_join.
+		// When target_skips are present, close head-local sc_joins (src >= skip.join)
+		// before their enclosing skip's guard, then the guard, then outer sc_joins.
+		const auto find_enclosing_skip = [&](uint32_t src, uint32_t parent) -> uint32_t
+		{
+			for (uint32_t k = 0; k < target_skips.Size(); k++)
+			{
+				if (src >= target_skips[k].join && (parent == kScJoinNoSource || parent < target_skips[k].join))
+				{
+					return k;
+				}
+			}
+			return target_skips.Size();
+		};
+		const auto emit_skip_guard = [&](uint32_t k)
+		{
+			const uint32_t branch = target_skips[k].branch;
+			m_source += String8::FromPrintf("       %%join_skip_guard_%04" PRIx32 " = OpLabel\n"
+			                                "               OpStore %%join_skip_%04" PRIx32 " %%false\n",
+			                                branch, branch);
+			labels_num++;
+			// Branch to the next outer skip guard, the innermost outer sc_join, or the guest label.
+			String8 guard_next;
+			if (k + 1u < target_skips.Size())
+			{
+				guard_next = String8::FromPrintf("join_skip_guard_%04" PRIx32, target_skips[k + 1u].branch);
+			} else
+			{
+				uint32_t outer_src = kScJoinNoSource;
+				for (uint32_t s = 0; s < sc_join_order.Size(); s++)
+				{
+					if (sc_join_order[s] < target_skips[k].join)
+					{
+						outer_src = sc_join_order[s];
+						break;
+					}
+				}
+				if (outer_src != kScJoinNoSource)
+				{
+					guard_next = ScJoinMergeName(inst.pc, outer_src);
+				} else if (guest_labels.Size() > 0)
+				{
+					guard_next               = guest_join;
+					sc_joins_branch_to_guest = true;
+					skip_branch_to_next      = true;
+				}
+			}
+			if (!guard_next.IsEmpty())
+			{
+				m_source += String8::FromPrintf("               OpBranch %%%s\n", guard_next.c_str());
+			}
+		};
+
+		// Linear fallthrough (no loop merges) enters the owning sc_join (or innermost
+		// skip guard when no sc_join sits inside its head).
 		if (loop_merges.Size() == 0 && pending_branch && !skip_branch_to_next)
 		{
 			const uint32_t owner = ScJoinFindOwner(m_code, prev.pc, inst.pc, sc_join_srcs);
 			const uint32_t entry_src =
 			    (owner != kScJoinNoSource) ? owner : sc_join_order[sc_join_order.Size() - 1];
-			m_source += String8::FromPrintf("               OpBranch %%%s\n",
-			                                ScJoinMergeName(inst.pc, entry_src).c_str());
+			if (target_skips.Size() > 0 && entry_src < target_skips[0].join)
+			{
+				m_source += String8::FromPrintf("               OpBranch %%join_skip_guard_%04" PRIx32 "\n", target_skips[0].branch);
+			} else
+			{
+				m_source += String8::FromPrintf("               OpBranch %%%s\n",
+				                                ScJoinMergeName(inst.pc, entry_src).c_str());
+			}
 			skip_branch_to_next = true;
 			pending_branch      = false;
 		}
 
-		// Materialize each sc_join as its own block. Inbound edges come from
-		// OpSelectionMerge / case closers / phase1, not linear sibling fallthrough.
+		// Materialize each sc_join as its own block, closing any target_skips whose
+		// head has ended (src < skip.join) before outer sc_joins.
+		uint32_t next_skip = 0;
 		for (uint32_t s = 0; s < sc_join_order.Size(); s++)
 		{
-			const uint32_t src    = sc_join_order[s];
+			const uint32_t src = sc_join_order[s];
+			while (next_skip < target_skips.Size() && src < target_skips[next_skip].join)
+			{
+				emit_skip_guard(next_skip++);
+			}
 			const auto     name   = ScJoinMergeName(inst.pc, src);
 			const uint32_t parent = ScJoinFindParent(m_code, src, inst.pc, sc_join_srcs);
-			// Root closes onto a real guest label when one exists; otherwise the
-			// root hosts the guest instruction body (no synthetic branch target).
-			const String8 next = (parent != kScJoinNoSource) ? ScJoinMergeName(inst.pc, parent)
-			                     : (guest_labels.Size() > 0) ? guest_join
-			                                                : String8();
+			const uint32_t enc    = find_enclosing_skip(src, parent);
+			// Root closes onto its enclosing skip guard if inside a head, else a real
+			// guest label when one exists; otherwise the root hosts the guest body.
+			const String8 next = (enc < target_skips.Size())
+			                         ? String8::FromPrintf("join_skip_guard_%04" PRIx32, target_skips[enc].branch)
+			                         : (parent != kScJoinNoSource) ? ScJoinMergeName(inst.pc, parent)
+			                         : (guest_labels.Size() > 0)   ? guest_join
+			                                                       : String8();
 
 			// Consume skip flag from phase1/owner entry.
 			skip_branch_to_next = false;
@@ -311,11 +390,15 @@ void Spirv::WriteLabel(int index)
 				m_source += String8::FromPrintf("               OpBranch %%%s\n", next.c_str());
 			}
 			labels_num++;
-			if (parent == kScJoinNoSource && !next.IsEmpty())
+			if (enc == target_skips.Size() && parent == kScJoinNoSource && !next.IsEmpty())
 			{
 				sc_joins_branch_to_guest = true;
 				skip_branch_to_next      = true; // guest_join OpLabel is next
 			}
+		}
+		while (next_skip < target_skips.Size())
+		{
+			emit_skip_guard(next_skip++);
 		}
 		pending_branch = false;
 	}
