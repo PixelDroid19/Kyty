@@ -3901,11 +3901,42 @@ static bool RangeIsPhysical(uint64_t vaddr, uint64_t size)
 	return Kernel::Memory::KernelQueryMappedRange(vaddr, size, &mapped) && mapped.kind == Kernel::Memory::KernelMappedRangeKind::Physical;
 }
 
+static bool RangeIsMappedReadable(uint64_t vaddr, uint64_t size, uint32_t* out_kind = nullptr)
+{
+	if (vaddr == 0u || size == 0u || vaddr > UINT64_MAX - (size - 1u))
+	{
+		if (out_kind != nullptr) { *out_kind = 98u; }
+		return false;
+	}
+	uint64_t       cur = vaddr;
+	const uint64_t end = vaddr + size;
+	while (cur < end)
+	{
+		Kernel::Memory::KernelMappedRange mapped {};
+		if (!Kernel::Memory::KernelQueryMappedRange(cur, 1u, &mapped) ||
+		    (mapped.kind != Kernel::Memory::KernelMappedRangeKind::Physical &&
+		     mapped.kind != Kernel::Memory::KernelMappedRangeKind::Flexible))
+		{
+			if (out_kind != nullptr) { *out_kind = 99u; }
+			return false;
+		}
+		const uint64_t seg_end = mapped.base + mapped.size;
+		if (seg_end <= cur)
+		{
+			if (out_kind != nullptr) { *out_kind = 97u; }
+			return false;
+		}
+		if (out_kind != nullptr) { *out_kind = static_cast<uint32_t>(mapped.kind); }
+		cur = seg_end < end ? seg_end : end;
+	}
+	return true;
+}
+
 // A sampled depth surface with HTILE reads its tiles' clear value where a tile is cleared. Its guest
 // bytes are the sampled values only when every word of its HTILE is one known clear word (zero: [0, 0];
 // 0xfffffff0: [1, 1]) and every sampled element of the single layer already holds that value.
 static bool HtileClearMatchesGuestDepth(uint64_t htile_addr, uint64_t depth_addr, uint32_t fmt, uint32_t width, uint32_t height,
-                                        uint32_t pitch, DepthMetaPatternSnapshot* out_pattern = nullptr)
+                                        uint32_t pitch, DepthMetaPatternSnapshot* out_pattern = nullptr, uint32_t* out_hmap = nullptr)
 {
 	const uint32_t bytes     = State::Gen5DepthSampleBytesPerElement(fmt);
 	const uint64_t layer     = State::Gen5DepthSampleLayerBytes(fmt, pitch, height);
@@ -3915,7 +3946,7 @@ static bool HtileClearMatchesGuestDepth(uint64_t htile_addr, uint64_t depth_addr
 	const uint32_t z_format  = fmt == 22u ? 3u : 1u;
 	if (htile_addr == 0u || bytes == 0u || layer == 0u ||
 	    !TileGetDepthSize(width, height, 0, z_format, 0, true, true, true, &stencil, &htile, &depth) || htile.size == 0u ||
-	    !RangeIsPhysical(htile_addr, htile.size) || !RangeIsPhysical(depth_addr, layer))
+	    !RangeIsMappedReadable(htile_addr, htile.size, out_hmap) || !RangeIsPhysical(depth_addr, layer))
 	{
 		return false;
 	}
@@ -4944,12 +4975,14 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				const bool source_ok = depth_source == GpuMemoryDepthD16Source::Guest ||
 				                       (depth_source == GpuMemoryDepthD16Source::StorageBuffer && fmt == 7u && depth == 1u);
 				DepthMetaPatternSnapshot htile_pattern {};
+				uint32_t                 htile_map = 0u;
+				const uint64_t           htile_addr = static_cast<uint64_t>(r.MetaAddr()) << 8u;
 				const bool has_metadata =
 				    r.MetaCompress() && r.MetaAddr() != 0u &&
 				    (r.Depth() != 0u ||
-				     !HtileClearMatchesGuestDepth(static_cast<uint64_t>(r.MetaAddr()) << 8u, addr, fmt,
-				                                  static_cast<uint32_t>(width), static_cast<uint32_t>(height),
-				                                  static_cast<uint32_t>(pitch), &htile_pattern));
+				     !HtileClearMatchesGuestDepth(htile_addr, addr, fmt, static_cast<uint32_t>(width),
+				                                  static_cast<uint32_t>(height), static_cast<uint32_t>(pitch), &htile_pattern,
+				                                  &htile_map));
 				const bool shape_ok =
 				    State::CanMaterializeGen5DepthSample(
 				        fmt, tile, static_cast<uint32_t>(r.Type()), static_cast<uint32_t>(r.Depth()),
@@ -4964,13 +4997,13 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				                  ? 0
 				                  : std::snprintf(depth_refusal, sizeof(depth_refusal),
 				                                  " physical=%d mapped_kind=%u source=%u shape=%d rtype=%u swz=0x%x bc=%u bl=%u ll=%u mm=%u "
-				                                  "msaa=%d meta=%d mc=%d hkind=%u hword=0x%08x overlaps=%u:",
+				                                  "msaa=%d meta=%d mc=%d haddr=0x%012" PRIx64 " hmap=%u hkind=%u hword=0x%08x overlaps=%u:",
 				                                  physical_ok ? 1 : 0, static_cast<uint32_t>(mapped.kind), static_cast<uint32_t>(depth_source),
 				                                  shape_ok ? 1 : 0, static_cast<uint32_t>(r.Type()), swizzle,
 				                                  static_cast<uint32_t>(r.BCSwizzle()), static_cast<uint32_t>(r.BaseLevel()),
 				                                  static_cast<uint32_t>(r.LastLevel()), static_cast<uint32_t>(r.MaxMip()),
-				                                  r.MsaaDepth() ? 1 : 0, has_metadata ? 1 : 0, r.MetaCompress() ? 1 : 0,
-				                                  static_cast<uint32_t>(htile_pattern.kind), htile_pattern.first_word,
+				                                  r.MsaaDepth() ? 1 : 0, has_metadata ? 1 : 0, r.MetaCompress() ? 1 : 0, htile_addr,
+				                                  htile_map, static_cast<uint32_t>(htile_pattern.kind), htile_pattern.first_word,
 				                                  overlaps_ok ? overlaps.total_count : 0u);
 				for (uint32_t entry = 0; overlaps_ok && entry < overlaps.entry_count && written > 0 &&
 				                         static_cast<size_t>(written) < sizeof(depth_refusal);
