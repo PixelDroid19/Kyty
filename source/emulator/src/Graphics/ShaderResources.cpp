@@ -5617,8 +5617,9 @@ static bool ShaderAssembledDescriptorWords(const ShaderBindScalarScope& scope, u
 	return true;
 }
 
-// One storage resource per distinct descriptor and V# register; a store or
-// atomic through any consumer makes it writable.
+// One storage resource per distinct 4-word V# descriptor; assembled consumers
+// materialize metadata by resource index, so the same V# loaded into different
+// SGPRs shares one binding. A store or atomic through any consumer makes it writable.
 static int ShaderAddAssembledStorageResource(ShaderStorageResources* resources, const std::array<uint32_t, 4>& words, int api_register,
                                              bool writes, bool typed)
 {
@@ -5630,8 +5631,7 @@ static int ShaderAddAssembledStorageResource(ShaderStorageResources* resources, 
 	const auto access = typed ? ShaderStorageAccess::Typed : ShaderStorageAccess::Raw;
 	for (int i = 0; i < resources->buffers_num; ++i)
 	{
-		if (resources->dynamic_sload[i] && resources->start_register[i] == api_register &&
-		    ShaderStorageResourcesEqual(resources->buffers[i], resource))
+		if (ShaderStorageResourcesEqual(resources->buffers[i], resource))
 		{
 			if (writes)
 			{
