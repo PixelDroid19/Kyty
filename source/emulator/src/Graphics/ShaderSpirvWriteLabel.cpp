@@ -333,7 +333,24 @@ void Spirv::WriteLabel(int index)
 		// skip guard when no sc_join sits inside its head).
 		if (loop_merges.Size() == 0 && pending_branch && !skip_branch_to_next)
 		{
-			const uint32_t owner = ScJoinFindOwner(m_code, prev.pc, inst.pc, sc_join_srcs);
+			// An empty fallthrough block directly after a conditional branch whose
+			// merge is at inst.pc must close that branch's own sc_join first.
+			uint32_t owner = kScJoinNoSource;
+			if (instruction_is_conditional_branch(prev))
+			{
+				for (uint32_t s = 0; s < sc_join_srcs.Size(); s++)
+				{
+					if (sc_join_srcs[s] == prev.pc)
+					{
+						owner = prev.pc;
+						break;
+					}
+				}
+			}
+			if (owner == kScJoinNoSource)
+			{
+				owner = ScJoinFindOwner(m_code, prev.pc, inst.pc, sc_join_srcs);
+			}
 			const uint32_t entry_src =
 			    (owner != kScJoinNoSource) ? owner : sc_join_order[sc_join_order.Size() - 1];
 			if (target_skips.Size() > 0 && entry_src < target_skips[0].join)
