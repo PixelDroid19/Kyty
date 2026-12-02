@@ -6447,10 +6447,11 @@ static bool TBufferFloatLoadSupported(const ShaderInstruction& inst, uint8_t com
 // Gen5 typed load through a V# that no binding describes. The supported
 // formats are unconverted 32-bit floats, so the element dwords are read as
 // stored; the instruction's format sizes the element for the range check.
-// Vertex stages keep the stream resolver, which owns the fetched stream V#s.
+// Vertex stages with an embedded fetch shader keep the stream resolver, which owns the fetched stream V#s.
 static bool tbuffer_load_uses_guest_address(const Spirv* spirv, const ShaderInstruction& inst)
 {
-	return Config::IsNextGen() && spirv->GetVsInputInfo() == nullptr && buffer_descriptor_is_runtime(spirv, inst) &&
+	const auto* vs_info = spirv->GetVsInputInfo();
+	return Config::IsNextGen() && (vs_info == nullptr || !vs_info->fetch_embedded) && buffer_descriptor_is_runtime(spirv, inst) &&
 	       spirv->UsesGuestDeviceAddress();
 }
 
