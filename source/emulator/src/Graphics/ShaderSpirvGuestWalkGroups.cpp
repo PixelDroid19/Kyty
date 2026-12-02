@@ -23,11 +23,11 @@ namespace Kyty::Libs::Graphics {
 
 namespace {
 
-// Each inlined walk adds to the driver's register allocation, and modules with even
-// ~250 inlined walks can spend >100 s in spilling register allocation on host drivers.
-// Grouping and folding above 96 walks keeps compile times bounded while leaving small
-// shaders untouched.
-constexpr uint32_t kGuestWalkBudget = 96;
+// Each inlined walk adds to the driver's register allocation, and large split-wave
+// modules with even ~80 inlined walks can exceed 35 s in register allocation on host
+// drivers. Grouping and folding above 32 walks keeps compile times bounded while
+// leaving small shaders untouched.
+constexpr uint32_t kGuestWalkBudget = 32;
 // One translation inlines two walks: the range walk and the slot loop.
 constexpr uint32_t kWalksPerTranslation = 2;
 constexpr size_t   kMaxGroups           = 8;
