@@ -2135,7 +2135,8 @@ VulkanPipeline* PipelineCache::CreatePipeline(CommandBuffer* recording_buffer, V
 		}
 	}
 
-	if (vs_input_info->position1_usage == ShaderVertexPosition1Usage::ClipDistance0)
+	if (vs_input_info->position1_usage == ShaderVertexPosition1Usage::ClipDistance0 ||
+	    vs_input_info->position1_usage == ShaderVertexPosition1Usage::ClipDistances4)
 	{
 		VkPhysicalDeviceFeatures features {};
 		vkGetPhysicalDeviceFeatures(gctx->physical_device, &features);

@@ -1753,6 +1753,15 @@ void Spirv::WriteTypes()
             %gl_PerVertex = OpTypeStruct %v4float %float %_arr_float_uint_1 %_arr_float_uint_1
 %_ptr_Output_gl_PerVertex = OpTypePointer Output %gl_PerVertex
 )";
+	static const char* vertex_types_clip4 = R"(
+            %array_length = OpConstant %uint 1
+       %clip_array_length = OpConstant %uint 4
+        %int_per_vertex_0 = OpConstant %int 0
+       %_arr_float_uint_1 = OpTypeArray %float %array_length
+       %_arr_float_uint_4 = OpTypeArray %float %clip_array_length
+            %gl_PerVertex = OpTypeStruct %v4float %float %_arr_float_uint_4 %_arr_float_uint_1
+%_ptr_Output_gl_PerVertex = OpTypePointer Output %gl_PerVertex
+)";
 	static const char* vertex_clip_probe_types = R"(
 	               %VertexClipProbeRawStats = OpTypeStruct %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint
 %_ptr_StorageBuffer_VertexClipProbeRawStats = OpTypePointer StorageBuffer %VertexClipProbeRawStats
@@ -1793,7 +1802,7 @@ static const char* compute_types = R"(
 
 	switch (HostType())
 	{
-		case ShaderType::Vertex: m_source += vertex_types; break;
+		case ShaderType::Vertex: m_source += (VertexClipDistanceCount() == 4u ? vertex_types_clip4 : vertex_types); break;
 		case ShaderType::Pixel:
 			m_source += pixel_types;
 			m_source += "%_ptr_Input_bool = OpTypePointer Input %bool\n";

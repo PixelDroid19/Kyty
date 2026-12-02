@@ -398,12 +398,18 @@ public:
 		}
 		return false;
 	}
-	[[nodiscard]] bool UsesVertexClipDistance0Export() const
+	[[nodiscard]] uint32_t VertexClipDistanceCount() const
 	{
-		if (m_code.GetType() != ShaderType::Vertex || m_vs_input_info == nullptr ||
-		    m_vs_input_info->position1_usage != ShaderVertexPosition1Usage::ClipDistance0)
+		if (m_code.GetType() != ShaderType::Vertex || m_vs_input_info == nullptr)
 		{
-			return false;
+			return 0u;
+		}
+		const uint32_t count = m_vs_input_info->position1_usage == ShaderVertexPosition1Usage::ClipDistance0
+		                           ? 1u
+		                           : (m_vs_input_info->position1_usage == ShaderVertexPosition1Usage::ClipDistances4 ? 4u : 0u);
+		if (count == 0u)
+		{
+			return 0u;
 		}
 		for (const auto& inst: m_code.GetInstructions())
 		{
@@ -413,11 +419,12 @@ public:
 			     inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3 ||
 			     inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done))
 			{
-				return true;
+				return count;
 			}
 		}
-		return false;
+		return 0u;
 	}
+	[[nodiscard]] bool UsesVertexClipDistance0Export() const { return VertexClipDistanceCount() > 0u; }
 	[[nodiscard]] uint32_t GetGraphicsProbeDescriptorSet() const;
 
 	void                                       SetVsInputInfo(const ShaderVertexInputInfo* input_info) { m_vs_input_info = input_info; }

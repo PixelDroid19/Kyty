@@ -1064,28 +1064,44 @@ KYTY_RECOMPILER_FUNC(Recompile_Exp_Pos1OffOffVsrc0Off)
 	{
 		const uint32_t expected_mask = full_pos1 ? 0xfu : 1u;
 		const int      expected_srcs = full_pos1 ? 4 : 1;
-		if (!Config::IsNextGen() || !spirv->UsesVertexClipDistance0Export() || inst.exp_enable_mask != expected_mask ||
-		    inst.exp_control != (final_pos1 ? 2u : 0u) || inst.src_num != expected_srcs || inst.src[0].type != ShaderOperandType::Vgpr ||
-		    inst.src[0].size != 1 || ((inst.raw_word >> 4u) & 0x3fu) != 13u || (inst.raw_word & 0xfu) != expected_mask ||
+		const uint32_t clip_count    = spirv->VertexClipDistanceCount();
+		if (!Config::IsNextGen() || clip_count == 0u || (clip_count > 1u && !full_pos1) || inst.exp_enable_mask != expected_mask ||
+		    inst.exp_control != (final_pos1 ? 2u : 0u) || inst.src_num != expected_srcs ||
+		    ((inst.raw_word >> 4u) & 0x3fu) != 13u || (inst.raw_word & 0xfu) != expected_mask ||
 		    ((inst.raw_word >> 10u) & 7u) != inst.exp_control)
 		{
 			return false;
 		}
-		static const char* clip_distance = R"(
-%clip_exec_<index> = OpLoad %uint %exec_lo
-%clip_active_<index> = OpINotEqual %bool %clip_exec_<index> %uint_0
-               OpSelectionMerge %clip_merge_<index> None
-               OpBranchConditional %clip_active_<index> %clip_export_<index> %clip_merge_<index>
-%clip_export_<index> = OpLabel
-%clip_source_<index> = OpLoad %float %<source>
-%clip_target_<index> = OpAccessChain %_ptr_Output_float %outPerVertex %int_2 %int_0
-               OpStore %clip_target_<index> %clip_source_<index>
-               OpBranch %clip_merge_<index>
-%clip_merge_<index> = OpLabel
-)";
-		*dst_source += String8(clip_distance)
-		                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
-		                   .ReplaceStr("<source>", operand_variable_to_str(inst.src[0]).value);
+		for (uint32_t c = 0; c < clip_count; ++c)
+		{
+			if (inst.src[c].type != ShaderOperandType::Vgpr || inst.src[c].size != 1)
+			{
+				return false;
+			}
+		}
+		const auto index_str = String8::FromPrintf("%u", index);
+		*dst_source += String8::FromPrintf(
+		    "%%clip_exec_%s = OpLoad %%uint %%exec_lo\n"
+		    "%%clip_active_%s = OpINotEqual %%bool %%clip_exec_%s %%uint_0\n"
+		    "               OpSelectionMerge %%clip_merge_%s None\n"
+		    "               OpBranchConditional %%clip_active_%s %%clip_export_%s %%clip_merge_%s\n"
+		    "%%clip_export_%s = OpLabel\n",
+		    index_str.c_str(), index_str.c_str(), index_str.c_str(), index_str.c_str(), index_str.c_str(), index_str.c_str(),
+		    index_str.c_str(), index_str.c_str());
+		for (uint32_t c = 0; c < clip_count; ++c)
+		{
+			const auto suffix = c == 0u ? String8() : String8::FromPrintf("_%u", c);
+			*dst_source += String8::FromPrintf(
+			    "%%clip_source_%s%s = OpLoad %%float %%%s\n"
+			    "%%clip_target_%s%s = OpAccessChain %%_ptr_Output_float %%outPerVertex %%int_2 %%int_%u\n"
+			    "               OpStore %%clip_target_%s%s %%clip_source_%s%s\n",
+			    index_str.c_str(), suffix.c_str(), operand_variable_to_str(inst.src[c]).value.c_str(), index_str.c_str(), suffix.c_str(), c,
+			    index_str.c_str(), suffix.c_str(), index_str.c_str(), suffix.c_str());
+		}
+		*dst_source += String8::FromPrintf(
+		    "               OpBranch %%clip_merge_%s\n"
+		    "%%clip_merge_%s = OpLabel\n",
+		    index_str.c_str(), index_str.c_str());
 		return true;
 	}
 	const auto& layer_src     = full_pos1 ? inst.src[2] : inst.src[0];

@@ -1492,6 +1492,7 @@ enum class ShaderVertexPosition1Usage : uint32_t
 	Unknown,
 	RenderTargetLayer,
 	ClipDistance0,
+	ClipDistances4,
 };
 
 [[nodiscard]] ShaderVertexPosition1Usage ShaderDecodeVertexPosition1Usage(uint32_t position_format, uint32_t output_control,
