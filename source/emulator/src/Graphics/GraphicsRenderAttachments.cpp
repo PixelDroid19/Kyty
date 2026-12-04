@@ -177,9 +177,11 @@ static bool ResolveComputeColorFillIdentity(uint64_t address, uint64_t size, Com
 		const auto& entry = provenance.entries[i];
 		// Exact color-image aliases (render targets, display buffers and sampled copies of the same bytes)
 		// receive the fill; any other alias has no proven representation of it and refuses it, unless
-		// the mode skips partial aliases.
+		// the mode skips partial aliases. A uniform fill also reaches an exact storage image of the bytes,
+		// which a buffer store alone never updates; color metadata has no representation in one.
 		const bool image_alias = entry.type == GpuMemoryObjectType::RenderTexture || entry.type == GpuMemoryObjectType::VideoOutBuffer ||
-		                         entry.type == GpuMemoryObjectType::Texture;
+		                         entry.type == GpuMemoryObjectType::Texture ||
+		                         (aliases == ComputeFillAliases::SkipPartial && entry.type == GpuMemoryObjectType::StorageTexture);
 		if (aliases == ComputeFillAliases::SkipPartial && entry.relation != GpuMemoryOverlapType::Equals &&
 		    (image_alias || entry.type == GpuMemoryObjectType::StorageTexture || entry.type == GpuMemoryObjectType::DepthStencilBuffer))
 		{
@@ -275,7 +277,9 @@ static bool ClearColorImageAliases(CommandBuffer* buffer, uint64_t address, uint
 		bool duplicate = false;
 		for (uint32_t j = 0; j < i; ++j) { duplicate = duplicate || images[j]->image == image->image; }
 		if (duplicate) { continue; }
-		const auto restore_layout = image->layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : image->layout;
+		const bool storage_image  = image->type == VulkanImageType::StorageTexture;
+		const auto defined_layout = storage_image ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		const auto restore_layout = image->layout == VK_IMAGE_LAYOUT_UNDEFINED ? defined_layout : image->layout;
 		TransitionColorImage(vk_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
 		                     VK_PIPELINE_STAGE_TRANSFER_BIT);
 		// A uniform fill gives every texel of every level and layer the same value.
@@ -284,6 +288,7 @@ static bool ClearColorImageAliases(CommandBuffer* buffer, uint64_t address, uint
 		TransitionColorImage(vk_buffer, image, restore_layout, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 		                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 	}
+		if (storage_image) { MarkStorageTextureWritten(image); }
 	GpuMemoryResetHash(&address, &size, 1, GpuMemoryObjectType::RenderTexture);
 	GpuMemoryResetHash(&address, &size, 1, GpuMemoryObjectType::VideoOutBuffer);
 	GpuMemoryResetHash(&address, &size, 1, GpuMemoryObjectType::Texture);
@@ -606,7 +611,11 @@ bool PropagateComputeUniformColorFill(CommandBuffer* buffer, const ComputeUnifor
 	if (!ResolveComputeColorFillIdentity(fill.address, fill.size, &identity, true, ComputeFillAliases::SkipPartial)) { return false; }
 	g_compute_color_fills.DiscardOverlaps(identity.address, identity.size);
 	g_color_block_heads.DiscardOverlaps(identity.address, identity.size);
-	const auto images = FindComputeColorFillImages(buffer, identity.address, identity.size);
+	auto images = FindComputeColorFillImages(buffer, identity.address, identity.size);
+	for (const auto& object: GpuMemoryFindEqualObjectsForSubmission(buffer, identity.address, identity.size, GpuMemoryObjectType::StorageTexture))
+	{
+		images.Add(static_cast<StorageTextureVulkanImage*>(object.obj));
+	}
 	if (!images.IsEmpty()) { return ApplyComputeColorFillImages(buffer, identity, words, images); }
 	SubmissionId submission;
 	if (!buffer->GetSubmissionId(&submission)) { return false; }

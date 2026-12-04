@@ -3743,6 +3743,12 @@ static std::atomic<uint64_t> g_storage_write_generation {0};
 // storage image with fewer layers. Storage images are not written back, so the
 // guest upload of the array holds stale bytes for those layers; copy them from
 // the newest such image written after the upload. Each guest slice holds its
+void MarkStorageTextureWritten(VulkanImage* image)
+{
+	image->storage_write_stamp = VulkanImageNextStamp();
+	g_storage_write_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
 // whole mip chain, so the prefix layers carry every level.
 static bool CopyNewerStoragePrefixLayers(CommandBuffer* buffer, VulkanImage* tex, uint64_t addr, uint32_t fmt, uint32_t width,
                                          uint32_t height, uint32_t pitch, uint32_t levels, uint32_t tile, uint32_t layers)
@@ -5350,8 +5356,7 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 			if (tex != nullptr && textures.desc[i].usage != ShaderTextureUsage::ReadOnly)
 			{
 				effects->side_work = true;
-				tex->storage_write_stamp = VulkanImageNextStamp();
-				g_storage_write_generation.fetch_add(1, std::memory_order_relaxed);
+				MarkStorageTextureWritten(tex);
 			}
 			const bool atomic_64bit_view = textures.desc[i].atomic_64bit && tex != nullptr && tex->format == VK_FORMAT_R32G32_UINT &&
 			                               g_render_ctx->GetGraphicCtx()->shader_image_int64_atomics_supported;

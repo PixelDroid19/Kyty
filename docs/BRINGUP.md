@@ -39,6 +39,7 @@ spans titles goes in `docs/bringup/cross-title.md`.
   - Role-playing title menu defect (2026-10-08, deferred; not gameplay)
   - UE4 JRPG startup frontier (2026-10-07, not gameplay)
 - [Robot platformer](titles/robot-platformer.md)
+  - Robot platformer: the world map lost the device when a per-cell list head grid missed its compute clear (2026-12-04, fixed)
   - Robot platformer: 8-lane wave32 split parts hold the dunes landing view at 29.8-30.6 ms a frame against 38.8 ms with 16-lane parts; the second rock stays at about 36 ms (2026-11-19, measured)
   - Robot platformer: BVH fetch merge and loop-enclosing selection cut drop 0x3666fa39 from 16.4 to 6.0 ms and lift the dunes cliff to 31.9-33.6 fps (2026-11-18, fixed)
   - Robot platformer: dunes baseline re-measured with the 2026-11-14 probe, GPU-bound with the lighting program on both builds, no GPU regression seen at about 350 draws (one base block per arm) (2026-11-18, measured)

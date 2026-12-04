@@ -6,6 +6,68 @@ Records moved verbatim from `docs/BRINGUP.md`, newest first. The bring-up
 manual keeps the invariants, methodology, frontier and an index of every
 record. Titles are named by PS5 content ID and public name (`AGENTS.md`).
 
+## Robot platformer: the world map lost the device when a per-cell list head grid missed its compute clear (2026-12-04, fixed)
+
+Intel Arc A770, Mesa 26.3.0 (`git-34ad0a45aa`), Linux 7.3.6, `60 fps`
+present limit. Route: boot and eight cross taps from present 600 (Continue,
+world map reached at about 55 s).
+
+- **Symptom.** The device was lost about 71 s after boot, on the world map,
+  in every run on a fresh private shader cache.
+- **Mechanism.** Compute kernel `bf631bd5` (64 lanes, 4096 groups) walks one
+  linked list per cell: the head comes from a 128x128 R32_UINT tile-27 image at
+  `0x55c010000`, read through a sampled view, the nodes from a stride-8 buffer
+  at `0x55ac08000` (`buffer_load_dwordx2 idxen`), and the walk ends at a zero
+  next index. Pixel shader `b3168345` builds the lists: `ds_append` on GDS
+  (M0 base 0, offset 20) gives each fragment a node index, `image_atomic_swap`
+  puts it in the head grid, and `buffer_store_dwordx2` writes the node with
+  the old head as its next index. Every frame, before that pixel shader,
+  compute kernel `4c97f40f` zeroes the same 64 KiB through a stride-16
+  buffer: it is the first form of the ordered uniform fill
+  (`docs/graphics-compute-uniform-color-fill.md`). The fill resolver refused
+  any fill whose range had an exact storage-image alias, so the storage image
+  kept the previous frame's heads. With node indices starting again from a
+  small value each frame, a stale head can name a node that is rewritten
+  later in the same frame, and the walk cycles.
+- **Evidence.**
+  - A temporary cap on the walk loop of `bf631bd5` removed the device loss.
+  - A bind log of the grid address shows only two users, in this order each
+    frame: the pixel shader's storage bind, then the kernel's sampled bind.
+    The fill reaches the bytes only through a writable storage buffer of
+    exactly that range, bound by `4c97f40f` before the pixel shader.
+  - A temporary GDS read-back by recorded copy showed the append counter
+    at 800-7,400 per sample, rising and falling between frames.
+- **Fix.** For the uniform fill, an exact storage image of the filled range
+  is cleared together with the color aliases (`ResolveComputeColorFillIdentity`
+  and `PropagateComputeUniformColorFill`, `GraphicsRenderAttachments.cpp`).
+  The image returns to the general layout and its storage write stamp
+  advances. Color metadata clears still refuse a storage-image alias.
+- **Verified.**
+  - One 141 s run on a new private cache, without the loop cap: no device
+    loss and no devcoredump. Presents reached 852, 1,178 and 1,441 at 60,
+    100 and 135 s.
+  - A temporary log at the fill showed zero words on queue 8, propagated on
+    every logged frame.
+  - `EmulatorComputeColorFill.*`: 19 tests pass.
+- **Excluded while localizing.**
+  - GDS memory type. A host-visible GDS buffer and a device-local one both
+    lost the device at 71 s, each on its own fresh cache.
+  - A run on a cache written while the loop cap was active seemed to pass
+    with device-local GDS, but that pass is not evidence: the cap had been
+    compiled into the cached kernels.
+- **Open.**
+  - What restarts the GDS append counter (dword 5) each frame is not
+    identified. No command-processor clear, copy or write reaches it, and no
+    other parsed shader appends with base 0.
+  - The world map ran at about 8 fps late in the run; no earlier build was
+    measured on this route.
+  - The dunes frame rate was not re-measured: the recorded dunes routes are
+    no longer available.
+  - This grid is the one the 2026-10-27 record below set aside ("a different
+    structure, not the one the looping kernel walks"). That remains true for
+    the kernel of that record; `bf631bd5` is a different kernel and does walk
+    this grid.
+
 ## Robot platformer: BVH fetch merge and loop-enclosing selection cut drop 0x3666fa39 from 16.4 to 6.0 ms and lift the dunes cliff to 31.9-33.6 fps (2026-11-18, fixed)
 
 Intel Arc A770, Mesa 26.3.0 (`git-34ad0a45aa`) on Linux 7.3.4, `60 fps`
