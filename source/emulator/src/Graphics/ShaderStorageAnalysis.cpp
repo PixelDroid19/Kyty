@@ -423,6 +423,30 @@ std::shared_ptr<const std::vector<ShaderImageCopyRead>> ShaderCodeResourceMemo::
 	return m_image_copy_reads.emplace(layout, std::move(reads)).first->second;
 }
 
+std::shared_ptr<const std::vector<int32_t>> ShaderCodeResourceMemo::ImageStorageOrigins(const ShaderCode&          code,
+                                                                                        const ShaderBindResources& bind,
+                                                                                        int user_data_register_base) const
+{
+	// A program sees few binding layouts; the bound only guards against churn.
+	constexpr size_t                  kMaxLayouts = 64;
+	thread_local std::vector<int32_t> layout;
+	ShaderImageCopyLayoutInto(bind, user_data_register_base, &layout);
+	{
+		std::shared_lock<std::shared_mutex> lock(m_mutex);
+		if (const auto it = m_image_storage_origins.find(layout); it != m_image_storage_origins.end())
+		{
+			return it->second;
+		}
+	}
+	auto origins = std::make_shared<const std::vector<int32_t>>(ShaderAnalyzeImageStorageOrigins(code, bind, user_data_register_base));
+	std::unique_lock<std::shared_mutex> lock(m_mutex);
+	if (m_image_storage_origins.size() >= kMaxLayouts)
+	{
+		m_image_storage_origins.clear();
+	}
+	return m_image_storage_origins.emplace(layout, std::move(origins)).first->second;
+}
+
 ShaderStorageUseEvidence AnalyzeShaderStorageUse(const ShaderCode& code, int start_register, const ShaderCodeResourceMemo* memo)
 {
 	return memo != nullptr ? memo->StorageUse(code, start_register) : AnalyzeShaderStorageUse(code, start_register);

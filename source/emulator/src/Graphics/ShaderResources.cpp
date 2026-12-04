@@ -5122,18 +5122,71 @@ bool ShaderBindlessLoadHasNonConsumerReader(const ShaderCode& code, const Shader
 
 } // namespace
 
+std::shared_ptr<const ShaderControlFlowGraph> ShaderCodeResourceMemo::ControlFlowGraph(const ShaderCode& code) const
+{
+	{
+		std::shared_lock<std::shared_mutex> lock(m_mutex);
+		if (m_cfg != nullptr)
+		{
+			return m_cfg;
+		}
+	}
+	auto                                cfg = std::make_shared<const ShaderControlFlowGraph>(ShaderBuildControlFlowGraph(code));
+	std::unique_lock<std::shared_mutex> lock(m_mutex);
+	if (m_cfg == nullptr)
+	{
+		m_cfg = std::move(cfg);
+	}
+	return m_cfg;
+}
+
+const ShaderReachingBindlessLoads& ShaderCodeResourceMemo::ReachingBindlessLoads(const ShaderCode& code, uint32_t index, int reg,
+                                                                                 int dwords, bool sampler) const
+{
+	const auto key = std::make_tuple(index, reg, dwords, sampler);
+	{
+		std::shared_lock<std::shared_mutex> lock(m_mutex);
+		if (const auto found = m_reaching_bindless_loads.find(key); found != m_reaching_bindless_loads.end())
+		{
+			return found->second;
+		}
+	}
+	const auto                  cfg = ControlFlowGraph(code);
+	ShaderReachingBindlessLoads reaching;
+	reaching.found = ShaderCollectReachingBindlessLoads(code, *cfg, index, reg, dwords, sampler, &reaching.loads);
+	std::unique_lock<std::shared_mutex> lock(m_mutex);
+	return m_reaching_bindless_loads.emplace(key, std::move(reaching)).first->second;
+}
+
 void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResources* bind, const HW::UserSgprInfo& user_sgpr,
                                         uint16_t user_sgpr_count, int user_data_register_base, const ShaderScalarFlow& scalar_flow,
-                                        const ShaderCodeResourceMemo* /*memo*/)
+                                        const ShaderCodeResourceMemo* memo)
 {
 	EXIT_IF(bind == nullptr);
 	bind->bindless_heap = {};
-	if (!ShaderIndexInstructions(code).has_image_reads)
+	const bool has_image_reads =
+	    memo != nullptr ? memo->InstructionIndices(code).has_image_reads : ShaderIndexInstructions(code).has_image_reads;
+	if (!has_image_reads)
 	{
 		return;
 	}
 	const auto& instructions = code.GetInstructions();
 	const auto& entry_values = scalar_flow.holding_entry_value;
+
+	// Every draw of a program repeats the code-only analyses below; the memo keeps them.
+	std::shared_ptr<const std::vector<int32_t>> storage_origins;
+	const auto                                  storage_descriptor = [&](uint32_t index)
+	{
+		if (memo == nullptr)
+		{
+			return ShaderFindImageStorageTextureDescriptor(code, index, *bind, user_data_register_base);
+		}
+		if (storage_origins == nullptr)
+		{
+			storage_origins = memo->ImageStorageOrigins(code, *bind, user_data_register_base);
+		}
+		return ShaderImageStorageDescriptorWithUsage((*storage_origins)[index], *bind);
+	};
 
 	// Quick pre-check: see if any image-read instruction has an unresolved T# or S#.
 	bool any_unresolved = false;
@@ -5146,7 +5199,7 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 		}
 		const bool tex_resolved =
 		    ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base) >= 0 ||
-		    ShaderFindImageStorageTextureDescriptor(code, index, *bind, user_data_register_base) >= 0 ||
+		    storage_descriptor(index) >= 0 ||
 		    ShaderImageReadsZeroResource(*bind, inst) ||
 		    ShaderImageWriteTargetsZeroResource(*bind, inst);
 		const bool needs_sampler = ShaderInstructionUsesImageSampler(inst.type);
@@ -5162,11 +5215,22 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 		return;
 	}
 
-	const auto cfg = ShaderBuildControlFlowGraph(code);
-	if (!cfg.Structurable())
+	const auto cfg = memo != nullptr ? memo->ControlFlowGraph(code)
+	                                 : std::make_shared<const ShaderControlFlowGraph>(ShaderBuildControlFlowGraph(code));
+	if (!cfg->Structurable())
 	{
 		return;
 	}
+	const auto reaching_loads = [&](uint32_t index, int reg, int dwords, bool sampler, std::vector<uint32_t>* out)
+	{
+		if (memo == nullptr)
+		{
+			return ShaderCollectReachingBindlessLoads(code, *cfg, index, reg, dwords, sampler, out);
+		}
+		const auto& reaching = memo->ReachingBindlessLoads(code, index, reg, dwords, sampler);
+		*out                 = reaching.loads;
+		return reaching.found;
+	};
 
 	uint64_t tex_heap_base   = 0;
 	uint64_t tex_heap_bytes  = 0;
@@ -5208,7 +5272,7 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 		}
 		const bool tex_resolved =
 		    ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base) >= 0 ||
-		    ShaderFindImageStorageTextureDescriptor(code, index, *bind, user_data_register_base) >= 0 ||
+		    storage_descriptor(index) >= 0 ||
 		    ShaderImageReadsZeroResource(*bind, inst) ||
 		    ShaderImageWriteTargetsZeroResource(*bind, inst);
 		const bool needs_sampler = ShaderInstructionUsesImageSampler(inst.type);
@@ -5227,7 +5291,7 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 			{
 				continue;
 			}
-			if (!ShaderCollectReachingBindlessLoads(code, cfg, index, inst.src[1].register_id, 8, false, &tex_writers))
+			if (!reaching_loads(index, inst.src[1].register_id, 8, false, &tex_writers))
 			{
 				continue;
 			}
@@ -5236,7 +5300,7 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 			{
 				uint64_t b = 0;
 				uint64_t n = 0;
-				if (!ShaderResolveBindlessLoadHeap(code, cfg, w, false, user_sgpr, user_sgpr_count, user_data_register_base, entry_values,
+				if (!ShaderResolveBindlessLoadHeap(code, *cfg, w, false, user_sgpr, user_sgpr_count, user_data_register_base, entry_values,
 				                                   &b, &n))
 				{
 					all_match = false;
@@ -5266,7 +5330,7 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 			{
 				continue;
 			}
-			if (!ShaderCollectReachingBindlessLoads(code, cfg, index, inst.src[2].register_id, 4, true, &samp_writers))
+			if (!reaching_loads(index, inst.src[2].register_id, 4, true, &samp_writers))
 			{
 				continue;
 			}
@@ -5275,7 +5339,7 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 			{
 				uint64_t b = 0;
 				uint64_t n = 0;
-				if (!ShaderResolveBindlessLoadHeap(code, cfg, w, true, user_sgpr, user_sgpr_count, user_data_register_base, entry_values,
+				if (!ShaderResolveBindlessLoadHeap(code, *cfg, w, true, user_sgpr, user_sgpr_count, user_data_register_base, entry_values,
 				                                   &b, &n))
 				{
 					all_match = false;
@@ -5339,7 +5403,7 @@ void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResour
 	for (const auto& l: loads)
 	{
 		const int  dwords        = l.sampler ? 4 : 8;
-		const bool skip_raw_load = !ShaderBindlessLoadHasNonConsumerReader(code, cfg, l.index, l.dst_register, dwords, consumer_indices);
+		const bool skip_raw_load = !ShaderBindlessLoadHasNonConsumerReader(code, *cfg, l.index, l.dst_register, dwords, consumer_indices);
 		bind->bindless_heap.loads.Add({l.pc, l.dst_register, l.sampler, skip_raw_load});
 	}
 	for (const auto& c: consumers)

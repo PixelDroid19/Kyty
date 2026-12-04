@@ -459,6 +459,44 @@ int ShaderFindImageStorageTextureDescriptor(const ShaderCode& code, uint32_t ind
 	return DescriptorAt(states[index].words, first, bind, ShaderTextureUsage::ReadWrite);
 }
 
+std::vector<int32_t> ShaderAnalyzeImageStorageOrigins(const ShaderCode& code, const ShaderBindResources& bind, int user_data_register_base)
+{
+	const auto&          instructions = code.GetInstructions();
+	std::vector<int32_t> origins(instructions.Size(), -1);
+	Origins              entry;
+	if (!ValidBind(bind, user_data_register_base) || !InitialOrigins(bind, user_data_register_base, &entry)) { return origins; }
+	// One flow analysis serves every instruction; it runs only when a descriptor operand is written.
+	std::vector<FlowState> states;
+	bool                   analyzed   = false;
+	bool                   analyzable = false;
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto& instruction = instructions.At(index);
+		if ((!ShaderInstructionReadsImageResource(instruction.type) && instruction.type != ShaderInstructionType::ImageStore) ||
+		    instruction.src_num < 2 || instruction.src[1].type != ShaderOperandType::Sgpr || instruction.src[1].size != 8 ||
+		    !ValidRange(instruction.src[1].register_id, 8)) { continue; }
+		const int first  = instruction.src[1].register_id;
+		const int direct = OriginDescriptorAt(entry, first, bind);
+		if (direct >= 0 && IsUnmodified(code, first))
+		{
+			origins[index] = direct;
+			continue;
+		}
+		if (!analyzed)
+		{
+			analyzable = Analyze(code, bind, user_data_register_base, &states);
+			analyzed   = true;
+		}
+		if (analyzable && states[index].reachable) { origins[index] = OriginDescriptorAt(states[index].words, first, bind); }
+	}
+	return origins;
+}
+
+int ShaderImageStorageDescriptorWithUsage(int origin, const ShaderBindResources& bind)
+{
+	return origin >= 0 ? DescriptorWithUsage(origin, bind, ShaderTextureUsage::ReadWrite) : -1;
+}
+
 // Every binding field the copy flow and the direct image lookups read; equal
 // layouts give equal ShaderAnalyzeImageCopyReads results for one code.
 void ShaderImageCopyLayoutInto(const ShaderBindResources& bind, int user_data_register_base, std::vector<int32_t>* layout)

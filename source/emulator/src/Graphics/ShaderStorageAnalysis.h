@@ -49,6 +49,12 @@ void                                           ShaderImageCopyLayoutInto(const S
                                                                          std::vector<int32_t>* layout);
 [[nodiscard]] std::vector<ShaderImageCopyRead> ShaderAnalyzeImageCopyReads(const ShaderCode& code, const ShaderBindResources& bind,
                                                                            int user_data_register_base);
+// Per instruction, the bound T# whose words reach an image instruction's resource operand before usage
+// selection, or -1; ShaderFindImageStorageTextureDescriptor for every image instruction at once.
+[[nodiscard]] std::vector<int32_t> ShaderAnalyzeImageStorageOrigins(const ShaderCode& code, const ShaderBindResources& bind,
+                                                                    int user_data_register_base);
+// The storage binding of an origin from ShaderAnalyzeImageStorageOrigins, or -1.
+[[nodiscard]] int ShaderImageStorageDescriptorWithUsage(int origin, const ShaderBindResources& bind);
 
 struct ShaderSamplerOperationEvidence
 {
@@ -353,6 +359,13 @@ struct ShaderComputeEmptyGateCandidate
 
 struct ShaderControlFlowGraph;
 
+// The descriptor loads that alone define an image operand's registers on every path to its instruction.
+struct ShaderReachingBindlessLoads
+{
+	bool                  found = false;
+	std::vector<uint32_t> loads;
+};
+
 class ShaderCodeResourceMemo
 {
 public:
@@ -385,6 +398,12 @@ public:
 	[[nodiscard]] std::shared_ptr<const std::vector<ShaderImageCopyRead>> ImageCopyReads(const ShaderCode& code,
 	                                                                                     const ShaderBindResources& bind,
 	                                                                                     int user_data_register_base) const;
+	// Storage T# origins for the binding layout of `bind` (ShaderAnalyzeImageStorageOrigins).
+	[[nodiscard]] std::shared_ptr<const std::vector<int32_t>> ImageStorageOrigins(const ShaderCode& code, const ShaderBindResources& bind,
+	                                                                              int user_data_register_base) const;
+	[[nodiscard]] std::shared_ptr<const ShaderControlFlowGraph> ControlFlowGraph(const ShaderCode& code) const;
+	[[nodiscard]] const ShaderReachingBindlessLoads&            ReachingBindlessLoads(const ShaderCode& code, uint32_t index, int reg,
+	                                                                                  int dwords, bool sampler) const;
 
 private:
 	mutable std::shared_mutex                                       m_mutex;
@@ -416,6 +435,7 @@ private:
 	mutable std::shared_ptr<const ShaderControlFlowGraph>           m_cfg;
 	mutable std::map<uint32_t, std::vector<ShaderDescriptorBlock>>  m_table_load_blocks;
 	mutable std::map<std::pair<uint32_t, int>, uint32_t>            m_unique_sgpr_write;
+	mutable std::map<std::tuple<uint32_t, int, int, bool>, ShaderReachingBindlessLoads> m_reaching_bindless_loads;
 	// Keyed by load PC, last consumer PC, destination register and dword count.
 	mutable std::map<std::tuple<uint32_t, uint32_t, int, int>, ShaderDynamicSLoadSpan> m_dynamic_sload_spans;
 	struct LayoutHash
@@ -432,6 +452,7 @@ private:
 	};
 	mutable std::unordered_map<std::vector<int32_t>, std::shared_ptr<const std::vector<ShaderImageCopyRead>>, LayoutHash>
 	    m_image_copy_reads;
+	mutable std::unordered_map<std::vector<int32_t>, std::shared_ptr<const std::vector<int32_t>>, LayoutHash> m_image_storage_origins;
 };
 
 [[nodiscard]] ShaderStorageUseEvidence       AnalyzeShaderStorageUse(const ShaderCode& code, int start_register,
