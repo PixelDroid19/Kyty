@@ -224,6 +224,38 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
 		offset_id = make_id(offset_name);
 	}
 
+	// Only a V# the host rewrote to a bound slot carries in word 1's address bits the bytes its binding
+	// starts below the guest base. A live V# keeps the guest base there, and a by-address row the
+	// device address: neither may move the offset.
+	String8    slot_sub_offset;
+	const auto field_mask = spirv->GetConstantUint(0xffff0000u);
+	if (field_mask == "unknown_uint_constant")
+	{
+		return false;
+	}
+	const auto* slot_bind = spirv->GetBindInfo();
+	if (slot_bind != nullptr && slot_bind->storage_buffers.buffers_num > 0 && !buffer_reads_by_address(spirv, inst))
+	{
+		const auto bound_id = spirv->GetConstantUint(static_cast<uint32_t>(slot_bind->storage_buffers.buffers_num));
+		if (bound_id == "unknown_uint_constant")
+		{
+			return false;
+		}
+		slot_sub_offset = String8(R"(
+        %buf_addr_bound_slot_<tag> = OpULessThan %bool %buf_addr_desc0_<tag> %<bound>
+        %buf_addr_desc1_fields_<tag> = OpBitwiseAnd %uint %buf_addr_desc1_<tag> %<field_mask>
+        %buf_addr_desc1_sub_<tag> = OpSelect %uint %buf_addr_bound_slot_<tag> %buf_addr_desc1_<tag> %buf_addr_desc1_fields_<tag>
+)")
+		                      .ReplaceStr("<tag>", tag)
+		                      .ReplaceStr("<bound>", bound_id)
+		                      .ReplaceStr("<field_mask>", field_mask);
+	} else
+	{
+		slot_sub_offset = String8("        %buf_addr_desc1_sub_<tag> = OpBitwiseAnd %uint %buf_addr_desc1_<tag> %<field_mask>\n")
+		                      .ReplaceStr("<tag>", tag)
+		                      .ReplaceStr("<field_mask>", field_mask);
+	}
+
 	String8 range_guard;
 	setup->access_enabled = "";
 	if (range_check == BufferAddressRangeCheck::GuestBounds)
@@ -480,8 +512,9 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
         %buf_addr_desc0_<tag> = OpLoad %uint %<desc0>
         %buf_addr_desc1_<tag> = OpLoad %uint %<desc1>
         %buf_addr_desc3_<tag> = OpLoad %uint %<desc3>
+<slot_sub_offset>
 <range_guard>
-        %buf_addr_<tag> = OpFunctionCall %uint %buffer_raw_address <index_value> <offset_value> <soffset_value> %buf_addr_desc1_<tag> %buf_addr_desc3_<tag>
+        %buf_addr_<tag> = OpFunctionCall %uint %buffer_raw_address <index_value> <offset_value> <soffset_value> %buf_addr_desc1_sub_<tag> %buf_addr_desc3_<tag>
 <access_size_setup>
 <live_resolve>
 <live_access_guard>
@@ -519,6 +552,7 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
 	                     .ReplaceStr("<desc0>", descriptor0.value)
 	                     .ReplaceStr("<desc1>", descriptor1.value)
 	                     .ReplaceStr("<desc3>", descriptor3.value)
+	                     .ReplaceStr("<slot_sub_offset>", slot_sub_offset)
 	                     .ReplaceStr("<range_guard>", range_guard)
 	                     .ReplaceStr("<access_size_setup>", access_size_setup)
 	                     .ReplaceStr("<live_resolve>", live_resolve)

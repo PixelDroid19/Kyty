@@ -4532,6 +4532,12 @@ void Spirv::FindConstants()
 		AddConstantUint(0x00007c00);
 		AddConstantUint(0x00007bff);
 		AddConstantUint(0x0000ffff);
+		// Buffer addressing keeps V# word 1's fields without its address bits unless the V# is a bound slot.
+		AddConstantUint(0xffff0000);
+		if (m_bind != nullptr)
+		{
+			AddConstantUint(static_cast<uint32_t>(m_bind->storage_buffers.buffers_num));
+		}
 		AddConstantUint(0x3fff);
 		AddConstantUint(0xffffff);
 		AddConstantUint(0xffffffff);
