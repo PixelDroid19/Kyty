@@ -415,6 +415,9 @@ struct VulkanImage
 	uint64_t               guest_size           = 0;
 	// Created mutable with every same-size table format as a view format.
 	bool                   mutable_format       = false;
+	// Created with R64_UINT in its view formats and extended usage, so a
+	// 64-bit image atomic may bind it through an R64_UINT storage view.
+	bool                   r64_atomic_view      = false;
 	// Stamps from VulkanImageNextStamp: when a storage bind last let a
 	// dispatch write this image, and when this image's content was last
 	// established (guest upload, copy from its parents or a block refresh).

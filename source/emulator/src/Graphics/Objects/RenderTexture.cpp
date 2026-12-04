@@ -654,8 +654,9 @@ static RenderTextureVulkanImage* create_render_texture_image(GraphicContext* ctx
 	mutable_info.pNext = &format_list;
 	if (view_formats[1] != VK_FORMAT_UNDEFINED && VulkanImageFormatSupported(ctx, mutable_info))
 	{
-		image_info             = mutable_info;
-		vk_obj->mutable_format = true;
+		image_info              = mutable_info;
+		vk_obj->mutable_format  = true;
+		vk_obj->r64_atomic_view = allow_r64_atomic;
 	}
 	if (!VulkanCreateDeviceImage(ctx, image_info, vk_obj, mem))
 	{

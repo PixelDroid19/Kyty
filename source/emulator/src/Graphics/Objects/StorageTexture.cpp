@@ -808,6 +808,7 @@ static void* create_func(GraphicContext* ctx, const uint64_t* params, const uint
 	vk_obj->guest_vaddr = *vaddr;
 	vk_obj->guest_size = *size;
 	vk_obj->mutable_format = mutable_format;
+	vk_obj->r64_atomic_view = mutable_format && add_r64_view;
 	vk_obj->storage_components = components;
 
 	for (auto& view: vk_obj->image_view)

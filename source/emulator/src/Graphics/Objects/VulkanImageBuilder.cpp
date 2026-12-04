@@ -124,11 +124,13 @@ int VulkanGetOrCreateCachedImageView(VkDevice device, VulkanImage* image, const 
 	{
 		return -1;
 	}
-	// Another format reads the same texels only on a mutable image, through a
-	// view limited to sampling.
-	if (descriptor.format != image->format &&
-	    (!image->mutable_format || descriptor.usage != VK_IMAGE_USAGE_SAMPLED_BIT ||
-	     !VulkanColorFormatsShareTexels(image->format, descriptor.format)))
+	// Another format reads the same texels only on a mutable image: through a
+	// view limited to sampling, or through the R64_UINT storage view the image
+	// listed for 64-bit atomics.
+	const bool sampled_alias = descriptor.usage == VK_IMAGE_USAGE_SAMPLED_BIT && VulkanColorFormatsShareTexels(image->format, descriptor.format);
+	const bool atomic_alias  = descriptor.usage == VK_IMAGE_USAGE_STORAGE_BIT && descriptor.format == VK_FORMAT_R64_UINT &&
+	                          image->r64_atomic_view && (image->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u;
+	if (descriptor.format != image->format && (!image->mutable_format || (!sampled_alias && !atomic_alias)))
 	{
 		return -1;
 	}
