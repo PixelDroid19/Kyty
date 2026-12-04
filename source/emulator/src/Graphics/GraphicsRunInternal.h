@@ -536,8 +536,6 @@ private:
 	std::chrono::steady_clock::time_point m_last_submit_time;
 	// A guest dispatch is recorded in the current command buffer.
 	bool            m_dispatch_recorded           = false;
-	uint64_t        m_recorded_dispatch_groups    = 0;
-	uint32_t        m_recorded_dispatches         = 0;
 	uint64_t m_sumbit_id                   = 0;
 	uint64_t m_synthetic_occlusion_counter = 0;
 	uint32_t m_last_pm4_op                 = 0;

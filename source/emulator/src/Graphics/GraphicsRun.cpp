@@ -740,9 +740,7 @@ SubmissionId CommandProcessor::SubmitCurrentLocked(SubmissionId* latest_complete
 	m_buffer[submitted_slot]->Execute();
 	m_operations_since_submit = 0;
 	m_last_submit_time        = std::chrono::steady_clock::now();
-	m_dispatch_recorded        = false;
-	m_recorded_dispatch_groups = 0;
-	m_recorded_dispatches      = 0;
+	m_dispatch_recorded       = false;
 	require_submission_success(m_submission_slots.MarkSubmitted(submitted_slot), "MarkSubmitted", m_queue, submitted_slot);
 	require_publication_success(m_publication_gate.RegisterSubmitted(submitted_id), "RegisterSubmitted", m_queue, submitted_id);
 
@@ -3288,48 +3286,11 @@ bool CommandProcessor::RecordDispatch(uint32_t thread_group_x, uint32_t thread_g
 			result = GraphicsRenderDispatchDirect(m_sumbit_id, m_buffer[m_current_buffer], &m_ctx, &m_sh_ctx, thread_group_x,
 			                                      thread_group_y, thread_group_z, mode, indirect_args_address,
 			                                      processor_writeback_complete, &pending, &store_report);
-			const bool recorded = result == ComputeDispatchResult::Completed ||
+			m_dispatch_recorded = m_dispatch_recorded || result == ComputeDispatchResult::Completed ||
 			                      result == ComputeDispatchResult::CompletedWithGuestStores;
-			m_dispatch_recorded = m_dispatch_recorded || recorded;
-			if (recorded)
-			{
-				const uint64_t total_groups =
-				    static_cast<uint64_t>(thread_group_x) * static_cast<uint64_t>(thread_group_y) * static_cast<uint64_t>(thread_group_z);
-				m_recorded_dispatch_groups += total_groups;
-				++m_recorded_dispatches;
-			}
 		}
 		if (result == ComputeDispatchResult::Completed)
 		{
-			// Split heavy, indirect, or accumulated compute dispatches across submissions
-			// so host GPU schedulers (e.g. 640 ms preemption timeout) can preempt between
-			// submissions without stalling the command processor on a CPU fence wait.
-			bool split_submission = false;
-			bool drain_submission = false;
-			{
-				Core::LockGuard lock(m_mutex);
-				split_submission = indirect_args_address != 0u || m_recorded_dispatch_groups >= 256u || m_recorded_dispatches >= 8u;
-				drain_submission = indirect_args_address != 0u || m_recorded_dispatch_groups >= 512u;
-			}
-			if (split_submission)
-			{
-				SubmissionId latest_completed;
-				{
-					Core::LockGuard lock(m_mutex);
-					const SubmissionId submitted_id = SubmitCurrentLocked(&latest_completed);
-					if (drain_submission)
-					{
-						uint32_t slot = 0;
-						if (m_submission_slots.FindSlot(submitted_id, &slot) == GpuSubmissionResult::Success &&
-						    m_buffer[slot]->IsExecute())
-						{
-							CompleteSubmittedThroughLocked(submitted_id, &latest_completed);
-						}
-					}
-				}
-				PublishCompletedSubmissions();
-				return true;
-			}
 			SubmitRecordedWorkIfGpuIdle();
 			return true;
 		}
