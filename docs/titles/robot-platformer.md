@@ -6,6 +6,39 @@ Records moved verbatim from `docs/BRINGUP.md`, newest first. The bring-up
 manual keeps the invariants, methodology, frontier and an index of every
 record. Titles are named by PS5 content ID and public name (`AGENTS.md`).
 
+## Robot platformer: title speed after the bindless memo, the GPU-bound intro crowd shot, and the batch assert in that shot (2026-12-04)
+
+Applies to `PPSA21567 - ASTRO BOT` 01.018, Intel Arc A770 (xe), Linux,
+Mesa 26.3.0, strict 60 fps-limited runs on private cold caches, tree of
+7605382d5. No save exists: all three save cards read "New Game", so every run
+plays the opening cinematic; taps of `cross` do not skip it.
+
+- **Title.** With the bindless heap memo (`docs/bringup/cross-title.md`,
+  2026-12-04) the title and the save-card menu hold 41-42 fps by present
+  counts, against 21 fps at the title in the 2026-11-30 reference run.
+  `rcs` was 86.6 % busy at 50-60 s.
+- **Crowd shot (robots in the mothership).** About 1180 draws and 206
+  dispatches per present. `rcs` was 95.7 % busy over 20 s at 126-146 s, so
+  the shot is GPU-bound: command-processor work does not set its rate.
+  Command processor 50.4 ms per present, of which 17.8 ms are fence waits
+  (12 per present); with the profiler attached its thread was busy about a
+  third of the time. Lighter shots of the same cinematic ran at about 31 fps.
+- **Batch assert in the crowd shot (open).** Two of five runs that played the
+  crowd shot ended on the guest assert recorded below under "Guest assert at
+  hub start" (`rip 0x9004a0c3e`, `rcx` = the stack guard, report written by
+  `KYTY_CRASH_REPORT`), at 149 s and 154 s. The last capture before the
+  second fault, 14 s earlier, shows the crowd shot.
+  `LoadLevelResources: hub_crashsite_tutorial` and
+  `SubLevelLocator sublevel_locator3 ... restore to 6` are printed by every
+  run during the cinematic, including the three that played on: they mark a
+  preload, not the hub start.
+- **Bands.** One run showed horizontal bands on the late shot of the ship
+  over blue (frame 4733, 165 s), the shot the parked min/max zero-tie change
+  was waiting on. This tree already orders float min/max by bits
+  (`FloatMinMaxPair`), so that change is not their cause.
+- **Not verified.** Gameplay and dune frame rates: the user-recorded routes
+  and save are no longer on disk, so no run reached gameplay.
+
 ## Robot platformer: the world map lost the device when a per-cell list head grid missed its compute clear (2026-12-04, fixed)
 
 Intel Arc A770, Mesa 26.3.0 (`git-34ad0a45aa`), Linux 7.3.6, `60 fps`

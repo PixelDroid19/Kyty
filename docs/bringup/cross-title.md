@@ -9480,3 +9480,46 @@ They check no values. None of these ran on the GPU in a title.
   translating it.
 - **Open:** an ended wave still runs a loop that holds a barrier with EXEC empty; a barrier loop whose exit
   depends on masked vector values would still spin.
+
+## Storage-buffer sub-offsets apply only to V#s rewritten to a bound slot (2026-12-04, fixed, translator 342)
+
+- Regression from 9168b5f4f (2026-12-01): `BUFFER_RAW_ADDRESS` added V# word 1
+  bits [15:0] of every V# as a sub-offset. The host writes those bits only
+  into the V#s it rewrites to a bound slot (word 0 then holds a slot index
+  below the bound storage-buffer count). A live V# keeps the guest base there,
+  and a by-address row the device address.
+- Effect on `PPSA17221 - Minecraft`: a black frame crossed by a diagonal line
+  (shifted vertex streams), and intermittent exits after the deferred alias
+  conflict check did not stabilize.
+- Fix (f8e4756ce): `emit_buffer_address_setup` (`ShaderSpirvBuffer.cpp`)
+  adds the sub-offset only when word 0 is below the bound count, and never for
+  reads by device address. The scalar buffer-load paths, which already assume
+  a slot, are unchanged.
+- Verified: a cold-cache Minecraft run reached the Ready to Play screen and
+  opened the world without an exit; `kyty_unit_test` 2928 passed, 11 skipped.
+
+## Compute dispatches are no longer split and drained (2026-12-04, removed)
+
+- The command processor had submitted after every 8 dispatches or 256 thread
+  groups and waited for the GPU after 512 groups or any indirect dispatch.
+  On a compute-heavy frame this raised submissions from 24 to 83 and fence
+  waits from 2 to 66 per frame, serializing the command processor behind the
+  GPU. Submitting a dispatch alone does not shorten one that never finishes.
+- f61f85bb7 removed the split and the drain; recorded dispatches again wait
+  for the next submission the guest or the idle GPU triggers.
+
+## Bindless heap analyses are memoized per program (2026-12-04, changed)
+
+- `ShaderCollectBindlessHeapResources` (`ShaderResources.cpp`) ran per draw
+  and repeated, for each image instruction, the storage T# flow analysis, the
+  reaching descriptor-load search and a control-flow graph build. On
+  `PPSA21567 - ASTRO BOT` 01.018 this was 43 % of the command-processor
+  thread at the title screen (Arc A770, 20 s profile from 35 s, cold cache).
+- The program's resource memo now keeps the T# origins per binding layout
+  (`ShaderAnalyzeImageStorageOrigins`, keyed like the copy-read layout), the
+  reaching loads per operand and the graph. Usage selection, heap
+  resolution, heap matching and the consumer cap stay per draw.
+- Same 30-60 s window with the profiler attached: presents rose from about 15
+  to 34 per second. Without the profiler the title and the save-card menu
+  hold 41-42 fps (1201 presents in 29 s, 1243 in 30 s), against 21 fps at the
+  title in the 2026-11-30 reference run.
