@@ -87,6 +87,22 @@ bool StoresSgpr(const String8& text, int reg)
 	return text.ContainsStr(String8::FromPrintf("OpStore %%s%d ", reg));
 }
 
+// Helpers such as the scalar buffer loads write their outputs through pointer arguments.
+bool PassesSgprToCall(const String8& text, int reg)
+{
+	const String8 call     = "OpFunctionCall ";
+	const String8 argument = String8::FromPrintf(" %%s%d ", reg);
+	for (uint32_t at = text.FindIndex(call); at != Core::STRING8_INVALID_INDEX; at = text.FindIndex(call, at + 1))
+	{
+		const uint32_t end = text.FindIndex('\n', at);
+		if ((text.Mid(at, end == Core::STRING8_INVALID_INDEX ? text.Size() - at : end - at) + " ").ContainsStr(argument))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 // Code appended after a block terminator would start outside any block.
 bool EndsWithTerminator(const String8& text)
 {
@@ -403,11 +419,14 @@ void Spirv::AppendGuestWalkDefs(uint32_t index, uint32_t emitted_from)
 	const bool wave32 = NativeWave32();
 	for (size_t group = 0; group < m_guest_walk_groups.size(); group++)
 	{
-		const int base = m_guest_walk_groups[group].base_register;
-		if (!StoresSgpr(emitted, base) && !StoresSgpr(emitted, base + 1))
+		const int  base   = m_guest_walk_groups[group].base_register;
+		const bool writes = WritesSgprPair(inst, base, wave32);
+		const bool stores = StoresSgpr(emitted, base) || StoresSgpr(emitted, base + 1) ||
+		                    (writes && (PassesSgprToCall(emitted, base) || PassesSgprToCall(emitted, base + 1)));
+		if (!stores)
 		{
 			// The group's translation rests on finding every write of its base in the emitted text.
-			if (WritesSgprPair(inst, base, wave32))
+			if (writes)
 			{
 				EXIT("walk group %u (s[%d:%d]): instruction %u writes its base without a store (%s)\n",
 				     static_cast<uint32_t>(group), base, base + 1, index, ShaderCode::DbgInstructionToStr(inst).c_str());
