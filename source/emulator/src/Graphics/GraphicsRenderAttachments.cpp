@@ -287,8 +287,11 @@ static bool ClearColorImageAliases(CommandBuffer* buffer, uint64_t address, uint
 		vkCmdClearColorImage(vk_buffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clears[i], 1u, &range);
 		TransitionColorImage(vk_buffer, image, restore_layout, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 		                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		if (storage_image)
+		{
+			MarkStorageTextureWritten(image);
+		}
 	}
-		if (storage_image) { MarkStorageTextureWritten(image); }
 	GpuMemoryResetHash(&address, &size, 1, GpuMemoryObjectType::RenderTexture);
 	GpuMemoryResetHash(&address, &size, 1, GpuMemoryObjectType::VideoOutBuffer);
 	GpuMemoryResetHash(&address, &size, 1, GpuMemoryObjectType::Texture);
