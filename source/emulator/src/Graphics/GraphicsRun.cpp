@@ -141,19 +141,27 @@ void GraphicsRunInit()
 	g_gpu = new Gpu;
 }
 
+// A submitter awaits its batch's decode outside the admission gate: a batch suspended on a store from
+// the CPU keeps its submitter waiting, and a quiesced unmap that runs ahead of that store must still enter.
+static void AwaitSubmittedDecode(const std::shared_ptr<GraphicsRing::DecodeCompletion>& decode)
+{
+	if (decode != nullptr)
+	{
+		decode->Wait();
+	}
+}
+
 void Gpu::Submit(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint32_t* cmd_const_buffer, uint32_t num_const_dw,
                  GraphicsSubmissionCompletion completion)
 {
-	m_submission_admission_gate.RunAdmitted(
-	    [&]
-	    {
-		    m_gfx_ring->Submit(cmd_draw_buffer, num_draw_dw, cmd_const_buffer, num_const_dw, 0, 0, 0, 0, false, completion);
-	    });
+	AwaitSubmittedDecode(m_submission_admission_gate.RunAdmitted(
+	    [&] { return m_gfx_ring->Submit(cmd_draw_buffer, num_draw_dw, cmd_const_buffer, num_const_dw, 0, 0, 0, 0, false, completion); }));
 }
 
 bool Gpu::SubmitAgcAsync(uint32_t queue_handle, uint32_t* cmd_buffer, uint32_t num_dw)
 {
-	return m_submission_admission_gate.RunAdmitted(
+	std::shared_ptr<GraphicsRing::DecodeCompletion> decode;
+	const bool                                      submitted = m_submission_admission_gate.RunAdmitted(
 	    [&]
 	    {
 		    GraphicsRing* ring = nullptr;
@@ -178,20 +186,22 @@ bool Gpu::SubmitAgcAsync(uint32_t queue_handle, uint32_t* cmd_buffer, uint32_t n
 			    }
 			    ring = m_agc_async_ring[slot];
 		    }
-		    ring->Submit(cmd_buffer, num_dw, nullptr, 0, 0, 0, 0, 0, false, GraphicsSubmissionCompletion::None);
+		    decode = ring->Submit(cmd_buffer, num_dw, nullptr, 0, 0, 0, 0, 0, false, GraphicsSubmissionCompletion::None);
 		    return true;
 	    });
+	AwaitSubmittedDecode(decode);
+	return submitted;
 }
 
 void Gpu::SubmitAndFlip(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint32_t* cmd_const_buffer, uint32_t num_const_dw, int handle,
                         int index, int flip_mode, int64_t flip_arg)
 {
-	m_submission_admission_gate.RunAdmitted(
+	AwaitSubmittedDecode(m_submission_admission_gate.RunAdmitted(
 	    [&]
 	    {
-		    m_gfx_ring->Submit(cmd_draw_buffer, num_draw_dw, cmd_const_buffer, num_const_dw, handle, index, flip_mode, flip_arg, true,
-		                         GraphicsSubmissionCompletion::None);
-	    });
+		    return m_gfx_ring->Submit(cmd_draw_buffer, num_draw_dw, cmd_const_buffer, num_const_dw, handle, index, flip_mode, flip_arg, true,
+		                              GraphicsSubmissionCompletion::None);
+	    }));
 }
 
 uint32_t Gpu::MapComputeQueue(uint32_t pipe_id, uint32_t queue_id, uint32_t* ring_addr, uint32_t ring_size_dw, uint32_t* read_ptr_addr)
@@ -1619,8 +1629,9 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	                     static_cast<uint64_t>(dw_num) * 4u, m_sumbit_id, 0u, 0u);
 }
 
-void GraphicsRing::Submit(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint32_t* cmd_const_buffer, uint32_t num_const_dw, int handle,
-	                          int index, int flip_mode, int64_t flip_arg, bool with_api_flip, GraphicsSubmissionCompletion completion)
+std::shared_ptr<GraphicsRing::DecodeCompletion> GraphicsRing::Submit(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint32_t* cmd_const_buffer,
+                                                                     uint32_t num_const_dw, int handle, int index, int flip_mode, int64_t flip_arg,
+                                                                     bool with_api_flip, GraphicsSubmissionCompletion completion)
 {
 	EXIT_IF(m_cp == nullptr);
 
@@ -1632,9 +1643,9 @@ void GraphicsRing::Submit(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint3
 	// the commands point to (embedded descriptor tables) as soon as the submit
 	// returns, and the snapshot below covers only the command words.
 	const auto decode_completion = completion == GraphicsSubmissionCompletion::QueuedGraphicsInterrupt
-	                                   ? std::make_shared<CmdBatch::DecodeCompletion>()
+	                                   ? std::make_shared<DecodeCompletion>()
 	                                   : nullptr;
-	std::shared_ptr<CmdBatch::DecodeCompletion> previous_follow_completion;
+	std::shared_ptr<DecodeCompletion>           previous_follow_completion;
 	bool                                        returns_before_own_decode = false;
 	{
 		Core::LockGuard lock(m_mutex);
@@ -1671,7 +1682,7 @@ void GraphicsRing::Submit(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint3
 		}
 		if (decode_completion != nullptr)
 		{
-			buf.follow_completion = std::make_shared<CmdBatch::DecodeCompletion>();
+			buf.follow_completion = std::make_shared<DecodeCompletion>();
 			if (m_decode_released)
 			{
 				buf.follow_completion->Signal();
@@ -1705,18 +1716,10 @@ void GraphicsRing::Submit(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint3
 
 	if (decode_completion == nullptr)
 	{
-		return;
+		return nullptr;
 	}
 	// Depth 1: the submitter proceeds once the previous batch has decoded, so one batch stays in flight.
-	if (returns_before_own_decode)
-	{
-		if (previous_follow_completion != nullptr)
-		{
-			previous_follow_completion->Wait();
-		}
-		return;
-	}
-	decode_completion->Wait();
+	return returns_before_own_decode ? previous_follow_completion : decode_completion;
 }
 
 // The command processor reads through the GPU's contiguous virtual space, so the range may cross from one

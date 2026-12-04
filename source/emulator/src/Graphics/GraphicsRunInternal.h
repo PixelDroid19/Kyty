@@ -651,8 +651,36 @@ public:
 
 	KYTY_CLASS_NO_COPY(GraphicsRing);
 
-	void Submit(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint32_t* cmd_const_buffer, uint32_t num_const_dw, int handle, int index,
-	            int flip_mode, int64_t flip_arg, bool with_api_flip, GraphicsSubmissionCompletion completion);
+	struct DecodeCompletion
+	{
+		void Wait()
+		{
+			Core::LockGuard lock(mutex);
+			while (!complete)
+			{
+				Kernel::PthreadInterruptibleWait(&condition, &mutex);
+			}
+		}
+
+		void Signal()
+		{
+			{
+				Core::LockGuard lock(mutex);
+				complete = true;
+			}
+			condition.SignalAll();
+		}
+
+		Core::Mutex   mutex;
+		Core::CondVar condition;
+		bool          complete = false;
+	};
+
+	// Queues a batch and returns the decode its submitter awaits before returning to the guest, or null.
+	// The caller awaits it after leaving the submission admission gate.
+	[[nodiscard]] std::shared_ptr<DecodeCompletion> Submit(uint32_t* cmd_draw_buffer, uint32_t num_draw_dw, uint32_t* cmd_const_buffer,
+	                                                       uint32_t num_const_dw, int handle, int index, int flip_mode, int64_t flip_arg,
+	                                                       bool with_api_flip, GraphicsSubmissionCompletion completion);
 	void Done();
 	void WaitForIdle();
 	bool IsIdle();
@@ -694,31 +722,6 @@ private:
 
 	struct CmdBatch
 	{
-		struct DecodeCompletion
-		{
-			void Wait()
-			{
-				Core::LockGuard lock(mutex);
-				while (!complete)
-				{
-					Kernel::PthreadInterruptibleWait(&condition, &mutex);
-				}
-			}
-
-			void Signal()
-			{
-				{
-					Core::LockGuard lock(mutex);
-					complete = true;
-				}
-				condition.SignalAll();
-			}
-
-			Core::Mutex   mutex;
-			Core::CondVar condition;
-			bool          complete = false;
-		};
-
 		CmdBuffer draw_buffer;
 		CmdBuffer const_buffer;
 
@@ -747,7 +750,7 @@ private:
 	// Set while decode waits on a value no submitted GPU work produces.
 	bool                 m_decode_released = false;
 	// Follow completion of the latest submitted batch.
-	std::shared_ptr<CmdBatch::DecodeCompletion> m_previous_follow_completion;
+	std::shared_ptr<DecodeCompletion> m_previous_follow_completion;
 	// Set by a quiesce: decode parked on such a value counts as drained and does not resume until the hold ends.
 	bool                 m_parked_decode_hold = false;
 	// Only the ring thread touches it: a deferred completion it still pumps while idle.
