@@ -3973,6 +3973,7 @@ void Spirv::FindConstants()
 	AddConstantFloat(4.0f);
 	AddConstantFloat(5.0f);
 	AddConstantFloat(0.0625f);
+	AddConstantFloat(0.125f);
 	AddConstantUint(0x1fffffffu);
 	AddConstantUint(0x20000000u);
 	AddConstantUint(0x40000000u);

@@ -6859,6 +6859,15 @@ TEST(EmulatorGraphicsPackets, DecodesCubeLayerAndExplicitLodForArraySampling)
 	EXPECT_NE(source.FindIndex("OpFSub %float %image_sample_l_y_raw_0 %float_1_000000"), Core::STRING8_INVALID_INDEX);
 	EXPECT_NE(source.FindIndex("OpCompositeConstruct %v3float %image_sample_l_x_0 %image_sample_l_y_0 %image_sample_l_layer_0"),
 	          Core::STRING8_INVALID_INDEX);
+	// A sampled cube face id is slice * 8 + face; the 2D-array layer is face_id - 2 * floor(face_id / 8).
+	EXPECT_NE(source.FindIndex("%image_sample_l_layer_0_cube_scaled = OpFMul %float %image_sample_l_layer_0_face_id %float_0_125000"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%image_sample_l_layer_0_cube_slice = OpExtInst %float %GLSL_std_450 Floor %image_sample_l_layer_0_cube_scaled"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%image_sample_l_layer_0_cube_gap = OpFMul %float %image_sample_l_layer_0_cube_slice %float_2_000000"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%image_sample_l_layer_0 = OpFSub %float %image_sample_l_layer_0_face_id %image_sample_l_layer_0_cube_gap"),
+	          Core::STRING8_INVALID_INDEX);
 	EXPECT_NE(source.FindIndex("Lod %image_sample_l_lod_0"), Core::STRING8_INVALID_INDEX);
 }
 

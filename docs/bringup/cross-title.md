@@ -1,3 +1,16 @@
+## Sampled cube face ids are slice * 8 + face (2026-12-05, fixed)
+
+RDNA2 image opcodes with a sampler address a cube face as `slice * 8 + face` (image address VGPRs);
+opcodes without a sampler use `slice * 6 + face`. The translator stores cube faces as 2D-array layers
+and passed the sampled face id straight through as the layer, so a cube array read the wrong cube and
+face for every cube after the first, and clamped from cube 24 of 32 on. Sampled cube instructions now
+load the layer as `face_id - 2 * floor(face_id / 8)`, the identity for a single cube, in the general,
+LZ, depth-compare, explicit-LOD and bindless sample paths. The cube explicit-LOD SPIR-V test checks the
+conversion. Effect: `PPSA21567 - ASTRO BOT` lit its scenes' ambient term from the wrong local probe cube;
+the fix made Astro solid in the wall shadow and restored the reference's orange bounce light. Still
+open: the implicit-LOD gather path loads a cube's coordinates without the [1, 2] window shift or this
+conversion. Evidence: `docs/titles/robot-platformer.md`.
+
 ## GPU heap registration re-sorted every heap (2026-11-28, fixed locally)
 
 `GpuMemory::SetAllocatedRange` rebuilt the whole heap index (a sort of every heap edge and a sweep)

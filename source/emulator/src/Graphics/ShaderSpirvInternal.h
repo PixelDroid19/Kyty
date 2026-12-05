@@ -764,6 +764,8 @@ Vector<ShaderStorageImageView> ShaderStorageImageViews(const ShaderCode& code, c
 bool ResolveStorageImageView(const ShaderCode& code, uint32_t index, const ShaderBindResources& bind, int user_data_register_base,
                              ShaderStorageImageView* view);
 bool IsImageInstruction(const ShaderInstruction& inst);
+// Loads the array layer of a sampled image instruction into %result; a cube face id becomes its 2D-array layer.
+String8 EmitSampledImageLayerLoad(const Spirv* spirv, const ShaderInstruction& inst, const String8& result, const String8& source);
 bool IsSampledImageInstruction(const ShaderInstruction& inst);
 bool IsStorageImageInstruction(const ShaderInstruction& inst);
 bool SupportsArrayed2dImageInstruction(const ShaderInstruction& inst);

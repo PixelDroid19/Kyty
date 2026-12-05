@@ -6,7 +6,87 @@ Records moved verbatim from `docs/BRINGUP.md`, newest first. The bring-up
 manual keeps the invariants, methodology, frontier and an index of every
 record. Titles are named by PS5 content ID and public name (`AGENTS.md`).
 
-## Robot platformer: crash-site white blotches and the ghost in the wall shadow (2026-12-05, open)
+## Robot platformer: the ghost in the wall shadow came from sampled cube face ids (2026-12-05, fixed)
+
+Applies to `PPSA21567 - ASTRO BOT` 01.018, Intel Arc A770 (xe), Linux,
+Mesa 26.3.0, strict 60 fps-limited runs of the walk route of the record
+below, on tree d3f5c9abb with temporary diagnostics, unpatched.
+
+Reference: a real-hardware video of the same walk shows Astro solid white
+in the wall shadow, with the shaded wall and ground lit warm orange by bounce
+light.
+
+Localized:
+
+- The ghost follows the game's indirect lighting. The game patch that turns
+  global illumination off makes Astro solid. Filling the irradiance atlas
+  (10240x320 RGBA16F, two layers) with a constant (0.3, 0.3, 0.3, 1) before
+  the deferred lighting dispatches also makes him solid and washes the scene
+  bright.
+- The deferred lighting compute pass builds its ambient term as
+  `s4 * atlas.rgb + (atlas.a^k * s5 + s6) * probe`. `probe` is a weighted
+  sum of samples, at explicit LOD 6.5, from a cube array of local probes
+  (BC6H, 256x256, 9 levels, 192 layers, so 32 cubes). The guest addresses a
+  face as `8 * probe index + face id`.
+- RDNA2 ISA, image address VGPRs: an image opcode with a sampler addresses
+  a cube face as `slice * 8 + face`; one without a sampler as
+  `slice * 6 + face`. The translator passed the sampled value straight to
+  the 2D-array view of the faces. Every probe after the first read the wrong
+  cube and face, and probes 24 and up clamped to the last layer. The GI probe
+  search shades its hits from the same cube array.
+
+Fix: sampled cube instructions turn the face id into the array layer
+`face_id - 2 * floor(face_id / 8)`. This is the identity for a single cube
+(face ids 0 to 5). It covers the general, LZ, depth-compare, explicit-LOD and
+bindless sample paths.
+
+Verified: a 216 s walk-route run reached the wall, and a temporary print
+showed the conversion emitted for the explicit-LOD cube samples. The shaded
+wall and ground turned warm orange as in the reference, and Astro's body is
+solid white in the wall shadow. The translucent blue panel on his back is
+also on the real-hardware frame.
+
+Excluded on the way, with the observation that excluded each:
+
+- Atlas layer 1. Forcing it to (0.3, 0.3, 0.3, 1) before the lighting
+  dispatches left Astro glassy.
+- The atlas alpha term. Forcing layer 0 to all misses (0, 0, 0, 1) left him
+  glassy and darkened the scene.
+- Conservative rasterization in the GI structure build. A print on the
+  register's write path fired and read 0.
+- DMA writes into the atlas. A range trace over the atlas found none.
+- The screen-space reflection chain. Skipping its five passes left him
+  glassy.
+- The GI structure. The build draws the 770 rock boxes of the guest's
+  instance buffer, which holds no terrain. The probe search hits on 3.8 %
+  of its probes, with rock-coloured radiance (mean 0.14, 0.065, 0.015; max
+  0.84), so its shadow lookups do not zero the hits.
+
+Corrections to the record below:
+
+- The ghost's rate on the walk route (5 of 5) and the run with volumetric
+  atmosphere off are superseded by the cause; neither was re-checked.
+- The cross-queue wait exclusion is superseded by the cause.
+- "No pass in the census binds a depth or shadow-map image by slot" is
+  wrong. The GI probe search binds a 2048x2048 D16 shadow map (3 layers) and
+  a 512x512 D32 one (16 layers) by slot.
+
+Open:
+
+- Atlas layer 1 is never written in Kyty and stays (0, 0, 0, 1); its weight
+  layer stays 0.001. The lighting pass blends it in where the near cascade
+  fades. The integration passes write layer 0 only. No DMA writes it, and
+  every atlas bind in a three-present census has base array 0, so its
+  hardware writer is not found.
+- Found, not fixed: the implicit-LOD gather path
+  (`Recompile_ImageGather4_Vdata4Vaddr3StSsMimgDmask` in
+  `source/emulator/src/Graphics/ShaderSpirvImage.cpp`) loads a cube's x and
+  y without the [1, 2] window shift and its face id unconverted. No title is
+  known to reach it. Direction: share the cube coordinate loads of the
+  sample paths.
+- The white blotches and the orange puffs of the record below.
+
+## Robot platformer: crash-site white blotches and the ghost in the wall shadow (2026-12-05, ghost fixed above, blotches open)
 
 Applies to `PPSA21567 - ASTRO BOT` 01.018, Intel Arc A770 (xe), Linux,
 Mesa 26.3.0, strict 60 fps-limited runs of tree 7605382d5 with temporary

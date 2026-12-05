@@ -206,6 +206,25 @@ bool SupportsArrayed2dImageInstruction(const ShaderInstruction& inst)
 	        inst.format == ShaderInstructionFormat::VdataVaddr3StSsMimgDmask);
 }
 
+// Image opcodes with a sampler address a cube face as slice * 8 + face (RDNA2 ISA, image address
+// VGPRs), while the faces are stored as 2D-array layers slice * 6 + face. Opcodes without a sampler
+// already use slice * 6 + face. For a single cube (face id 0..5) the conversion is the identity.
+String8 EmitSampledImageLayerLoad(const Spirv* spirv, const ShaderInstruction& inst, const String8& result, const String8& source)
+{
+	if (inst.mimg_dimension != 3u)
+	{
+		return String8::FromPrintf("%%%s = OpLoad %%float %%%s\n", result.c_str(), source.c_str());
+	}
+	const auto r = result.c_str();
+	return String8::FromPrintf("%%%s_face_id = OpLoad %%float %%%s\n"
+	                           "%%%s_cube_scaled = OpFMul %%float %%%s_face_id %%%s\n"
+	                           "%%%s_cube_slice = OpExtInst %%float %%GLSL_std_450 Floor %%%s_cube_scaled\n"
+	                           "%%%s_cube_gap = OpFMul %%float %%%s_cube_slice %%%s\n"
+	                           "%%%s = OpFSub %%float %%%s_face_id %%%s_cube_gap\n",
+	                           r, source.c_str(), r, r, spirv->GetConstantFloat(0.125f).c_str(), r, r, r, r,
+	                           spirv->GetConstantFloat(2.0f).c_str(), r, r, r);
+}
+
 static String8 EmitImageSampleCoordinateLoads(uint32_t index, const SpirvValue& x, const SpirvValue& y, bool cube_coordinates)
 {
 	const auto index_string = String8::FromPrintf("%u", index);
@@ -502,8 +521,7 @@ static bool EmitTypedImageSample(String8* dst_source, uint32_t index, const Shad
 %image_sample_sampler_index_<index> = OpLoad %uint %<sampler>
 %image_sample_sampler_ptr_<index> = OpAccessChain %_ptr_UniformConstant_Sampler %samplers %image_sample_sampler_index_<index>
 %image_sample_sampler_<index> = OpLoad %Sampler %image_sample_sampler_ptr_<index>
-%image_sample_layer_<index> = OpLoad %float %<array_layer>
-%image_sample_image_ptr_<index> = OpAccessChain %_ptr_UniformConstant_ImageSA %textures2DA_S %image_sample_descriptor_<index>
+<array_layer_load>%image_sample_image_ptr_<index> = OpAccessChain %_ptr_UniformConstant_ImageSA %textures2DA_S %image_sample_descriptor_<index>
 %image_sample_image_<index> = OpLoad %ImageSA %image_sample_image_ptr_<index>
 %image_sampled_image_<index> = OpSampledImage %SampledImageA %image_sample_image_<index> %image_sample_sampler_<index>
 %image_sample_coord_<index> = OpCompositeConstruct %v3float %image_sample_x_<index> %image_sample_y_<index> %image_sample_layer_<index>
@@ -613,6 +631,7 @@ static bool EmitTypedImageSample(String8* dst_source, uint32_t index, const Shad
 	        : "OpImageSampleImplicitLod %v4float %image_sampled_image_<index> %image_sample_coord_<index><bias_operand>";
 	String8 source = bias_source + EmitImageSampleCoordinateLoads(index, x, y, cube_coordinates) + input0_probe_source + String8(sample_text)
 	                     .ReplaceStr("<array_sample_op>", array_sample_op)
+	                     .ReplaceStr("<array_layer_load>", EmitSampledImageLayerLoad(spirv, inst, "image_sample_layer_<index>", array_layer.value))
 	                     .ReplaceStr("<index>", index_string)
 	                     .ReplaceStr("<texture>", texture.value)
 	                     .ReplaceStr("<sampler>", sampler.value)
@@ -2382,8 +2401,7 @@ static bool RecompileImageSampleLzComponents(KYTY_RECOMPILER_ARGS)
 %image_sample_lz_scalar_sampler_<index> = OpLoad %uint %<sampler>
 %image_sample_lz_scalar_sampler_ptr_<index> = OpAccessChain %_ptr_UniformConstant_Sampler %samplers %image_sample_lz_scalar_sampler_<index>
 %image_sample_lz_scalar_sampler_value_<index> = OpLoad %Sampler %image_sample_lz_scalar_sampler_ptr_<index>
-%image_sample_lz_scalar_z_<index> = OpLoad %float %<z>
-%image_sample_lz_scalar_texture_ptr_<index> = OpAccessChain %_ptr_UniformConstant_ImageSA %textures2DA_S %image_sample_lz_scalar_descriptor_<index>
+<array_z_load>%image_sample_lz_scalar_texture_ptr_<index> = OpAccessChain %_ptr_UniformConstant_ImageSA %textures2DA_S %image_sample_lz_scalar_descriptor_<index>
 %image_sample_lz_scalar_image_<index> = OpLoad %ImageSA %image_sample_lz_scalar_texture_ptr_<index>
 %image_sample_lz_scalar_sampled_<index> = OpSampledImage %SampledImageA %image_sample_lz_scalar_image_<index> %image_sample_lz_scalar_sampler_value_<index>
 %image_sample_lz_scalar_coordinate_<index> = OpCompositeConstruct %v3float %image_sample_x_<index> %image_sample_y_<index> %image_sample_lz_scalar_z_<index>
@@ -2412,6 +2430,7 @@ static bool RecompileImageSampleLzComponents(KYTY_RECOMPILER_ARGS)
 		                              i, components[i], destinations[i].value.c_str(), i);
 	}
 	*dst_source += EmitImageSampleCoordinateLoads(index, x, y, plan.cube_coordinates) + (String8(text) + stores)
+	                   .ReplaceStr("<array_z_load>", EmitSampledImageLayerLoad(spirv, inst, "image_sample_lz_scalar_z_<index>", z.value))
 	                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
 	                   .ReplaceStr("<texture>", texture.value)
 	                   .ReplaceStr("<sampler>", sampler.value)
@@ -2935,8 +2954,7 @@ KYTY_RECOMPILER_FUNC(Recompile_ImageSampleDrefLz_Vdata1Vaddr3StSsDmask1)
 %image_dref_sampled_<index> = OpSampledImage %SampledImageA %image_dref_image_<index> %image_dref_sampler_<index>
 %image_dref_reference_<index> = OpLoad %float %<dref>
 <array_coordinates>
-%image_dref_layer_<index> = OpLoad %float %<layer>
-%image_dref_coordinate_<index> = OpCompositeConstruct %v3float %image_dref_x_<index> %image_dref_y_<index> %image_dref_layer_<index>
+<array_layer_load>%image_dref_coordinate_<index> = OpCompositeConstruct %v3float %image_dref_x_<index> %image_dref_y_<index> %image_dref_layer_<index>
 <array_sample>
 )";
 	static const char* array_nearest_text = R"(
@@ -2960,6 +2978,7 @@ KYTY_RECOMPILER_FUNC(Recompile_ImageSampleDrefLz_Vdata1Vaddr3StSsDmask1)
 	*dst_source += String8(sample_text)
 	                   .ReplaceStr("<array_coordinates>", inst.mimg_dimension == 3u ? cube_coordinates_text : array_coordinates_text)
 	                   .ReplaceStr("<array_sample>", manual_linear ? array_linear_text : array_nearest_text)
+	                   .ReplaceStr("<array_layer_load>", EmitSampledImageLayerLoad(spirv, inst, "image_dref_layer_<index>", layer_value.value))
 	                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
 	                   .ReplaceStr("<texture>", texture_value.value)
 	                   .ReplaceStr("<sampler>", sampler_value.value)
@@ -3200,13 +3219,13 @@ static bool RecompileCubeImageSampleL(uint32_t destination_num, KYTY_RECOMPILER_
 %image_sample_l_sampled_<index> = OpSampledImage %SampledImageA %image_sample_l_image_<index> %image_sample_l_sampler_<index>
 %image_sample_l_x_raw_<index> = OpLoad %float %<x>
 %image_sample_l_y_raw_<index> = OpLoad %float %<y>
-%image_sample_l_layer_<index> = OpLoad %float %<layer>
-%image_sample_l_lod_<index> = OpLoad %float %<lod>
+<cube_layer_load>%image_sample_l_lod_<index> = OpLoad %float %<lod>
 %image_sample_l_x_<index> = OpFSub %float %image_sample_l_x_raw_<index> %float_1_000000
 %image_sample_l_y_<index> = OpFSub %float %image_sample_l_y_raw_<index> %float_1_000000
 %image_sample_l_coordinate_<index> = OpCompositeConstruct %v3float %image_sample_l_x_<index> %image_sample_l_y_<index> %image_sample_l_layer_<index>
 %image_sample_l_value_<index> = OpImageSampleExplicitLod %v4float %image_sample_l_sampled_<index> %image_sample_l_coordinate_<index> Lod %image_sample_l_lod_<index>
 )")
+	                         .ReplaceStr("<cube_layer_load>", EmitSampledImageLayerLoad(spirv, inst, "image_sample_l_layer_<index>", layer.value))
 	                         .ReplaceStr("<index>", index_string)
 	                         .ReplaceStr("<texture>", texture.value)
 	                         .ReplaceStr("<sampler>", sampler.value)

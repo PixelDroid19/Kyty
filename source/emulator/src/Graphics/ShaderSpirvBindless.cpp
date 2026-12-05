@@ -687,7 +687,7 @@ bool EmitBindlessSampleOrGather(const ShaderInstruction& inst, uint32_t index, c
 	if (z_lane >= 0 && HasAddressLane(inst, z_lane))
 	{
 		const auto z_op = mimg_address_to_str(inst, z_lane);
-		*dst_source += String8::FromPrintf("%%bl_cz_%u = OpLoad %%float %%%s\n", index, z_op.value.c_str());
+		*dst_source += EmitSampledImageLayerLoad(spirv, inst, String8::FromPrintf("bl_cz_%u", index), z_op.value);
 	} else
 	{
 		*dst_source += String8::FromPrintf("%%bl_cz_%u = OpCopyObject %%float %%%s\n", index, f0.c_str());
