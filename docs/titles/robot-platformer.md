@@ -85,6 +85,14 @@ Open:
   known to reach it. Direction: share the cube coordinate loads of the
   sample paths.
 - The white blotches and the orange puffs of the record below.
+  Lead, not verified: before the fix every probe from index 24 on read the
+  last layer, the sixth face of cube 31. The cube array is uploaded from
+  guest memory, and in a three-present census ten programs sample it: five
+  pixel shaders and five compute passes, the lighting pass among them. If slot 31 held no probe in a run, those
+  reads met whatever that memory held. That fits blotches that are per run,
+  unlit, as bright in shadow as in sun, and shaped by the ambient mask. The
+  rate (2 of about 19 runs) is too low for clean runs on the fixed build to
+  show that the fix ended them.
 
 ## Robot platformer: crash-site white blotches and the ghost in the wall shadow (2026-12-05, ghost fixed above, blotches open)
 
