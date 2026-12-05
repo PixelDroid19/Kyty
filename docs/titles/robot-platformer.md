@@ -16,10 +16,10 @@ only the camera, then walk again, with native captures at 1920x1080.
 
 Observed:
 
-- White blotches. In 2 runs out of about 15 walks over two days, the rock
-  faces and the dune crests show white patches cut by an organic mask. In
-  the bad run every capture has them; three later runs with the same route
-  and settings are clean at the same route points. The patches are as bright
+- White blotches. In 2 runs out of about 19 unpatched walks over two days,
+  the rock faces and the dune crests show white patches cut by an organic
+  mask. In the bad run every capture has them; the later runs with the same
+  route and settings are clean at the same route points. The patches are as bright
   on shadowed faces as on sunlit ones, so the value is an unlit or overflowing
   term rather than a stale albedo. The bad frames also lack the atmospheric
   haze of the clean ones. Boot speed does not predict the bad state: its walk
@@ -31,6 +31,16 @@ Observed:
   the ghosted look is the white patches seen through that element. The
   earlier reports were captured while walking; camera-only motion does not
   reproduce it.
+- Bright sky block. One unpatched capture, standing at the wall (present
+  3921), shows the sky behind the rock replaced by a near-white yellow area
+  with stepped rectangular edges, and denser haze over the scene. The
+  captures 23 presents before and after it are clean. A later run at the
+  same spot took 250 captures, one every second present over 511 presents,
+  at 640 px and without diagnostics, and none had a bright area above 0.5 %
+  of the frame. Not reproduced.
+- Lead, not verified: the blotch runs lose the haze, while the block frame
+  has too much haze and glow in rectangular low-resolution blocks. Both
+  could come from the low-resolution input of the fog and exposure chain.
 
 Excluded, with the observation that excluded each:
 
@@ -46,12 +56,20 @@ Excluded, with the observation that excluded each:
   wall, a memo-free collection on every draw matched the memoized one
   2.12 M times with no difference. A wrong memo result would show as a
   difference whatever the frame looks like.
-- The bindless heap cache for the rock draws. No draw in the census frame
-  at the wall used it. The 182 draws bind all their textures through the slot
-  path, 1402 binds, nearly all of them guest uploads.
+- The bindless heap cache for the rock draws. A one-present census at the
+  wall covered 182 draws, only part of a frame; none used the heap cache, and
+  they bind all their textures through the slot path, 1402 binds, nearly all
+  of them guest uploads. A three-present census of a patched run (1099 draws)
+  also made no heap-cache bind.
 
 Tools:
 
+- A content check for ranges the dirty-page tracker calls clean: over
+  three presents of a clean patched run at the wall, 700 such checks found
+  no texture whose guest bytes differed from the uploaded content. Only
+  storage buffers differed (26 writable uses and one read-only 16 MiB use).
+  A forced mismatch confirmed that the check reports. It is ready for a bad
+  run.
 - RenderDoc cannot capture gameplay on this host. With the game at the crash
   site about 6 GB stays available; within 4 s of each of two capture triggers,
   available memory fell below 3.5 GB and the memory watchdog stopped the run.
@@ -64,7 +82,7 @@ stabilize: queue=8 ... wait=submission own_queue=1`
 dispatch's own graphics queue held the pending submission until the
 preparation loop gave up. Direction: check whether the wait for a pending
 submission on the dispatch's own queue submits the open recording before it
-waits.
+waits. The default patch profile then ran 200 s without the stop.
 
 Open: take the bind census of a bad run at the wall, armed at run time, and
 compare it per pixel shader with the clean census.

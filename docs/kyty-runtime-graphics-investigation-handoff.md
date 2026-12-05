@@ -3338,8 +3338,9 @@ against the same correct gameplay capture.
 - Crash-site white blotches and the ghost in the wall shadow (2026-12-05,
   PPSA21567 - ASTRO BOT). Excluded:
   - the bindless T# origin memo: 2.12 M memo-free collections matched;
-  - the bindless heap cache for the rock draws: no draw used it in the census
-    frame;
+  - the bindless heap cache for the rock draws: no draw used it in a
+    one-present census at the wall (182 draws, part of a frame) nor in a
+    three-present census of a patched run (1099 draws);
   - for the ghost: the volumetric chain's depth seeds, its queue order, its
     device-side cross-queue waits and its binds.
 
