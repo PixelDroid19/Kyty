@@ -3336,7 +3336,7 @@ against the same correct gameplay capture.
   ordering removes fences but no fills. The spills are the guest's live
   ranges at 128 registers. Record: `docs/titles/robot-platformer.md`.
 - Crash-site white blotches and the ghost in the wall shadow (2026-12-05,
-  PPSA21567 - ASTRO BOT). Excluded:
+  PPSA21567 - ASTRO BOT; ghost fixed, blotches open). Excluded:
   - the bindless T# origin memo: 2.12 M memo-free collections matched;
   - the bindless heap cache for the rock draws: no draw used it in a
     one-present census at the wall (182 draws, part of a frame) nor in a
