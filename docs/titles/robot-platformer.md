@@ -10,9 +10,12 @@ record. Titles are named by PS5 content ID and public name (`AGENTS.md`).
 
 Applies to `PPSA21567 - ASTRO BOT` 01.018, Intel Arc A770 (xe), Linux,
 Mesa 26.3.0, strict 60 fps-limited runs of tree 7605382d5 with temporary
-diagnostics, unpatched unless stated. Route: skip the opening, hold the left
-stick forward about 32 s from the crash site to the rock wall, stand, turn
-only the camera, then walk again, with native captures at 1920x1080.
+diagnostics, unpatched unless stated. Two routes start after the skipped
+opening and hold the left stick forward from the crash site to the rock wall.
+The camera route walks about 32 s without captures, stands, turns only the
+camera and walks again, with native captures at 1920x1080. The walk route
+captures every 2 s during the walk at 960x540 and releases the stick at the
+wall.
 
 Observed:
 
@@ -25,12 +28,20 @@ Observed:
   haze of the clean ones. Boot speed does not predict the bad state: its walk
   began 107 s into the run, and clean runs began at 92, 118 and 123 s.
   Not localized.
-- Ghost. In a clean run, Astro in the wall shadow is solid both while
-  standing and while only the camera turns, at the same view angle. The
-  translucent blue element on his back is part of the model. In the bad run,
-  the ghosted look is the white patches seen through that element. The
-  earlier reports were captured while walking; camera-only motion does not
-  reproduce it.
+- Ghost. Astro in the wall shadow looks translucent: he and the shadowed
+  wall behind him are washed toward the haze colour, and the shadowed ground
+  loses its red. It shows in every run of the walk route (5 of 5) and in
+  none of the camera route (0 of 8). The routes differ in captures during the
+  walk, capture size, how the stick is released and where Astro stops, so
+  this is a rate, not a cause. A run with only the game's "[Performance]
+  Volumetric atmosphere off" mod showed Astro solid. With the
+  "[Potato] Anti-aliasing off" mod he stays translucent; that run's edges are
+  stair-stepped, which fits the mod applying, though the log does not record
+  it with printf silent. The translucent blue element on his back is part of
+  the model. Not shown to be a defect: a colour comparison against the
+  run without volumetric atmosphere is inconclusive, because Astro's pose and
+  lighting differ between the two captures. A frame of that spot from real
+  hardware would settle it.
 - Bright sky block. One unpatched capture, standing at the wall (present
   3921), shows the sky behind the rock replaced by a near-white yellow area
   with stepped rectangular edges, and denser haze over the scene. The
@@ -48,14 +59,15 @@ Observed:
 
 Excluded, with the observation that excluded each:
 
-- A stale half-resolution D32 depth under the volumetric chain: every one of
-  80 creations was seeded from the live storage texture.
-- The SSAO-like queue starting before its producer: its wait passes only after
-  the label store at fence completion.
-- Cross-queue waits ordered on the device: the ghost persisted with them
-  disabled.
-- Wrong compute binds of the half-resolution volume: every bind resolved
-  `st-exact` to one stable object, and the history volume is bound in place.
+- A stale half-resolution D32 depth under the volumetric chain, for the
+  ghost: in a run showing the ghost, every one of 80 creations was seeded
+  from the live storage texture.
+- Cross-queue waits ordered on the device, for the ghost: a run with them
+  disabled still showed the ghost.
+- Not exclusions, because the run is unknown or did not show the state: the
+  SSAO-like queue's wait passes only after the label store at fence
+  completion, and the compute binds of the half-resolution volume resolved
+  `st-exact` to one stable object, in runs that never reached the wall.
 - The bindless T# origin memo (7605382d5). In a 230 s run that reached the
   wall, a memo-free collection on every draw matched the memoized one
   2.12 M times with no difference. A wrong memo result would show as a
@@ -69,11 +81,18 @@ Excluded, with the observation that excluded each:
 Tools:
 
 - A content check for ranges the dirty-page tracker calls clean: over
-  three presents of a clean patched run at the wall, 700 such checks found
-  no texture whose guest bytes differed from the uploaded content. Only
-  storage buffers differed (26 writable uses and one read-only 16 MiB use).
-  A forced mismatch confirmed that the check reports. It is ready for a bad
-  run.
+  three presents of a clean patched run at the wall, 700 such checks
+  reported differences only for storage buffers (26 writable uses and one
+  read-only use of a 16 MiB range also used writable). A forced mismatch
+  confirmed that the check reports. In a ghost run at the wall it made 874
+  texture, 120 storage-buffer and 6 storage-texture checks; only storage
+  buffers differed, each a writable object or the same object reused
+  read-only, and no texture did.
+- A census of three presents armed at the wall covers the frame: 1714 draws
+  and 238 compute dispatches in a ghost run. Material pixel shaders and four
+  compute passes read or write a 240x135 grid, an eighth of the output in
+  each axis; no pass in the census binds a depth or shadow-map image by slot,
+  so it does not see reads made through device addresses.
 - RenderDoc cannot capture gameplay on this host. With the game at the crash
   site about 6 GB stays available; within 4 s of each of two capture triggers,
   available memory fell below 3.5 GB and the memory watchdog stopped the run.
@@ -87,13 +106,13 @@ dispatch's own graphics queue held the pending submission until the
 preparation loop gave up. Direction: check whether the wait for a pending
 submission on the dispatch's own queue submits the open recording before it
 waits. Since then, one 200 s run with that patch and one with the default
-patch profile ended without the stop. In the run with that patch, the
-dispatch retried 4 times. Each time the device-address read preparation
-reported a pending write-back on the dispatch's own queue, and each settled
-at the second wait. A second direction to check:
-`WaitUntilPublishedUnlessReentrant` returns without waiting when the waiting
-thread is already publishing. A write-back that only that outer publication
-makes visible would then stay pending for every retry.
+patch profile ended without the stop. In the run with that patch, 4
+dispatches needed a second wait. Each time the device-address read
+preparation reported a pending write-back on the dispatch's own queue, and
+each settled after that second wait. `WaitUntilPublishedUnlessReentrant`
+skips the wait when the waiting thread is already publishing, but by reading,
+publication (label completion and storage write-back) does not record a
+dispatch, so that path is unlikely.
 
 Open: take the bind census of a bad run at the wall, armed at run time, and
 compare it per pixel shader with the clean census.

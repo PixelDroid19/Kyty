@@ -3341,11 +3341,13 @@ against the same correct gameplay capture.
   - the bindless heap cache for the rock draws: no draw used it in a
     one-present census at the wall (182 draws, part of a frame) nor in a
     three-present census of a patched run (1099 draws);
-  - for the ghost: the volumetric chain's depth seeds, its queue order, its
-    device-side cross-queue waits and its binds.
+  - for the ghost, in runs that showed it: the volumetric chain's depth seeds
+    and its device-side cross-queue waits.
 
-  Camera-only motion does not ghost Astro in a clean run. The blotches remain
-  open. Record: `docs/titles/robot-platformer.md`.
+  The ghost shows in every run of a walk route that captures during the walk
+  and in none of a route that captures only at the wall; it is not yet shown
+  to differ from real hardware. The blotches remain open. Record:
+  `docs/titles/robot-platformer.md`.
 
 ## Validation gate for the next change
 
