@@ -38,6 +38,10 @@ Observed:
   same spot took 250 captures, one every second present over 511 presents,
   at 640 px and without diagnostics, and none had a bright area above 0.5 %
   of the frame. Not reproduced.
+- Orange puffs in place of the ship smoke, about 0.5 s, seen once in a run
+  with the user's default patch profile, during a capture burst. With that
+  profile, 100 captures over the first 15 s after the spawn show only grey
+  smoke. Not reproduced.
 - Lead, not verified: the blotch runs lose the haze, while the block frame
   has too much haze and glow in rectangular low-resolution blocks. Both
   could come from the low-resolution input of the fog and exposure chain.
@@ -82,7 +86,14 @@ stabilize: queue=8 ... wait=submission own_queue=1`
 dispatch's own graphics queue held the pending submission until the
 preparation loop gave up. Direction: check whether the wait for a pending
 submission on the dispatch's own queue submits the open recording before it
-waits. The default patch profile then ran 200 s without the stop.
+waits. Since then, one 200 s run with that patch and one with the default
+patch profile ended without the stop. In the run with that patch, the
+dispatch retried 4 times. Each time the device-address read preparation
+reported a pending write-back on the dispatch's own queue, and each settled
+at the second wait. A second direction to check:
+`WaitUntilPublishedUnlessReentrant` returns without waiting when the waiting
+thread is already publishing. A write-back that only that outer publication
+makes visible would then stay pending for every retry.
 
 Open: take the bind census of a bad run at the wall, armed at run time, and
 compare it per pixel shader with the clean census.
