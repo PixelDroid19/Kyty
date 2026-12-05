@@ -3335,6 +3335,16 @@ against the same correct gameplay capture.
   worse; removing every rendezvous still leaves 1740 fills; relaxed exchange
   ordering removes fences but no fills. The spills are the guest's live
   ranges at 128 registers. Record: `docs/titles/robot-platformer.md`.
+- Crash-site white blotches and the ghost in the wall shadow (2026-12-05,
+  PPSA21567 - ASTRO BOT). Excluded:
+  - the bindless T# origin memo: 2.12 M memo-free collections matched;
+  - the bindless heap cache for the rock draws: no draw used it in the census
+    frame;
+  - for the ghost: the volumetric chain's depth seeds, its queue order, its
+    device-side cross-queue waits and its binds.
+
+  Camera-only motion does not ghost Astro in a clean run. The blotches remain
+  open. Record: `docs/titles/robot-platformer.md`.
 
 ## Validation gate for the next change
 

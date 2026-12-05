@@ -6,6 +6,69 @@ Records moved verbatim from `docs/BRINGUP.md`, newest first. The bring-up
 manual keeps the invariants, methodology, frontier and an index of every
 record. Titles are named by PS5 content ID and public name (`AGENTS.md`).
 
+## Robot platformer: crash-site white blotches and the ghost in the wall shadow (2026-12-05, open)
+
+Applies to `PPSA21567 - ASTRO BOT` 01.018, Intel Arc A770 (xe), Linux,
+Mesa 26.3.0, strict 60 fps-limited runs of tree 7605382d5 with temporary
+diagnostics, unpatched unless stated. Route: skip the opening, hold the left
+stick forward about 32 s from the crash site to the rock wall, stand, turn
+only the camera, then walk again, with native captures at 1920x1080.
+
+Observed:
+
+- White blotches. In 2 runs out of about 15 walks over two days, the rock
+  faces and the dune crests show white patches cut by an organic mask. In
+  the bad run every capture has them; three later runs with the same route
+  and settings are clean at the same route points. The patches are as bright
+  on shadowed faces as on sunlit ones, so the value is an unlit or overflowing
+  term rather than a stale albedo. The bad frames also lack the atmospheric
+  haze of the clean ones. Boot speed does not predict the bad state: its walk
+  began 107 s into the run, and clean runs began at 92, 118 and 123 s.
+  Not localized.
+- Ghost. In a clean run, Astro in the wall shadow is solid both while
+  standing and while only the camera turns, at the same view angle. The
+  translucent blue element on his back is part of the model. In the bad run,
+  the ghosted look is the white patches seen through that element. The
+  earlier reports were captured while walking; camera-only motion does not
+  reproduce it.
+
+Excluded, with the observation that excluded each:
+
+- A stale half-resolution D32 depth under the volumetric chain: every one of
+  80 creations was seeded from the live storage texture.
+- The SSAO-like queue starting before its producer: its wait passes only after
+  the label store at fence completion.
+- Cross-queue waits ordered on the device: the ghost persisted with them
+  disabled.
+- Wrong compute binds of the half-resolution volume: every bind resolved
+  `st-exact` to one stable object, and the history volume is bound in place.
+- The bindless T# origin memo (7605382d5). In a 230 s run that reached the
+  wall, a memo-free collection on every draw matched the memoized one
+  2.12 M times with no difference. A wrong memo result would show as a
+  difference whatever the frame looks like.
+- The bindless heap cache for the rock draws. No draw in the census frame
+  at the wall used it. The 182 draws bind all their textures through the slot
+  path, 1402 binds, nearly all of them guest uploads.
+
+Tools:
+
+- RenderDoc cannot capture gameplay on this host. With the game at the crash
+  site about 6 GB stays available; within 4 s of each of two capture triggers,
+  available memory fell below 3.5 GB and the memory watchdog stopped the run.
+  Use in-run evidence for this scene.
+
+Found, not fixed: with the game patch "[Potato] Anti-aliasing off" alone, 1 of
+2 runs stopped at 123 s with `device-address dispatch preparation did not
+stabilize: queue=8 ... wait=submission own_queue=1`
+(`source/emulator/src/Graphics/GraphicsRun.cpp:3331` at 7605382d5). The
+dispatch's own graphics queue held the pending submission until the
+preparation loop gave up. Direction: check whether the wait for a pending
+submission on the dispatch's own queue submits the open recording before it
+waits.
+
+Open: take the bind census of a bad run at the wall, armed at run time, and
+compare it per pixel shader with the clean census.
+
 ## Robot platformer: title speed after the bindless memo, the GPU-bound intro crowd shot, and the batch assert in that shot (2026-12-04)
 
 Applies to `PPSA21567 - ASTRO BOT` 01.018, Intel Arc A770 (xe), Linux,
