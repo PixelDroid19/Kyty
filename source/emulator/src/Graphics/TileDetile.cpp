@@ -99,7 +99,7 @@ bool LayoutBpeSupported(TileDetileLayout layout, uint32_t bytes_per_element)
 	}
 	if (layout == TileDetileLayout::Depth64KB)
 	{
-		return bytes_per_element == 2u || bytes_per_element == 4u;
+		return bytes_per_element == 1u || bytes_per_element == 2u || bytes_per_element == 4u;
 	}
 	return false;
 }
@@ -178,14 +178,15 @@ bool CalculateRequiredSourceBytes(const TileDetileRequest& request, uint64_t* by
 	}
 	if (request.layout == TileDetileLayout::Depth64KB)
 	{
-		const uint32_t block_width = request.bytes_per_element == 2u ? 256u : 128u;
+		const uint32_t block_width  = request.bytes_per_element <= 2u ? 256u : 128u;
+		const uint32_t block_height = 65536u / (block_width * request.bytes_per_element);
 		if ((pitch % block_width) != 0u)
 		{
 			return false;
 		}
 		uint64_t blocks_y = 0;
 		uint64_t blocks   = 0;
-		return DivideRoundUp(request.height, 128u, &blocks_y) && CheckedMultiply(pitch / block_width, blocks_y, &blocks) &&
+		return DivideRoundUp(request.height, block_height, &blocks_y) && CheckedMultiply(pitch / block_width, blocks_y, &blocks) &&
 		       CheckedMultiply(blocks, k_64kb_block_bytes, bytes);
 	}
 	return false;

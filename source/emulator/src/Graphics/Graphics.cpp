@@ -2388,6 +2388,7 @@ int KYTY_SYSV_ABI GraphicsCreateShader(Shader** dst, void* header, const volatil
 	map.input_semantics     = h->input_semantics;
 	map.num_input_semantics = h->num_input_semantics;
 	map.code_size_bytes     = h->shader_size;
+	map.scratch_dwords_per_lane = h->scratch_size_dw_per_thread;
 
 	ShaderMapUserData(base, map);
 
@@ -2856,6 +2857,7 @@ static bool GraphicsMapPrimInputToOutput(uint32_t input, uint32_t* output)
 		case 4:
 		case 5:
 		case 6:
+		case 9: // patch: a hull shader's own output wins when one is bound
 		case 12:
 		case 13:
 		case 19:
@@ -2940,9 +2942,9 @@ int KYTY_SYSV_ABI GraphicsCreatePrimState(ShaderRegister* cx_regs, ShaderRegiste
 		     gs_stages, hs_stages, static_cast<unsigned>(hs != nullptr));
 	}
 	uint32_t mapped_output = 0;
-	if (!GraphicsMapPrimInputToOutput(prim_type, &mapped_output) && !(prim_type == 9u && hs != nullptr))
+	if (!GraphicsMapPrimInputToOutput(prim_type, &mapped_output))
 	{
-		// PATCH requires an HS owner; NONE and reserved/unknown inputs have no mapping.
+		// NONE and reserved/unknown inputs have no mapping.
 		EXIT("GraphicsCreatePrimState: unsupported input primitive=%u has_hs=%u", prim_type,
 		     static_cast<unsigned>(hs != nullptr));
 	}

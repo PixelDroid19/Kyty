@@ -823,8 +823,8 @@ static void graphics_init_jmp_tables_sh_indirect()
 	g_hw_sh_indirect_func[Pm4::COMPUTE_RESOURCE_LIMITS] = [](KYTY_HW_SH_INDIRECT_ARGS)
 	{ if (!GraphicsDecodeComputeResourceLimits(&cp->GetShCtx()->CsRegs(), cmd_offset, &value, 1)) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: !GraphicsDecodeComputeResourceLimits(&cp->GetShCtx()->CsRegs(), cmd_offset, &value, 1) condition ignored (continuing)\n"); } };
 	g_hw_sh_indirect_func[Pm4::COMPUTE_PGM_RSRC3]     = [](KYTY_HW_SH_INDIRECT_ARGS) { cp->GetShCtx()->CsRegs().rsrc3 = value; };
-	// Scratch ring allocation, like SPI_TMPRING_SIZE: the recompiler provides
-	// shader private memory itself, so the size is metadata.
+	// Scratch ring allocation, like SPI_TMPRING_SIZE: private memory is a per-lane
+	// array sized from the shader header's scratch dwords, so the ring size is metadata.
 	g_hw_sh_indirect_func[Pm4::COMPUTE_TMPRING_SIZE] = [](KYTY_HW_SH_INDIRECT_ARGS) {};
 	// Hull-shader RSRC3 (wave-packing hints). Recorded for completeness; the
 	// recompiler re-derives register allocation, so it does not affect output.
@@ -1041,6 +1041,14 @@ void graphics_init_jmp_tables()
 		g_hw_sh_func[Pm4::COMPUTE_USER_DATA_0 + slot * 1]       = hw_sh_set_cs_user_sgpr;
 		g_hw_sh_func[Pm4::SPI_SHADER_USER_DATA_GS_0 + slot * 1] = hw_sh_set_gs_user_sgpr;
 	}
+	for (const uint32_t base: {Pm4::SPI_SHADER_USER_ACCUM_PS_0, Pm4::SPI_SHADER_USER_ACCUM_ESGS_0, Pm4::SPI_SHADER_USER_ACCUM_LSHS_0,
+	                           Pm4::COMPUTE_USER_ACCUM_0})
+	{
+		for (uint32_t slot = 0; slot < 4u; slot++)
+		{
+			g_hw_sh_func[base + slot] = hw_sh_set_user_accum;
+		}
+	}
 	g_hw_sh_func[Pm4::SPI_SHADER_USER_DATA_ADDR_LO_GS] = hw_sh_set_gs_user_data_address;
 	g_hw_sh_func[Pm4::SPI_SHADER_USER_DATA_ADDR_HI_GS] = hw_sh_set_gs_user_data_address;
 	g_hw_sh_func[Pm4::SPI_SHADER_PGM_RSRC1_ES]          = hw_sh_set_es_rsrc1;
@@ -1072,6 +1080,12 @@ void graphics_init_jmp_tables()
 	g_hw_sh_func[Pm4::COMPUTE_PGM_RSRC3]        = hw_sh_set_cs_rsrc;
 	g_hw_sh_func[Pm4::COMPUTE_SHADER_CHKSUM]    = hw_sh_set_cs_rsrc;
 	g_hw_sh_func[Pm4::COMPUTE_SHADER_CHKSUM_HI] = hw_sh_set_cs_rsrc;
+	// Scratch ring allocation is metadata here too: private memory comes from the shader header.
+	g_hw_sh_func[Pm4::COMPUTE_TMPRING_SIZE] = [](KYTY_HW_SH_PARSER_ARGS)
+	{
+		const uint32_t count = (cmd_id >> 16u) & 0x3fffu;
+		return count == 1u && count <= dw ? 1u : 0u;
+	};
 
 	for (auto& func: g_hw_uc_func)
 	{
@@ -1079,6 +1093,13 @@ void graphics_init_jmp_tables()
 	}
 
 	g_hw_uc_func[Pm4::VGT_PRIMITIVE_TYPE] = hw_uc_set_primitive_type;
+	// A burst past GE_INDX_OFFSET would reach registers without a direct handler.
+	g_hw_uc_func[Pm4::GE_INDX_OFFSET] = [](KYTY_HW_UC_PARSER_ARGS)
+	{
+		EXIT_IF(((cmd_id >> 16u) & 0x3fffu) != 1u);
+		cp->GetUcfg()->SetIndexOffset(buffer[0]);
+		return 1u;
+	};
 	for (uint32_t reg: {Pm4::GE_CNTL, Pm4::GE_USER_VGPR_EN})
 	{
 		g_hw_uc_func[reg] = [](KYTY_HW_UC_PARSER_ARGS)
@@ -1134,6 +1155,7 @@ void graphics_init_jmp_tables()
 	g_cp_op_func[Pm4::IT_DMA_DATA]                = cp_op_dma_data;
 	g_cp_op_func[Pm4::IT_ONE_REG_WRITE]           = cp_op_one_reg_write;
 	g_cp_op_func[Pm4::IT_ACQUIRE_MEM]             = cp_op_acquire_mem;
+	g_cp_op_func[Pm4::IT_REWIND]                  = cp_op_rewind;
 	g_cp_op_func[Pm4::IT_SET_CONTEXT_REG]         = cp_op_set_context_reg;
 	g_cp_op_func[Pm4::IT_SET_SH_REG]              = cp_op_set_shader_reg;
 	g_cp_op_func[Pm4::IT_DISPATCH_DIRECT]         = cp_op_dispatch_direct;

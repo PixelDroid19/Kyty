@@ -34,9 +34,18 @@ enum class RenderTextureFormat : uint64_t
 	R16Uint,
 	R16G16Uint,
 	R32Uint,
+	R32Sint,
 	R8G8B8A8Snorm,
+	R8G8B8A8Uint,
 	R32G32Sfloat,
+	R32G32Uint,
+	R32G32Sint,
+	R32G32B32A32Uint,
+	R32G32B32A32Sint,
 	R16G16Unorm,
+	R16Unorm,
+	R8Uint,
+	R8G8Uint,
 };
 
 struct RenderTextureFormatInfo

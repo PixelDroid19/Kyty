@@ -21,6 +21,10 @@ int ShaderStorageBufferBoundIndex(const ShaderBindResources& bind, const ShaderO
 	const int api_register = resource.register_id - user_data_register_base;
 	for (int i = 0; i < bind.storage_buffers.buffers_num; ++i)
 	{
+		if (bind.storage_buffers.dynamic_sload[i])
+		{
+			continue;
+		}
 		const int start = bind.storage_buffers.start_register[i];
 		if (start >= 0 && start == api_register)
 		{
@@ -61,15 +65,58 @@ bool ShaderIsDynamicVectorStorageConsumer(const ShaderBindResources& bind, const
 	return false;
 }
 
+// The consumer's V# registers take an assembled resource's row right before it. Word 0 of that row is the
+// resource's slot index, never a guest base, so the consumer reads through its bound slot.
+static bool ShaderConsumerTakesAssembledDescriptor(const ShaderBindResources& bind, const ShaderInstruction& inst)
+{
+	return std::any_of(bind.assembled_descriptors.begin(), bind.assembled_descriptors.end(),
+	                   [&](const auto& record)
+	                   { return record.consumer_pc == inst.pc && record.register_id == inst.src[1].register_id; });
+}
+
 bool ShaderVectorBufferUsesRuntimeDescriptor(const ShaderBindResources& bind, const ShaderInstruction& inst,
                                              int user_data_register_base)
 {
-	if (inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr || ShaderIsDynamicVectorStorageConsumer(bind, inst))
+	if (inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr || ShaderIsDynamicVectorStorageConsumer(bind, inst) ||
+	    ShaderConsumerTakesAssembledDescriptor(bind, inst))
 	{
 		return false;
 	}
 	return ShaderBufferConsumerRedefinesDescriptor(bind, inst) ||
 	       !ShaderStorageBufferResourceIsBound(bind, inst.src[1], user_data_register_base);
+}
+
+bool ShaderBufferStoreUsesGuestAddress(const ShaderBindResources& bind, const ShaderInstruction& inst)
+{
+	// A FLAT address outside the shared and private apertures is a guest memory address.
+	if (inst.type == ShaderInstructionType::FlatStoreDword)
+	{
+		return true;
+	}
+	switch (inst.type)
+	{
+		case ShaderInstructionType::BufferStoreByte:
+		case ShaderInstructionType::BufferStoreShort:
+		case ShaderInstructionType::BufferStoreDword:
+		case ShaderInstructionType::BufferStoreDwordx2:
+		case ShaderInstructionType::BufferStoreDwordx3:
+		case ShaderInstructionType::BufferStoreDwordx4:
+		case ShaderInstructionType::BufferStoreFormatX:
+		case ShaderInstructionType::BufferStoreFormatXy:
+		case ShaderInstructionType::BufferStoreFormatXyzw:
+		case ShaderInstructionType::BufferAtomicAdd:
+		case ShaderInstructionType::BufferAtomicSub:
+		case ShaderInstructionType::BufferAtomicSmin:
+		case ShaderInstructionType::BufferAtomicUmin:
+		case ShaderInstructionType::BufferAtomicSmax:
+		case ShaderInstructionType::BufferAtomicUmax:
+		case ShaderInstructionType::BufferAtomicAnd:
+		case ShaderInstructionType::BufferAtomicOr:
+		case ShaderInstructionType::BufferAtomicXor:
+		case ShaderInstructionType::BufferAtomicSwap: break;
+		default: return false;
+	}
+	return ShaderVectorBufferUsesRuntimeDescriptor(bind, inst, 0);
 }
 
 bool ShaderIsGen5FourComponent32BitBufferFormat(uint8_t format)
@@ -297,14 +344,19 @@ bool ShaderIsNullMrtDoneFormat(ShaderInstructionFormat::Format format)
 
 uint32_t ShaderColorExportSourceComponent(uint32_t channel_order, uint32_t output_component)
 {
-	if (channel_order > HW::kColorExportOrderTwoChannelAlt) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: channel_order > 4 condition ignored (continuing)\n"); }
+	if (channel_order > HW::kColorExportOrderOneChannelAlpha) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: channel_order > 5 condition ignored (continuing)\n"); }
 	if (output_component > 3) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: output_component > 3 condition ignored (continuing)\n"); }
 
 	// The attachment VkFormat and image view own physical component order.
 	// Shader exports remain logical RGBA; applying COMP_SWAP here as well would
 	// swap the same components twice in render-to-texture feedback passes.
-	// Only the two-channel ALT swap has no host format: its second channel holds W.
+	// Only the two-channel ALT and one-channel ALT_REV swaps have no host format:
+	// their second, respectively only, channel holds W.
 	if (channel_order == HW::kColorExportOrderTwoChannelAlt && output_component == 1u)
+	{
+		return 3u;
+	}
+	if (channel_order == HW::kColorExportOrderOneChannelAlpha && output_component == 0u)
 	{
 		return 3u;
 	}
@@ -348,7 +400,9 @@ uint32_t ShaderGen5TextureBytesPerElement(uint32_t format)
 		case 128: return 1;  // UFMT_8_SRGB
 		case 129: return 2;  // UFMT_8_8_SRGB
 		case 130: return 4;  // UFMT_8_8_8_8_SRGB
+		case 132: return 4;  // UFMT_9_9_9_5_FLOAT, shared exponent
 		case 133: return 2;  // UFMT_5_6_5_UNORM (raw T#, not historical catalog BC1)
+		case 134: return 2;  // UFMT_1_5_5_5_UNORM
 		case 169: return 8;  // UFMT_BC1_UNORM, 4x4 texels per block
 		case 170: return 8;  // UFMT_BC1_SRGB, 4x4 texels per block
 		case 171: return 16; // UFMT_BC2_UNORM, 4x4 texels per block

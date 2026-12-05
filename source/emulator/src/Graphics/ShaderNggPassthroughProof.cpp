@@ -154,7 +154,7 @@ bool CommonControls(const ShaderInstruction& inst)
 {
 	if (inst.vop3_op_sel != 0u || inst.vop3_omod != 0u || inst.vop3p_op_sel_hi != 0xffu || inst.vop_sdwa ||
 	    inst.vop_sdwa_ctrl != 0u || inst.mimg_address_num != 0 || inst.mimg_dmask != 0u || inst.mimg_dimension != 0u ||
-	    inst.mimg_explicit_lod || inst.mimg_return_old_value || inst.smem_imm_offset != 0 || inst.smem_flags != 0xffu ||
+	    inst.mimg_explicit_lod || inst.mimg_return_old_value || inst.mimg_coherent || inst.smem_imm_offset != 0 || inst.smem_flags != 0xffu ||
 	    inst.buffer_imm_offset != 0u || inst.buffer_idxen || inst.buffer_offen || inst.buffer_return_old_value ||
 	    inst.buffer_flags != 0xffu || inst.mtbuf_format != 0xffu || inst.mtbuf_components != 0u || inst.mtbuf_format_is_gen5 ||
 	    inst.ds_offset != 0u || inst.ds_encoding_control != 0u || inst.ds_encoding_registers != 0u || !Empty(inst.dst2))
@@ -769,7 +769,9 @@ bool Analyzer::Export(const ShaderInstruction& inst)
 	                       inst.format == ShaderInstructionFormat::Pos0Vsrc0Vsrc1Vsrc2Vsrc3;
 	const bool position1 = inst.format == ShaderInstructionFormat::Pos1OffOffVsrc0Off ||
 	                       inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOff ||
-	                       inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone;
+	                       inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone ||
+	                       inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3 ||
+	                       inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done;
 	if (position0 != (target == 12u) || position1 != (target == 13u))
 	{
 		return Fail(Reject::InvalidExport, "position format disagrees with its raw export target");
@@ -831,7 +833,9 @@ bool Analyzer::Export(const ShaderInstruction& inst)
 			kind = Kind::PositionExport;
 		} else if (inst.format == ShaderInstructionFormat::Pos1OffOffVsrc0Off ||
 		           inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOff ||
-		           inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone)
+		           inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone ||
+		           inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3 ||
+		           inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done)
 		{
 			if (result.layer_export_index != ShaderNggPassthroughNoInstruction ||
 			    result.clip_distance_export_index != ShaderNggPassthroughNoInstruction)
@@ -842,11 +846,16 @@ bool Analyzer::Export(const ShaderInstruction& inst)
 			{
 				return Fail(Reject::InvalidExport, "position export follows the final position DONE");
 			}
-			const bool clip = inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOff ||
-			                   inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone;
-			const bool final_clip = inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone;
-			if (target != 13u || inst.exp_enable_mask != (clip ? 1u : 4u) || inst.exp_control != (final_clip ? 2u : 0u) ||
-			    inst.src_num != 1 || (inst.raw_word & 0xfu) != inst.exp_enable_mask ||
+			const bool full = inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3 ||
+			                  inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done;
+			const bool clip = full || inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOff ||
+			                  inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone;
+			const bool final_clip = inst.format == ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone ||
+			                        inst.format == ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done;
+			const uint32_t expected_mask = full ? 0xfu : (clip ? 1u : 4u);
+			const int      expected_srcs = full ? 4 : 1;
+			if (target != 13u || inst.exp_enable_mask != expected_mask || inst.exp_control != (final_clip ? 2u : 0u) ||
+			    inst.src_num != expected_srcs || (inst.raw_word & 0xfu) != inst.exp_enable_mask ||
 			    ((inst.raw_word >> 10u) & 7u) != inst.exp_control ||
 			    (!clip && result.position_export_index != ShaderNggPassthroughNoInstruction))
 			{

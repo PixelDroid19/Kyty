@@ -29,6 +29,7 @@
 #include "Emulator/Loader/SymbolDatabase.h"
 #include "Emulator/Log.h"
 
+#include "../../../emulator/src/Graphics/ShaderControlFlowGraph.h"
 #include "../../../emulator/src/Graphics/ShaderParseInternal.h"
 #include "../../../emulator/src/Graphics/ShaderSpirvToolchain.h"
 #include "../../../emulator/src/Graphics/ShaderSpirvInternal.h"
@@ -2389,6 +2390,160 @@ TEST(EmulatorGraphicsPackets, ReusesFourComponentBufferFunctionType)
 	EXPECT_NE(source.FindIndex("%gen5_mubuf_store_2_0 = OpFunctionCall %void %gen5_buffer_store_words"), Core::STRING8_INVALID_INDEX);
 }
 
+TEST(EmulatorGraphicsPackets, LowersBufferStoreFormatD16XyzwThroughTheFormatEncoder)
+{
+	// buffer_store_format_d16_xyzw v[0:1], v4, s[0:3], 0 idxen (MUBUF 135).
+	const uint32_t shader[] = {0xe21c2000u, 0x80000004u, 0xbf810000u};
+
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+	ShaderParse(shader, &code);
+	ASSERT_EQ(code.GetInstructions().Size(), 2u);
+	const auto& store = code.GetInstructions().At(0);
+	EXPECT_EQ(store.type, ShaderInstructionType::BufferStoreFormatD16Xyzw);
+	EXPECT_EQ(store.dst.register_id, 0);
+	EXPECT_EQ(store.dst.size, 2);
+	EXPECT_EQ(ShaderGetDirectStorageUsage(code, 0), ShaderStorageUsage::ReadWrite);
+
+	ShaderComputeInputInfo input {};
+	input.threads_num[0]                         = 1;
+	input.threads_num[1]                         = 1;
+	input.threads_num[2]                         = 1;
+	input.bind.storage_buffers.buffers_num       = 1;
+	input.bind.storage_buffers.start_register[0] = 0;
+	input.bind.storage_buffers.usages[0]         = ShaderStorageUsage::ReadWrite;
+	input.bind.push_constant_size                = 16;
+	const auto source                            = SpirvGenerateSource(code, nullptr, nullptr, &input);
+	// z and w come from the high and low halves of the second VGPR.
+	EXPECT_NE(source.FindIndex("%gen5_d16_f2_0_0 = OpLoad %float %v1"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%gen5_d16_hf3_0_0 = OpCompositeExtract %float %gen5_d16_h3_0_0 1"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%gen5_d16_number_0_0 = OpFunctionCall %uint %gen5_buffer_format_number"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%gen5_mubuf_store_0_0 = OpFunctionCall %void %gen5_buffer_store_words"), Core::STRING8_INVALID_INDEX);
+	EXPECT_FALSE(ShaderRecompileCS(code, &input).IsEmpty());
+
+	// buffer_store_format_d16_hi_x v2, v4, s[0:3], 0 idxen (MUBUF 39): x comes from the high half.
+	const uint32_t high[] = {0xe09c2000u, 0x80000204u, 0xbf810000u};
+	ShaderCode     high_code;
+	high_code.SetType(ShaderType::Compute);
+	ShaderParse(high, &high_code);
+	ASSERT_EQ(high_code.GetInstructions().At(0).type, ShaderInstructionType::BufferStoreFormatD16HiX);
+	EXPECT_EQ(ShaderGetDirectStorageUsage(high_code, 0), ShaderStorageUsage::ReadWrite);
+	const auto high_source = SpirvGenerateSource(high_code, nullptr, nullptr, &input);
+	EXPECT_NE(high_source.FindIndex("%gen5_d16_zx0_0_0 = OpBitFieldUExtract %uint %gen5_d16_b0_0_0 %uint_16 %uint_16"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(high_source.FindIndex("%gen5_d16_hf0_0_0 = OpCompositeExtract %float %gen5_d16_h0_0_0 1"), Core::STRING8_INVALID_INDEX);
+	EXPECT_FALSE(ShaderRecompileCS(high_code, &input).IsEmpty());
+}
+
+TEST(EmulatorGraphicsPackets, LowersBufferLoadFormatD16IntoPackedVgprs)
+{
+	// buffer_load_format_d16_xyzw v[2:3], v4, s[0:3], 0 idxen (MUBUF 131).
+	const uint32_t shader[] = {0xe20c2000u, 0x80000204u, 0xbf810000u};
+
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+	ShaderParse(shader, &code);
+	ASSERT_EQ(code.GetInstructions().Size(), 2u);
+	const auto& load = code.GetInstructions().At(0);
+	EXPECT_EQ(load.type, ShaderInstructionType::BufferLoadFormatD16Xyzw);
+	EXPECT_EQ(load.dst.register_id, 2);
+	EXPECT_EQ(load.dst.size, 2);
+	EXPECT_EQ(ShaderGetDirectStorageUsage(code, 0), ShaderStorageUsage::ReadOnly);
+
+	ShaderComputeInputInfo input {};
+	input.threads_num[0]                         = 1;
+	input.threads_num[1]                         = 1;
+	input.threads_num[2]                         = 1;
+	input.bind.storage_buffers.buffers_num       = 1;
+	input.bind.storage_buffers.start_register[0] = 0;
+	input.bind.storage_buffers.usages[0]         = ShaderStorageUsage::ReadOnly;
+	input.bind.push_constant_size                = 16;
+	const auto source                            = SpirvGenerateSource(code, nullptr, nullptr, &input);
+	// z and w pack into the second VGPR; nothing is written past it.
+	EXPECT_NE(source.FindIndex("%gen5_mubuf_0_0_d16a1 = OpCompositeExtract %uint %gen5_mubuf_value_0_0 2"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%gen5_mubuf_0_0_d16b1 = OpCompositeExtract %uint %gen5_mubuf_value_0_0 3"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("OpStore %v3 %gen5_mubuf_0_0_d16f1"), Core::STRING8_INVALID_INDEX);
+	EXPECT_EQ(source.FindIndex("OpStore %v4 "), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%gen5_mubuf_0_0_d16n = OpFunctionCall %uint %gen5_buffer_format_number %gen5_mubuf_format_0_0"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_FALSE(ShaderRecompileCS(code, &input).IsEmpty());
+
+	// buffer_load_format_d16_x v2, v4, s[0:3], 0 idxen (MUBUF 128): one component in the low half, the high half zero.
+	const uint32_t single[] = {0xe2002000u, 0x80000204u, 0xbf810000u};
+	ShaderCode     single_code;
+	single_code.SetType(ShaderType::Compute);
+	ShaderParse(single, &single_code);
+	ASSERT_EQ(single_code.GetInstructions().At(0).type, ShaderInstructionType::BufferLoadFormatD16X);
+	EXPECT_EQ(single_code.GetInstructions().At(0).dst.size, 1);
+	const auto single_source = SpirvGenerateSource(single_code, nullptr, nullptr, &input);
+	EXPECT_NE(single_source.FindIndex("%gen5_mubuf_0_0_d16b0 = OpCopyObject %uint %uint_0"), Core::STRING8_INVALID_INDEX);
+	EXPECT_EQ(single_source.FindIndex("OpStore %v3 "), Core::STRING8_INVALID_INDEX);
+	EXPECT_FALSE(ShaderRecompileCS(single_code, &input).IsEmpty());
+
+	// buffer_load_format_d16_hi_x v2, v4, s[0:3], 0 idxen (MUBUF 38): x in the high half over the kept low half.
+	const uint32_t high[] = {0xe0982000u, 0x80000204u, 0xbf810000u};
+	ShaderCode     high_code;
+	high_code.SetType(ShaderType::Compute);
+	ShaderParse(high, &high_code);
+	ASSERT_EQ(high_code.GetInstructions().At(0).type, ShaderInstructionType::BufferLoadFormatD16HiX);
+	EXPECT_EQ(high_code.GetInstructions().At(0).dst.size, 1);
+	const auto high_source = SpirvGenerateSource(high_code, nullptr, nullptr, &input);
+	EXPECT_NE(high_source.FindIndex("%gen5_mubuf_0_0_d16old0 = OpLoad %float %v2"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(high_source.FindIndex("OpBitFieldInsert %uint %gen5_mubuf_0_0_d16oldb0 %gen5_mubuf_0_0_d16w0 %uint_16 %uint_16"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(high_source.FindIndex("OpStore %v2 %gen5_mubuf_0_0_d16f0"), Core::STRING8_INVALID_INDEX);
+	EXPECT_FALSE(ShaderRecompileCS(high_code, &input).IsEmpty());
+}
+
+TEST(EmulatorGraphicsPackets, DppRowMaskKeepsDisabledRowsInASplitWave)
+{
+	// v_add_nc_u32_dpp v7, v7, v6 quad_perm:[0,1,2,3] row_mask:0xa bank_mask:0xf, the wave64 scan step that adds
+	// the permlanex16 partial sums into rows 1 and 3 only.
+	const uint32_t shader[] = {0x4a0e0cfau, 0xaf00e407u, 0xbf810000u};
+
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+	ShaderParse(shader, &code);
+	ASSERT_EQ(code.GetInstructions().Size(), 2u);
+	const auto& add = code.GetInstructions().At(0);
+	ASSERT_TRUE(add.src[0].dpp);
+	EXPECT_EQ(add.src[0].dpp_ctrl, 0xe4u);
+	EXPECT_EQ(add.src[0].dpp_row_mask, 0xau);
+	EXPECT_EQ(add.src[0].dpp_bank_mask, 0xfu);
+
+	ShaderComputeInputInfo input {};
+	input.threads_num[0] = input.threads_num[1] = input.threads_num[2] = 1;
+	input.native_wave_sensitive  = true;
+	input.required_subgroup_size = 32;
+	input.wave_layout            = {ShaderComputeWaveStrategy::Split64On32, {1, 1, 1}, {64, 1, 1}, 64, 32, 1, 1, 0};
+	const auto source            = SpirvGenerateSource(code, nullptr, nullptr, &input);
+	EXPECT_NE(source.FindIndex("%dppw_lane_0 = OpLoad %uint %gl_SubgroupInvocationID"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%dppw_value_0 = OpSelect %float %dppw_on_0 %dppw_new_0 %dppw_old_0"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("OpStore %v7 %dppw_value_0"), Core::STRING8_INVALID_INDEX);
+	EXPECT_FALSE(ShaderRecompileCS(code, &input).IsEmpty());
+}
+
 TEST(EmulatorGraphicsPackets, StructuresBackwardSBranchAsLoopHeader)
 {
 	if (!Config::IsInitialized())
@@ -2604,6 +2759,125 @@ TEST(EmulatorGraphicsPackets, AcceptsComputeShaderWithoutWorkgroupId)
 		    _exit(::testing::Test::HasFailure() ? 1 : 0);
 	    },
 	    ::testing::ExitedWithCode(0), "");
+}
+
+// The caller calls a subroutine whose address is user data s[4:5]; the
+// callee returns through S_SWAPPC_B64 into NULL. Returns the linked program.
+static ShaderCode ParseComputeCall(const std::vector<uint32_t>& caller, uint32_t callee_first_word)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	constexpr uint32_t kCalleeOffset = 0x100u;
+	const uint32_t callee[] = {callee_first_word, 0xbefd210eu, 0xbf9f0000u, 0xbf9f0000u, 0xbf9f0000u, 0xbf9f0000u, 0xbf9f0000u};
+	const uint64_t page_size   = Core::VirtualMemory::GetPageSize();
+	const uint64_t shader_addr = Core::VirtualMemory::Alloc(0, page_size, Core::VirtualMemory::Mode::ReadWrite);
+	EXIT_IF(shader_addr == 0u);
+	EXIT_IF(!Core::VirtualMemory::CopyToGuest(shader_addr, caller.data(), caller.size() * sizeof(uint32_t)));
+	EXIT_IF(!Core::VirtualMemory::CopyToGuest(shader_addr + kCalleeOffset, callee, sizeof(callee)));
+	ShaderInit();
+	ShaderMappedData mapped {};
+	mapped.code_size_bytes = static_cast<uint32_t>(caller.size() * sizeof(uint32_t));
+	ShaderMapUserData(shader_addr, mapped);
+	HW::ComputeShaderInfo regs {};
+	regs.cs_regs.data_addr       = shader_addr;
+	regs.cs_regs.user_sgpr       = 6;
+	regs.cs_user_sgpr.count      = 6;
+	regs.cs_user_sgpr.value[4]   = static_cast<uint32_t>(shader_addr + kCalleeOffset);
+	regs.cs_user_sgpr.value[5]   = static_cast<uint32_t>((shader_addr + kCalleeOffset) >> 32u);
+	HW::ShaderRegisters shader_regs {};
+	return ShaderParseCS(&regs, &shader_regs);
+}
+
+// A loop around the call.
+static ShaderCode ParseComputeCallLoop(uint32_t callee_first_word)
+{
+	return ParseComputeCall(
+	    {
+	        0xbe8e0304u, // s_mov_b32 s14, s4
+	        0xbe8f0305u, // s_mov_b32 s15, s5
+	        0xbe8e210eu, // s_swappc_b64 s[14:15], s[14:15]
+	        0xbf068000u, // s_cmp_eq_u32 s0, 0
+	        0xbf84fffbu, // s_cbranch_scc0 to the first s_mov
+	        0xbf810000u, // s_endpgm
+	    },
+	    callee_first_word);
+}
+
+TEST(EmulatorGraphicsPackets, LinksComputeCallsIntoStructuredCode)
+{
+	const auto probe = []
+	{
+		const auto code = ParseComputeCallLoop(0xbe940381u); // s_mov_b32 s20, 1
+		EXPECT_FALSE(code.HasAnyOf({ShaderInstructionType::SSwappcB64}));
+		// The call became the callee: return-address load, body, return.
+		const auto& instructions = code.GetInstructions();
+		ASSERT_EQ(instructions.Size(), 9u);
+		EXPECT_EQ(instructions.At(2).type, ShaderInstructionType::SMovB32);
+		EXPECT_EQ(instructions.At(2).dst.register_id, 14);
+		EXPECT_EQ(instructions.At(4).src[0].constant.u, 1u);
+		EXPECT_EQ(instructions.At(5).type, ShaderInstructionType::SBranch);
+		// The loop branch still reaches the first s_mov.
+		EXPECT_EQ(instructions.At(7).type, ShaderInstructionType::SCbranchScc0);
+		EXPECT_EQ(static_cast<int64_t>(instructions.At(7).pc) + 4 + instructions.At(7).src[0].constant.i, 0);
+		EXPECT_TRUE(ShaderBuildControlFlowGraph(code).Structurable());
+	};
+	ASSERT_EXIT(
+	    {
+		    probe();
+		    _exit(::testing::Test::HasFailure() ? 1 : 0);
+	    },
+	    ::testing::ExitedWithCode(0), "");
+}
+
+// Same program as above except the callee's first instruction.
+TEST(EmulatorGraphicsPackets, RejectsComputeCalleeThatRedefinesItsTarget)
+{
+	EXPECT_DEATH_IF_SUPPORTED({ (void)ParseComputeCallLoop(0xbe840381u); }, ""); // s_mov_b32 s4, 1
+}
+
+// The caller may reuse the target pair once it is copied: no path brings the
+// new value to the copy. Inside a loop the next iteration would copy it.
+TEST(EmulatorGraphicsPackets, LinksComputeCallWhoseTargetIsRewrittenAfterItsCopy)
+{
+	const auto probe = []
+	{
+		const auto code = ParseComputeCall(
+		    {
+		        0xbe8e0304u, // s_mov_b32 s14, s4
+		        0xbe8f0305u, // s_mov_b32 s15, s5
+		        0xbe840381u, // s_mov_b32 s4, 1
+		        0xbe8e210eu, // s_swappc_b64 s[14:15], s[14:15]
+		        0xbf810000u, // s_endpgm
+		    },
+		    0xbe940381u); // s_mov_b32 s20, 1
+		EXPECT_FALSE(code.HasAnyOf({ShaderInstructionType::SSwappcB64}));
+	};
+	ASSERT_EXIT(
+	    {
+		    probe();
+		    _exit(::testing::Test::HasFailure() ? 1 : 0);
+	    },
+	    ::testing::ExitedWithCode(0), "");
+	EXPECT_DEATH_IF_SUPPORTED(
+	    {
+		    (void)ParseComputeCall(
+		        {
+		            0xbe8e0304u, // s_mov_b32 s14, s4
+		            0xbe8f0305u, // s_mov_b32 s15, s5
+		            0xbe840381u, // s_mov_b32 s4, 1
+		            0xbe8e210eu, // s_swappc_b64 s[14:15], s[14:15]
+		            0xbf068000u, // s_cmp_eq_u32 s0, 0
+		            0xbf84fffau, // s_cbranch_scc0 to the first s_mov
+		            0xbf810000u, // s_endpgm
+		        },
+		        0xbe940381u);
+	    },
+	    "");
 }
 
 TEST(EmulatorGraphicsPackets, UsesForwardSBranchBeforeTargetAsSelectionMerge)
@@ -2857,6 +3131,263 @@ TEST(EmulatorGraphicsPackets, ConditionalSkippingDiamondJoinHeadIsStructured)
 	String8          error;
 	ASSERT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
 	EXPECT_FALSE(binary.IsEmpty());
+}
+
+// An early-exit ladder: each rung skips its arm, and each arm's last
+// instruction jumps past the remaining rungs to a shared one-instruction head;
+// the last rung's branches skip that head too, onto a target an enclosing
+// conditional also reaches. Every crossing edge reconverges at the end of the
+// construct it leaves; the observed program failed pipeline creation.
+TEST(EmulatorGraphicsPackets, EarlyExitLadderOverSharedHeadIsStructured)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+
+	auto make_nop = [](uint32_t pc)
+	{
+		ShaderInstruction inst;
+		inst.pc                = pc;
+		inst.type              = ShaderInstructionType::SInstPrefetch;
+		inst.format            = ShaderInstructionFormat::Imm;
+		inst.src_num           = 1;
+		inst.src[0].type       = ShaderOperandType::LiteralConstant;
+		inst.src[0].constant.u = 0;
+		return inst;
+	};
+
+	auto make_branch = [](uint32_t pc, ShaderInstructionType type, uint32_t dst)
+	{
+		ShaderInstruction inst;
+		inst.pc                = pc;
+		inst.type              = type;
+		inst.format            = ShaderInstructionFormat::Label;
+		inst.src_num           = 1;
+		inst.src[0].type       = ShaderOperandType::LiteralConstant;
+		inst.src[0].constant.i = static_cast<int32_t>(dst - pc - 4u);
+		return inst;
+	};
+
+	constexpr uint32_t                   kHead    = 0x2c;
+	constexpr uint32_t                   kTarget  = 0x30;
+	const std::vector<ShaderInstruction> branches = {
+	    make_branch(0x04, ShaderInstructionType::SCbranchVccz, kTarget),  // enclosing conditional
+	    make_branch(0x08, ShaderInstructionType::SCbranchVccnz, 0x14),    // rung 1
+	    make_branch(0x10, ShaderInstructionType::SCbranchVccnz, kHead),   // rung 1 arm exit
+	    make_branch(0x14, ShaderInstructionType::SCbranchVccnz, 0x20),    // rung 2
+	    make_branch(0x1c, ShaderInstructionType::SCbranchVccnz, kHead),   // rung 2 arm exit
+	    make_branch(0x20, ShaderInstructionType::SCbranchVccnz, kTarget), // last rung
+	    make_branch(0x28, ShaderInstructionType::SCbranchVccz, kTarget),  // last rung arm exit
+	};
+	ShaderInstruction end;
+	end.pc     = 0x34;
+	end.type   = ShaderInstructionType::SEndpgm;
+	end.format = ShaderInstructionFormat::Empty;
+
+	size_t next_branch = 0;
+	for (uint32_t pc = 0; pc < end.pc; pc += 4)
+	{
+		if (next_branch < branches.size() && branches[next_branch].pc == pc)
+		{
+			code.GetInstructions().Add(branches[next_branch]);
+			code.GetLabels().Add(ShaderLabel(branches[next_branch]));
+			next_branch++;
+		} else
+		{
+			code.GetInstructions().Add(make_nop(pc));
+		}
+	}
+	code.GetInstructions().Add(end);
+
+	const auto& skips = ScJoinSkips(code);
+	ASSERT_EQ(skips.size(), 4u);
+	EXPECT_EQ(skips[0].branch, 0x10u);
+	EXPECT_EQ(skips[0].join, 0x14u);
+	EXPECT_EQ(skips[0].target, kHead);
+	EXPECT_EQ(skips[1].branch, 0x1cu);
+	EXPECT_EQ(skips[1].join, 0x20u);
+	EXPECT_EQ(skips[1].target, kHead);
+	EXPECT_EQ(skips[2].branch, 0x20u);
+	EXPECT_EQ(skips[2].join, kHead);
+	EXPECT_EQ(skips[2].target, kTarget);
+	EXPECT_EQ(skips[3].branch, 0x28u);
+	EXPECT_EQ(skips[3].join, kHead);
+	EXPECT_EQ(skips[3].target, kTarget);
+
+	ShaderComputeInputInfo input {};
+	input.threads_num[0] = 1;
+	input.threads_num[1] = 1;
+	input.threads_num[2] = 1;
+
+	const auto             source = SpirvGenerateSource(code, nullptr, nullptr, &input);
+	ScopedShaderValidation validation;
+	ASSERT_TRUE(Config::ShaderValidationEnabled());
+	Vector<uint32_t> binary;
+	String8          error;
+	ASSERT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
+	EXPECT_FALSE(binary.IsEmpty());
+}
+
+// A short-circuit: the second conditional's target lies past the first one's
+// target, so its arm reconverges there and the code between is skipped.
+TEST(EmulatorGraphicsPackets, ShortCircuitBranchPastAnEnclosingSkipIsStructured)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+
+	auto make_nop = [](uint32_t pc)
+	{
+		ShaderInstruction inst;
+		inst.pc                = pc;
+		inst.type              = ShaderInstructionType::SInstPrefetch;
+		inst.format            = ShaderInstructionFormat::Imm;
+		inst.src_num           = 1;
+		inst.src[0].type       = ShaderOperandType::LiteralConstant;
+		inst.src[0].constant.u = 0;
+		return inst;
+	};
+
+	auto make_branch = [](uint32_t pc, ShaderInstructionType type, uint32_t dst)
+	{
+		ShaderInstruction inst;
+		inst.pc                = pc;
+		inst.type              = type;
+		inst.format            = ShaderInstructionFormat::Label;
+		inst.src_num           = 1;
+		inst.src[0].type       = ShaderOperandType::LiteralConstant;
+		inst.src[0].constant.i = static_cast<int32_t>(dst - pc - 4u);
+		return inst;
+	};
+
+	auto build = [&](ShaderCode* code, const std::vector<ShaderInstruction>& branches, uint32_t end_pc)
+	{
+		size_t next_branch = 0;
+		for (uint32_t pc = 0; pc < end_pc; pc += 4)
+		{
+			if (next_branch < branches.size() && branches[next_branch].pc == pc)
+			{
+				code->GetInstructions().Add(branches[next_branch]);
+				code->GetLabels().Add(ShaderLabel(branches[next_branch]));
+				next_branch++;
+			} else
+			{
+				code->GetInstructions().Add(make_nop(pc));
+			}
+		}
+		ShaderInstruction end;
+		end.pc     = end_pc;
+		end.type   = ShaderInstructionType::SEndpgm;
+		end.format = ShaderInstructionFormat::Empty;
+		code->GetInstructions().Add(end);
+	};
+
+	build(&code,
+	      {make_branch(0x04, ShaderInstructionType::SCbranchScc0, 0x14), make_branch(0x08, ShaderInstructionType::SCbranchScc1, 0x1c)},
+	      0x20);
+
+	const auto& skips = ScJoinSkips(code);
+	ASSERT_EQ(skips.size(), 1u);
+	EXPECT_EQ(skips[0].branch, 0x08u);
+	EXPECT_EQ(skips[0].join, 0x14u);
+	EXPECT_EQ(skips[0].target, 0x1cu);
+
+	ShaderComputeInputInfo input {};
+	input.threads_num[0] = 1;
+	input.threads_num[1] = 1;
+	input.threads_num[2] = 1;
+
+	const auto             source = SpirvGenerateSource(code, nullptr, nullptr, &input);
+	ScopedShaderValidation validation;
+	ASSERT_TRUE(Config::ShaderValidationEnabled());
+	Vector<uint32_t> binary;
+	String8          error;
+	ASSERT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
+	EXPECT_FALSE(binary.IsEmpty());
+}
+
+// An edge from a skip's arm past its target would leave the head guard
+// unclosed, so neither crossing branch is lowered as a join skip.
+TEST(EmulatorGraphicsPackets, JoinSkipRefusesAnArmExitPastItsTarget)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+
+	auto make_nop = [](uint32_t pc)
+	{
+		ShaderInstruction inst;
+		inst.pc                = pc;
+		inst.type              = ShaderInstructionType::SInstPrefetch;
+		inst.format            = ShaderInstructionFormat::Imm;
+		inst.src_num           = 1;
+		inst.src[0].type       = ShaderOperandType::LiteralConstant;
+		inst.src[0].constant.u = 0;
+		return inst;
+	};
+
+	auto make_branch = [](uint32_t pc, ShaderInstructionType type, uint32_t dst)
+	{
+		ShaderInstruction inst;
+		inst.pc                = pc;
+		inst.type              = type;
+		inst.format            = ShaderInstructionFormat::Label;
+		inst.src_num           = 1;
+		inst.src[0].type       = ShaderOperandType::LiteralConstant;
+		inst.src[0].constant.i = static_cast<int32_t>(dst - pc - 4u);
+		return inst;
+	};
+
+	auto build = [&](ShaderCode* code, const std::vector<ShaderInstruction>& branches, uint32_t end_pc)
+	{
+		size_t next_branch = 0;
+		for (uint32_t pc = 0; pc < end_pc; pc += 4)
+		{
+			if (next_branch < branches.size() && branches[next_branch].pc == pc)
+			{
+				code->GetInstructions().Add(branches[next_branch]);
+				code->GetLabels().Add(ShaderLabel(branches[next_branch]));
+				next_branch++;
+			} else
+			{
+				code->GetInstructions().Add(make_nop(pc));
+			}
+		}
+		ShaderInstruction end;
+		end.pc     = end_pc;
+		end.type   = ShaderInstructionType::SEndpgm;
+		end.format = ShaderInstructionFormat::Empty;
+		code->GetInstructions().Add(end);
+	};
+
+	build(&code,
+	      {
+	          make_branch(0x04, ShaderInstructionType::SCbranchScc1, 0x14), // diamond
+	          make_branch(0x10, ShaderInstructionType::SBranch, 0x24),      // else exit to the join
+	          make_branch(0x18, ShaderInstructionType::SCbranchScc0, 0x2c), // skips the join's head
+	          make_branch(0x1c, ShaderInstructionType::SCbranchVccz, 0x34), // leaves past that head
+	      },
+	      0x38);
+
+	EXPECT_TRUE(ScJoinSkips(code).empty());
 }
 
 TEST(EmulatorGraphicsPackets, ClassifiesGen5FourComponent32BitBufferFormats)
@@ -4536,6 +5067,15 @@ TEST(EmulatorGraphicsPackets, SeparatesSmoothAndFlatViewsOfOnePixelParameter)
 		EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
 		EXPECT_FALSE(ShaderCompileInterpolationGeometry(input, false).IsEmpty());
 		EXPECT_FALSE(ShaderCompileInterpolationGeometry(input, true).IsEmpty());
+	}
+}
+
+TEST(EmulatorGraphicsPackets, AssemblesRectGeometryForEveryParameterCount)
+{
+	for (uint32_t parameters: {0u, 1u, 32u})
+	{
+		EXPECT_FALSE(ShaderCompileRectGeometry(parameters, 0u).IsEmpty());
+		EXPECT_FALSE(ShaderCompileRectGeometry(parameters, 0x5u).IsEmpty());
 	}
 }
 
@@ -6319,6 +6859,15 @@ TEST(EmulatorGraphicsPackets, DecodesCubeLayerAndExplicitLodForArraySampling)
 	EXPECT_NE(source.FindIndex("OpFSub %float %image_sample_l_y_raw_0 %float_1_000000"), Core::STRING8_INVALID_INDEX);
 	EXPECT_NE(source.FindIndex("OpCompositeConstruct %v3float %image_sample_l_x_0 %image_sample_l_y_0 %image_sample_l_layer_0"),
 	          Core::STRING8_INVALID_INDEX);
+	// A sampled cube face id is slice * 8 + face; the 2D-array layer is face_id - 2 * floor(face_id / 8).
+	EXPECT_NE(source.FindIndex("%image_sample_l_layer_0_cube_scaled = OpFMul %float %image_sample_l_layer_0_face_id %float_0_125000"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%image_sample_l_layer_0_cube_slice = OpExtInst %float %GLSL_std_450 Floor %image_sample_l_layer_0_cube_scaled"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%image_sample_l_layer_0_cube_gap = OpFMul %float %image_sample_l_layer_0_cube_slice %float_2_000000"),
+	          Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("%image_sample_l_layer_0 = OpFSub %float %image_sample_l_layer_0_face_id %image_sample_l_layer_0_cube_gap"),
+	          Core::STRING8_INVALID_INDEX);
 	EXPECT_NE(source.FindIndex("Lod %image_sample_l_lod_0"), Core::STRING8_INVALID_INDEX);
 }
 
@@ -7734,6 +8283,280 @@ TEST(EmulatorGraphicsPackets, Gen5LiveBufferAtomicUsesResolvedStorageSlot)
 
 	const auto binary = ShaderRecompileVS(code, &input);
 	EXPECT_FALSE(binary.IsEmpty());
+}
+
+// Every buffer atomic reaches its dword through the uint view of the storage
+// buffers, so a shader whose only atomic is any of them declares that view.
+TEST(EmulatorGraphicsPackets, Gen5BufferAtomicsDeclareTheUintStorageView)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	for (const auto type: {ShaderInstructionType::BufferAtomicAdd, ShaderInstructionType::BufferAtomicSub, ShaderInstructionType::BufferAtomicSmin,
+	                       ShaderInstructionType::BufferAtomicUmin, ShaderInstructionType::BufferAtomicSmax, ShaderInstructionType::BufferAtomicUmax,
+	                       ShaderInstructionType::BufferAtomicAnd, ShaderInstructionType::BufferAtomicOr, ShaderInstructionType::BufferAtomicXor,
+	                       ShaderInstructionType::BufferAtomicSwap, ShaderInstructionType::BufferAtomicFmin, ShaderInstructionType::BufferAtomicFmax})
+	{
+		ShaderInstruction atomic {};
+		atomic.type              = type;
+		atomic.format            = ShaderInstructionFormat::Vdata1VaddrSvSoffsIdxen;
+		atomic.dst               = {.type = ShaderOperandType::Vgpr, .register_id = 0, .size = 1};
+		atomic.src[0]            = {.type = ShaderOperandType::Vgpr, .register_id = 1, .size = 1};
+		atomic.src[1]            = {.type = ShaderOperandType::Sgpr, .register_id = 0, .size = 4};
+		atomic.src[2].type       = ShaderOperandType::IntegerInlineConstant;
+		atomic.src[2].constant.u = 0;
+		atomic.src_num           = 3;
+		atomic.buffer_idxen      = true;
+		atomic.buffer_flags      = 0;
+		ShaderInstruction end;
+		end.pc     = 8;
+		end.type   = ShaderInstructionType::SEndpgm;
+		end.format = ShaderInstructionFormat::Empty;
+		ShaderCode code;
+		code.SetType(ShaderType::Vertex);
+		code.GetInstructions().Add(atomic);
+		code.GetInstructions().Add(end);
+
+		ShaderVertexInputInfo input {};
+		input.fetch_embedded                          = true;
+		input.buffers_num                             = 1;
+		input.buffers[0].storage_slot                 = 0;
+		input.bind.storage_buffers.buffers_num        = 1;
+		input.bind.storage_buffers.start_register[0]  = 0;
+		input.bind.storage_buffers.usages[0]          = ShaderStorageUsage::ReadWrite;
+		input.bind.push_constant_size                 = 16;
+
+		const auto source = SpirvGenerateSource(code, &input, nullptr, nullptr);
+		ASSERT_NE(source.FindIndex("OpAccessChain %_ptr_StorageBuffer_uint %buf_uint"), Core::STRING8_INVALID_INDEX)
+		    << static_cast<int>(type);
+		EXPECT_NE(source.FindIndex("%buf_uint = OpVariable"), Core::STRING8_INVALID_INDEX) << static_cast<int>(type);
+		// The float min/max compare-exchange loop is structured control flow of its own.
+		if (type == ShaderInstructionType::BufferAtomicFmin || type == ShaderInstructionType::BufferAtomicFmax)
+		{
+			ScopedShaderValidation validation;
+			Vector<uint32_t>       binary;
+			String8                error;
+			EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
+		}
+	}
+}
+
+// Gen5 MUBUF buffer_atomic_cmpswap (opcode 0x31): vdata[0] is src (and receives
+// the prior memory dword when glc=1), vdata[1] is comparator.
+TEST(EmulatorGraphicsPackets, Gen5BufferAtomicCmpswapParsesAndValidatesSpirv)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	for (const bool glc: {false, true})
+	{
+		// MUBUF enc=0x38 (bits 31:26), op=0x31 (bits 25:18), glc (bit 14), idxen=1 (bit 13)
+		// word1: soffset=0x80 (0), srsrc=0 (s[0:3]), vdata=2 (v[2:3]), vaddr=1 (v1)
+		const uint32_t word0    = (0x38u << 26u) | (0x31u << 18u) | (glc ? (1u << 14u) : 0u) | (1u << 13u);
+		const uint32_t word1    = (0x80u << 24u) | (0u << 16u) | (2u << 8u) | 1u;
+		const uint32_t shader[] = {word0, word1, 0xbf810000u};
+
+		ShaderCode code;
+		code.SetType(ShaderType::Compute);
+		ShaderParse(shader, &code);
+		ASSERT_GE(code.GetInstructions().Size(), 2u);
+		const auto& inst = code.GetInstructions().At(0);
+		EXPECT_EQ(inst.type, ShaderInstructionType::BufferAtomicCmpswap);
+		EXPECT_EQ(inst.format, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen);
+		EXPECT_EQ(inst.dst.register_id, 2);
+		EXPECT_EQ(inst.dst.size, 2);
+		EXPECT_EQ(inst.buffer_return_old_value, glc);
+
+		ShaderComputeInputInfo cs {};
+		cs.threads_num[0]                          = 64u;
+		cs.threads_num[1]                          = 1u;
+		cs.threads_num[2]                          = 1u;
+		cs.bind.storage_buffers.buffers_num        = 1;
+		cs.bind.storage_buffers.start_register[0]  = 0;
+		cs.bind.storage_buffers.usages[0]          = ShaderStorageUsage::ReadWrite;
+		cs.bind.push_constant_size                 = 16;
+		ShaderCalcBindingIndices(&cs.bind);
+
+		const auto source = SpirvGenerateSource(code, nullptr, nullptr, &cs);
+		EXPECT_NE(source.FindIndex("OpAtomicCompareExchange %uint %gen5_atomic_ptr_0_0"), Core::STRING8_INVALID_INDEX);
+		EXPECT_NE(source.FindIndex("OpLoad %float %v2"), Core::STRING8_INVALID_INDEX);
+		EXPECT_NE(source.FindIndex("OpLoad %float %v3"), Core::STRING8_INVALID_INDEX);
+		const bool stores_prior = source.FindIndex("OpStore %v2 %gen5_atomic_prior_f_0_0") != Core::STRING8_INVALID_INDEX;
+		EXPECT_EQ(stores_prior, glc);
+
+		Vector<uint32_t> binary;
+		String8          error;
+		EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
+		EXPECT_GT(binary.Size(), 0u);
+	}
+}
+
+// Gen5 MUBUF 64-bit swap and arithmetic atomics: vdata[0:1] is the data pair
+// (and receives the prior qword when glc=1); each is one 64-bit atomic.
+TEST(EmulatorGraphicsPackets, Gen5BufferAtomic64ParsesAndValidatesSpirv)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	struct Case
+	{
+		uint32_t              opcode;
+		ShaderInstructionType type;
+		const char*           op;
+	};
+	const Case cases[] = {{0x50u, ShaderInstructionType::BufferAtomicSwapX2, "OpAtomicExchange"},
+	                      {0x52u, ShaderInstructionType::BufferAtomicAddX2, "OpAtomicIAdd"},
+	                      {0x53u, ShaderInstructionType::BufferAtomicSubX2, "OpAtomicISub"},
+	                      {0x55u, ShaderInstructionType::BufferAtomicSminX2, "OpAtomicSMin"},
+	                      {0x56u, ShaderInstructionType::BufferAtomicUminX2, "OpAtomicUMin"},
+	                      {0x57u, ShaderInstructionType::BufferAtomicSmaxX2, "OpAtomicSMax"},
+	                      {0x58u, ShaderInstructionType::BufferAtomicUmaxX2, "OpAtomicUMax"}};
+	for (const auto& c: cases)
+	{
+		for (const bool glc: {false, true})
+		{
+			// MUBUF enc=0x38, glc (bit 14), idxen=1 (bit 13); soffset=0x80 (0), srsrc=s[0:3], vdata=v[2:3], vaddr=v1.
+			const uint32_t word0    = (0x38u << 26u) | (c.opcode << 18u) | (glc ? (1u << 14u) : 0u) | (1u << 13u);
+			const uint32_t word1    = (0x80u << 24u) | (2u << 8u) | 1u;
+			const uint32_t shader[] = {word0, word1, 0xbf810000u};
+
+			ShaderCode code;
+			code.SetType(ShaderType::Compute);
+			ShaderParse(shader, &code);
+			ASSERT_GE(code.GetInstructions().Size(), 2u);
+			const auto& inst = code.GetInstructions().At(0);
+			EXPECT_EQ(inst.type, c.type) << c.op;
+			EXPECT_EQ(inst.format, ShaderInstructionFormat::Vdata2VaddrSvSoffsIdxen) << c.op;
+			EXPECT_EQ(inst.dst.register_id, 2) << c.op;
+			EXPECT_EQ(inst.dst.size, 2) << c.op;
+			EXPECT_EQ(inst.buffer_return_old_value, glc) << c.op;
+
+			ShaderComputeInputInfo cs {};
+			cs.threads_num[0]                         = 64u;
+			cs.threads_num[1]                         = 1u;
+			cs.threads_num[2]                         = 1u;
+			cs.bind.storage_buffers.buffers_num       = 1;
+			cs.bind.storage_buffers.start_register[0] = 0;
+			cs.bind.storage_buffers.usages[0]         = ShaderStorageUsage::ReadWrite;
+			cs.bind.push_constant_size                = 16;
+			ShaderCalcBindingIndices(&cs.bind);
+
+			const auto source = SpirvGenerateSource(code, nullptr, nullptr, &cs);
+			const auto atomic = String8(c.op) + " %ulong %gen5_atomic_ptr_0_0";
+			EXPECT_NE(source.FindIndex(atomic), Core::STRING8_INVALID_INDEX) << c.op;
+			const bool stores_prior = source.FindIndex("OpStore %v3 %gen5_atomic_prior_hi_f_0_0") != Core::STRING8_INVALID_INDEX;
+			EXPECT_EQ(stores_prior, glc) << c.op;
+
+			ScopedShaderValidation validation;
+			Vector<uint32_t>       binary;
+			String8                error;
+			EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << c.op << ": " << error.c_str();
+		}
+	}
+}
+
+// A guest S_BARRIER waits only for live waves, a host barrier for every invocation: a wave that
+// takes an exit edge before a barrier must stay alive with EXEC empty and reach the barrier.
+TEST(EmulatorGraphicsPackets, ExitEdgeBeforeBarrierKeepsTheWaveEmpty)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	// s_cbranch_execz END; s_barrier; s_mov_b64 exec, -1; buffer_store_dword v1, v0, s[0:3] idxen; END: s_endpgm
+	const uint32_t shader[] = {0xbf880004u, 0xbf8a0000u, 0xbefe04c1u, (0x38u << 26u) | (0x1Cu << 18u) | (1u << 13u),
+	                           (0x80u << 24u) | (1u << 8u), 0xbf810000u};
+
+	ShaderCode code;
+	code.SetType(ShaderType::Compute);
+	ShaderParse(shader, &code);
+	ASSERT_EQ(code.GetInstructions().Size(), 5u);
+
+	ShaderComputeInputInfo cs {};
+	cs.threads_num[0]                         = 64u;
+	cs.threads_num[1]                         = 1u;
+	cs.threads_num[2]                         = 1u;
+	cs.bind.storage_buffers.buffers_num       = 1;
+	cs.bind.storage_buffers.start_register[0] = 0;
+	cs.bind.storage_buffers.usages[0]         = ShaderStorageUsage::ReadWrite;
+	cs.bind.push_constant_size                = 16;
+	ShaderCalcBindingIndices(&cs.bind);
+
+	const auto source  = SpirvGenerateSource(code, nullptr, nullptr, &cs);
+	const auto barrier = source.FindIndex("OpControlBarrier");
+	ASSERT_NE(barrier, Core::STRING8_INVALID_INDEX);
+	const auto first_return = source.FindIndex("OpReturn");
+	EXPECT_TRUE(first_return == Core::STRING8_INVALID_INDEX || first_return > barrier);
+	EXPECT_NE(source.FindIndex("OpStore %wave_ended %uint_1"), Core::STRING8_INVALID_INDEX);
+	// The full EXEC restore at instruction 2 cannot revive the ended wave.
+	EXPECT_NE(source.FindIndex("%wave_ended_b_2 = OpINotEqual"), Core::STRING8_INVALID_INDEX);
+
+	ScopedShaderValidation validation;
+	Vector<uint32_t>       binary;
+	String8                error;
+	EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << error.c_str();
+}
+
+// On the console an ended wave runs nothing more. Kept alive for barriers, it must leave a loop with no
+// barrier at once: the scalar loop below would otherwise spin about 2^31 times. A loop with a barrier
+// keeps it, so the wave still meets every barrier its workgroup runs there.
+TEST(EmulatorGraphicsPackets, EndedWaveLeavesOnlyLoopsWithoutBarriers)
+{
+	if (!Config::IsInitialized())
+	{
+		Config::ConfigSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+	}
+	Config::SetNextGen(true);
+	Log::LogSubsystem::Instance()->Init(Core::SubsystemsList::Instance());
+
+	constexpr uint32_t kMovS4Zero  = 0xbe840380u; // s_mov_b32 s4, 0
+	constexpr uint32_t kAddS4One   = 0x80048104u; // s_add_u32 s4, s4, 1
+	constexpr uint32_t kCmpS4Neg   = 0xbf048004u; // s_cmp_lt_i32 s4, 0
+	constexpr uint32_t kBarrier    = 0xbf8a0000u;
+	constexpr uint32_t kEndpgm     = 0xbf810000u;
+	constexpr uint32_t kExeczTo18  = 0xbf880005u; // s_cbranch_execz 0x18
+	// 0: s_cbranch_execz END; 4: s_mov; 8: LOOP; ...; s_cbranch_scc0 LOOP; ...; 0x18: END: s_endpgm
+	const uint32_t barrier_after[]  = {kExeczTo18, kMovS4Zero, kAddS4One, kCmpS4Neg, 0xbf84fffdu, kBarrier, kEndpgm};
+	const uint32_t barrier_inside[] = {kExeczTo18, kMovS4Zero, kBarrier, kAddS4One, kCmpS4Neg, 0xbf84fffcu, kEndpgm};
+
+	ShaderComputeInputInfo cs {};
+	cs.threads_num[0] = 64u;
+	cs.threads_num[1] = 1u;
+	cs.threads_num[2] = 1u;
+	ShaderCalcBindingIndices(&cs.bind);
+
+	for (const bool inside: {false, true})
+	{
+		ShaderCode code;
+		code.SetType(ShaderType::Compute);
+		ShaderParse(inside ? barrier_inside : barrier_after, &code);
+		ASSERT_EQ(code.GetInstructions().Size(), 7u);
+
+		const auto source = SpirvGenerateSource(code, nullptr, nullptr, &cs);
+		ASSERT_NE(source.FindIndex("OpStore %wave_ended %uint_1"), Core::STRING8_INVALID_INDEX);
+		const bool leaves = source.FindIndex("_ended_b %loop_merge_") != Core::STRING8_INVALID_INDEX;
+		EXPECT_EQ(leaves, !inside);
+
+		ScopedShaderValidation validation;
+		Vector<uint32_t>       binary;
+		String8                error;
+		EXPECT_TRUE(ShaderToolchain::Run(source, &binary, &error)) << inside << ": " << error.c_str();
+	}
 }
 
 // Gen5 SMEM: s_buffer_load_dwordx8 s[32:39], s[8:11], 0; s_nop; s_endpgm
@@ -10094,6 +10917,34 @@ TEST(EmulatorGraphicsPackets, Gen5ScalarBitCountDecodesAndCountsSetAndClearBits)
 	EXPECT_FALSE(ShaderRecompileCS(code, &input).IsEmpty());
 }
 
+TEST(EmulatorGraphicsPackets, Gen5VectorShiftsB64DecodeAndLower)
+{
+	// v_lshlrev_b64 v[0:1], v2, v[4:5]; v_lshrrev_b64 v[6:7], v2, v[4:5]; v_ashrrev_i64 v[8:9], v2, v[4:5] (VOP3 767..769).
+	const uint32_t shader[] = {0xd6ff0000u, 0x00020902u, 0xd7000006u, 0x00020902u, 0xd7010008u, 0x00020902u, 0xbf810000u};
+	const auto     code     = ParseGen5DsPair(shader);
+
+	ASSERT_EQ(code.GetInstructions().Size(), 4u);
+	const ShaderInstructionType types[] = {ShaderInstructionType::VLshlrevB64, ShaderInstructionType::VLshrrevB64,
+	                                       ShaderInstructionType::VAshrrevI64};
+	const int destinations[] = {0, 6, 8};
+	for (uint32_t i = 0; i < 3u; ++i)
+	{
+		const auto& shift = code.GetInstructions().At(i);
+		EXPECT_EQ(shift.type, types[i]);
+		EXPECT_EQ(shift.format, ShaderInstructionFormat::Vdst2Vsrc0Vsrc1Pair);
+		EXPECT_EQ(shift.dst.register_id, destinations[i]);
+		EXPECT_EQ(shift.dst.size, 2);
+		EXPECT_EQ(shift.src[0].size, 1);
+		EXPECT_EQ(shift.src[1].register_id, 4);
+		EXPECT_EQ(shift.src[1].size, 2);
+	}
+	auto       input  = Gen5DsPairInput();
+	const auto source = SpirvGenerateSource(code, nullptr, nullptr, &input);
+	EXPECT_NE(source.FindIndex("OpShiftRightArithmetic %uint %tsh_hi_2 %tsh_t_2"), Core::STRING8_INVALID_INDEX);
+	EXPECT_NE(source.FindIndex("OpShiftRightLogical %uint %tsh_hi_1 %tsh_t_1"), Core::STRING8_INVALID_INDEX);
+	EXPECT_FALSE(ShaderRecompileCS(code, &input).IsEmpty());
+}
+
 TEST(EmulatorGraphicsPackets, Gen5DsOffsetsOutsideFixedSetDeclareOwningConstants)
 {
 	// The ds_* emitters resolve their byte offsets through GetConstantUint,
@@ -12132,7 +12983,7 @@ TEST(EmulatorGraphicsPackets, WritesAgcMultiDrawPackets)
 
 // The replay ahead of a processor runs only the packets this classification admits, so a packet with
 // any effect beyond its processor's registers must classify as Other.
-TEST(EmulatorGraphicsPackets, DrawFrontAdmitsOnlyRegisterAndIndexedDrawPackets)
+TEST(EmulatorGraphicsPackets, DrawFrontAdmitsOnlyRegisterAndDrawPackets)
 {
 	auto classify = [](std::vector<uint32_t> packet)
 	{ return DrawFrontClassifyPacket(packet.data(), static_cast<uint32_t>(packet.size())); };
@@ -12145,9 +12996,11 @@ TEST(EmulatorGraphicsPackets, DrawFrontAdmitsOnlyRegisterAndIndexedDrawPackets)
 	EXPECT_EQ(classify({KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_ZERO), 0x6875000du}), DrawFrontPacket::Registers);
 	EXPECT_EQ(classify({KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_ZERO), 0x12345678u}), DrawFrontPacket::Registers);
 
-	EXPECT_EQ(classify({KYTY_PM4(6, Pm4::IT_DRAW_INDEX_2, 0u), 3u, 0u, 0u, 3u, 0u}), DrawFrontPacket::IndexedDraw);
-	EXPECT_EQ(classify({KYTY_PM4(5, Pm4::IT_DRAW_INDEX_OFFSET_2, 0u), 3u, 0u, 3u, 0u}), DrawFrontPacket::IndexedDraw);
-	EXPECT_EQ(classify({KYTY_PM4(7, Pm4::IT_NOP, Pm4::R_DRAW_INDEX), 3u, 0u, 0u, 0u, 0u, 0u}), DrawFrontPacket::IndexedDraw);
+	EXPECT_EQ(classify({KYTY_PM4(6, Pm4::IT_DRAW_INDEX_2, 0u), 3u, 0u, 0u, 3u, 0u}), DrawFrontPacket::Draw);
+	EXPECT_EQ(classify({KYTY_PM4(5, Pm4::IT_DRAW_INDEX_OFFSET_2, 0u), 3u, 0u, 3u, 0u}), DrawFrontPacket::Draw);
+	EXPECT_EQ(classify({KYTY_PM4(7, Pm4::IT_NOP, Pm4::R_DRAW_INDEX), 3u, 0u, 0u, 0u, 0u, 0u}), DrawFrontPacket::Draw);
+	EXPECT_EQ(classify({KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0u), 3u, 2u}), DrawFrontPacket::Draw);
+	EXPECT_EQ(classify({KYTY_PM4(6, Pm4::IT_NOP, Pm4::R_DRAW_INDEX_AUTO), 3u, 0u, 0u, 0u, 0u}), DrawFrontPacket::Draw);
 
 	// A flip marker, an event, an indirect buffer and a packet longer than its run are not register state.
 	EXPECT_EQ(classify({KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_ZERO), 0x68750777u}), DrawFrontPacket::Other);

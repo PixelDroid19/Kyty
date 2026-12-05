@@ -147,6 +147,7 @@ static String8 operand_to_str(ShaderOperand op)
 		case ShaderOperandType::Vgpr: ret = String8::FromPrintf("v%d", op.register_id); break;
 		case ShaderOperandType::Sgpr: ret = String8::FromPrintf("s%d", op.register_id); break;
 		case ShaderOperandType::Null: ret = "null"; break;
+		case ShaderOperandType::MemoryAperture: ret = op.register_id == 235 ? "src_shared_base" : "src_private_base"; break;
 		default: break;
 	}
 
@@ -188,6 +189,7 @@ static String8 operand_array_to_str(ShaderOperand op, int n)
 		case ShaderOperandType::Scc: ret = "scc"; break;
 		case ShaderOperandType::M0: ret = "m0"; break;
 		case ShaderOperandType::Null: ret = "null"; break;
+		case ShaderOperandType::MemoryAperture: ret = op.register_id == 235 ? "src_shared_base" : "src_private_base"; break;
 		case ShaderOperandType::Sgpr: ret = String8::FromPrintf("s[%d:%d]", op.register_id, op.register_id + n - 1); break;
 		case ShaderOperandType::Vgpr: ret = String8::FromPrintf("v[%d:%d]", op.register_id, op.register_id + n - 1); break;
 		case ShaderOperandType::LiteralConstant:
@@ -297,6 +299,8 @@ static String8 dbg_fmt_to_str(const ShaderInstruction& inst)
 		case ShaderInstructionFormat::Pos1OffOffVsrc0Off: return "Pos1OffOffVsrc0Off"; break;
 		case ShaderInstructionFormat::Pos1Vsrc0OffOffOff: return "Pos1Vsrc0OffOffOff"; break;
 		case ShaderInstructionFormat::Pos1Vsrc0OffOffOffDone: return "Pos1Vsrc0OffOffOffDone"; break;
+		case ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3: return "Pos1Vsrc0Vsrc1Vsrc2Vsrc3"; break;
+		case ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done: return "Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done"; break;
 		case ShaderInstructionFormat::PrimVsrc0OffOffOffDone: return "PrimVsrc0OffOffOffDone"; break;
 		case ShaderInstructionFormat::Saddr: return "Saddr"; break;
 		case ShaderInstructionFormat::SdstSbaseSoffset: return "SdstSbaseSoffset"; break;
@@ -324,6 +328,8 @@ static String8 dbg_fmt_to_str(const ShaderInstruction& inst)
 		case ShaderInstructionFormat::Vdata4VaddrSvSoffsIdxenFloat4: return "Vdata4VaddrSvSoffsIdxenFloat4"; break;
 		case ShaderInstructionFormat::VdataVaddr2Off: return "VdataVaddr2Off"; break;
 		case ShaderInstructionFormat::VdataVaddrSaddr2: return "VdataVaddrSaddr2"; break;
+		case ShaderInstructionFormat::VdataVaddrOff: return "VdataVaddrOff"; break;
+		case ShaderInstructionFormat::Vaddr2VdataOff: return "Vaddr2VdataOff"; break;
 		case ShaderInstructionFormat::Vdata4Vaddr2SvSoffsOffenIdxenFloat4: return "Vdata4Vaddr2SvSoffsOffenIdxenFloat4"; break;
 		case ShaderInstructionFormat::Vdata1Vaddr3StSsDmask1: return "Vdata1Vaddr3StSsDmask1"; break;
 		case ShaderInstructionFormat::Vdata1Vaddr3StSsDmask2: return "Vdata1Vaddr3StSsDmask2"; break;
@@ -349,6 +355,7 @@ static String8 dbg_fmt_to_str(const ShaderInstruction& inst)
 		case ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2: return "VdstVsrc0Vsrc1Vsrc2"; break;
 		case ShaderInstructionFormat::VdstVsrcAttrChan: return "VdstVsrcAttrChan"; break;
 		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1: return "VdstSdst2Vsrc0Vsrc1"; break;
+		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Vsrc2: return "VdstSdst2Vsrc0Vsrc1Vsrc2"; break;
 		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2: return "VdstSdst2Vsrc0Vsrc1Ssrc2A2"; break;
 		case ShaderInstructionFormat::VdstGds: return "VdstGds"; break;
 		case ShaderInstructionFormat::VaddrVdataOffsetGds: return "VaddrVdataOffsetGds"; break;
@@ -445,11 +452,17 @@ static String8 dbg_fmt_print(const ShaderInstruction& inst)
 			case ShaderInstructionFormat::DA4: s = operand_array_to_str(inst.dst, 4); break;
 			case ShaderInstructionFormat::DA8: s = operand_array_to_str(inst.dst, 8); break;
 			case ShaderInstructionFormat::DA16: s = operand_array_to_str(inst.dst, 16); break;
-			case ShaderInstructionFormat::D2A2: s = operand_array_to_str(inst.dst2, 2); break;
+			case ShaderInstructionFormat::D2A2:
+				s = inst.dst2.type == ShaderOperandType::VccHi && inst.dst2.size == 1 ? operand_to_str(inst.dst2)
+				                                                                    : operand_array_to_str(inst.dst2, 2);
+				break;
 			case ShaderInstructionFormat::D2A3: s = operand_array_to_str(inst.dst2, 3); break;
 			case ShaderInstructionFormat::D2A4: s = operand_array_to_str(inst.dst2, 4); break;
 			case ShaderInstructionFormat::S0A2:
-				s = inst.mimg_address_num > 0 ? operand_to_str(inst.src[0]) : operand_array_to_str(inst.src[0], 2);
+				// NSA lists its addresses separately; image atomics can take 1, 2 or 3 address VGPRs.
+				s = inst.mimg_address_num > 0 || (ShaderIsImageAtomic(inst.type) && inst.src[0].size == 1)
+				        ? operand_to_str(inst.src[0])
+				        : operand_array_to_str(inst.src[0], ShaderIsImageAtomic(inst.type) ? inst.src[0].size : 2);
 				break;
 			case ShaderInstructionFormat::S0A3: s = operand_array_to_str(inst.src[0], 3); break;
 			case ShaderInstructionFormat::S0A4: s = operand_array_to_str(inst.src[0], 4); break;

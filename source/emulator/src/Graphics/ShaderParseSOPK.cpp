@@ -4,6 +4,18 @@
 
 namespace Kyty::Libs::Graphics {
 
+namespace {
+
+// S_SETREG_B32 SIMM16 is {size-1[15:11], offset[10:6], hwRegId[5:0]} (RDNA2 ISA, SOPK opcode 19);
+// hardware registers 20 and 21 are FLAT_SCRATCH_LO and FLAT_SCRATCH_HI.
+bool setreg_targets_flat_scratch(int16_t simm)
+{
+	const uint32_t id = static_cast<uint16_t>(simm) & 0x3fu;
+	return id == 20u || id == 21u;
+}
+
+} // namespace
+
 KYTY_SHADER_PARSER(shader_parse_sopk)
 {
 	EXIT_IF(dst == nullptr);
@@ -93,6 +105,19 @@ KYTY_SHADER_PARSER(shader_parse_sopk)
 			KYTY_NI("s_getreg_b32");
 			break;
 		case 0x13:
+			if (next_gen && setreg_targets_flat_scratch(imm))
+			{
+				// FLAT_SCRATCH only bases scratch and private-aperture accesses, which the
+				// recompiler keeps in per-lane private storage, so the write has no effect
+				// there. The SIMM16 SGPR field is the source, so nothing is defined.
+				inst.type              = ShaderInstructionType::SInstPrefetch;
+				inst.dst               = {};
+				inst.format            = ShaderInstructionFormat::Imm;
+				inst.src[0].type       = ShaderOperandType::LiteralConstant;
+				inst.src[0].constant.u = 0;
+				inst.src_num           = 1;
+				break;
+			}
 			if (next_gen)
 			{
 				// Hardware-register access (MODE, STATUS, HW_ID, ...) is not modeled, and

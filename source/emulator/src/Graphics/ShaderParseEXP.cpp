@@ -41,11 +41,11 @@ KYTY_SHADER_PARSER(shader_parse_exp)
 	// color MRT forms other than the kill path.
 	if (target <= 0x07u)
 	{
-		if (done != 0 && compr != 0 && en == 0x0u)
+		if (done != 0 && en == 0x0u)
 		{
-			// Null export (no channels). Any MRT target may terminate a discard
-			// block when preceded by exec=0; outside that pattern MRT1-7 are
-			// no-ops that close the export sequence.
+			// Null export (no channels, so COMPR selects nothing). Any MRT target
+			// may terminate a discard block when preceded by exec=0; outside that
+			// pattern MRT1-7 are no-ops that close the export sequence.
 			static const ShaderInstructionFormat::Format k_null[] = {
 			    ShaderInstructionFormat::Mrt0OffOffComprVmDone,
 			    ShaderInstructionFormat::Mrt1OffOffComprVmDone,
@@ -115,8 +115,9 @@ KYTY_SHADER_PARSER(shader_parse_exp)
 	{
 		// RDNA2 Table 56: target 8 is pixel Z. Only the full-precision depth-only
 		// form is accepted, as the last export or ahead of the color exports;
-		// stencil, sample-mask and alpha channels remain strict.
-		if (compr == 0 && vm != 0 && en == 0x1u)
+		// stencil, sample-mask and alpha channels remain strict. VM may be sent
+		// several times and the last one counts, so only the final export must carry it.
+		if (compr == 0 && (vm != 0 || done == 0) && en == 0x1u)
 		{
 			inst.format  = done != 0 ? ShaderInstructionFormat::PixelZVsrc0VmDone : ShaderInstructionFormat::PixelZVsrc0Vm;
 			inst.src_num = 1;
@@ -161,6 +162,14 @@ KYTY_SHADER_PARSER(shader_parse_exp)
 		{
 			inst.format  = ShaderInstructionFormat::Pos1Vsrc0OffOffOff;
 			inst.src_num = 1;
+		} else if (compr == 0 && vm == 0 && done != 0 && en == 0xfu)
+		{
+			inst.format  = ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done;
+			inst.src_num = 4;
+		} else if (compr == 0 && vm == 0 && done == 0 && en == 0xfu)
+		{
+			inst.format  = ShaderInstructionFormat::Pos1Vsrc0Vsrc1Vsrc2Vsrc3;
+			inst.src_num = 4;
 		}
 	} else if (target == 0x14u)
 	{

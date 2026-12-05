@@ -882,6 +882,7 @@ uint32_t SignExtend(uint32_t value, uint32_t bits)
 	Initialize();
 	const Program  xor3(Emit(Parse(Ternary(0x178u), stage), 0u, false, false, true).c_str());
 	const Program  alignbit(Emit(Parse(Ternary(0x14eu), stage), 0u, false, false, true).c_str());
+	const Program  alignbyte(Emit(Parse(Ternary(0x14fu), stage), 0u, false, false, true).c_str());
 	const Program  perm(Emit(Parse(Ternary(0x344u), stage), 0u, false, false, true).c_str());
 	const Program  mad_i24(Emit(Parse(Ternary(0x142u), stage), 0u, false, false, true).c_str());
 	const Program  mad_u16(Emit(Parse(Ternary(0x373u), stage), 0u, false, false, true).c_str());
@@ -911,6 +912,7 @@ uint32_t SignExtend(uint32_t value, uint32_t bits)
 			{
 				const uint64_t pair = (uint64_t {a} << 32u) | b;
 				Equal(Evaluate(alignbit, a, b, shift), static_cast<uint32_t>(pair >> (shift & 31u)), "v_alignbit_b32");
+				Equal(Evaluate(alignbyte, a, b, shift), static_cast<uint32_t>(pair >> (8u * (shift & 3u))), "v_alignbyte_b32");
 			}
 			for (uint32_t select = 0; select < 256u; select++)
 			{
@@ -1190,6 +1192,11 @@ uint32_t SignExtend(uint32_t value, uint32_t bits)
 	Equal(vopc(0xB8u, 0xfff0000000000000ull, 2u, "%exec_lo"), 1u, "v_cmpx_class_f64 -inf");
 	Equal(vopc(0xB8u, 0xfff0000000000000ull, 9u, "%exec_lo"), 0u, "v_cmpx_class_f64 -inf is not +inf");
 	Equal(vop3(0xB8u, 0x7ff8000000000000ull, 1u, "%exec_lo", 0u, 0u), 1u, "VOP3 v_cmpx_class_f64 quiet NaN");
+	// SDWA SDST may name VCC_HI alone (SD=1, SDST=107): the wave32 mask lands there and VCC_LO is untouched.
+	// v_cmp_class_f32_sdwa vcc_hi, -|v0|, v2 with DWORD selects; -|+inf| is -inf (bit 2).
+	const std::vector<uint32_t> sdwa_vcc_hi = {(0x3eu << 25u) | (0x88u << 17u) | (2u << 9u) | 249u, 0x0636eb00u};
+	Equal(run(sdwa_vcc_hi, 0x7f800000u, 1u << 2u, "%vcc_hi") & 1u, 1u, "SDWA v_cmp_class_f32 writes its mask to VCC_HI alone");
+	Equal(run(sdwa_vcc_hi, 0x7f800000u, 1u << 2u, "%vcc_lo"), kSentinel, "SDWA v_cmp_class_f32 to VCC_HI leaves VCC_LO alone");
 	// F64 constants: an inline float is the double, an inline integer extends, a literal is the high word.
 	const auto constant = [&](std::vector<uint32_t> words, uint32_t bit) { return run(std::move(words), 0u, 1u << bit, "%vcc_lo") & 1u; };
 	Equal(constant({(0x3eu << 25u) | (0xA8u << 17u) | (2u << 9u) | 242u}, 8u), 1u, "v_cmp_class_f64 of the inline 1.0 is +normal");
@@ -1799,7 +1806,9 @@ void IsNan(uint32_t actual, const char* label)
 		Equal(Evaluate(halve, kOne, kOne), kHalf, "div:2 halves");
 		Equal(Evaluate(halve, 0x01000000u, kOne), 0x00800000u, "div:2 reaches the smallest normal");
 		Equal(Evaluate(halve, 0x00800000u, kOne), 0u, "div:2 of the smallest normal flushes to +0");
-		Equal(Evaluate(halve, 0x80800000u, kOne), 0u, "div:2 underflow of a negative result flushes to +0");
+		Equal(Evaluate(halve, 0x80800000u, kOne), kNegZero, "div:2 underflow of a negative result keeps its sign");
+		Equal(Evaluate(halve, 0x80ffffffu, kOne), kNegZero, "div:2 underflow of the largest such result keeps its sign");
+		Equal(Evaluate(halve, 0x80400000u, kOne), 0u, "div:2 flushes a negative denormal result to +0");
 		Equal(Evaluate(FloatModeProgram(mul2, 0xc0u, true, true), kOneAndHalf, kOne), kOneAndHalf, "IEEE mode ignores OMOD");
 		Equal(Evaluate(FloatModeProgram(mul2, 0xf0u, false, true), kOneAndHalf, kOne), kOneAndHalf,
 		      "enabled f32 output denormals ignore OMOD");

@@ -1,4 +1,6 @@
 #include "ShaderSpirvInternal.h"
+#include "ShaderDeadVgprMask.h"
+#include "ShaderSpirvScJoin.h"
 #include "Emulator/Graphics/ShaderVertexExecFlow.h"
 
 #include "Emulator/Graphics/ShaderComputeWaveAnalysis.h"
@@ -29,7 +31,7 @@ bool NativeComputeWaveInputIsValid(const ShaderComputeInputInfo* input)
 	{
 		return false;
 	}
-	if (split ? (layout.guest_wave_size != kGuestWaveSize && (layout.guest_wave_size != kNativeSubgroupSize || layout.native_subgroup_size != 16u)) || (layout.native_subgroup_size != 8u && layout.native_subgroup_size != 16u && layout.native_subgroup_size != 32u) ||
+	if (split ? (layout.guest_wave_size != kGuestWaveSize && (layout.guest_wave_size != kNativeSubgroupSize || (layout.native_subgroup_size != 8u && layout.native_subgroup_size != 16u))) || (layout.native_subgroup_size != 8u && layout.native_subgroup_size != 16u && layout.native_subgroup_size != 32u) ||
 	                layout.waves == 0u
 	          : layout.strategy != ShaderComputeWaveStrategy::Native || layout.guest_wave_size != kNativeSubgroupSize ||
 	                (layout.native_subgroup_size != 0u && layout.native_subgroup_size != kNativeSubgroupSize) || layout.waves != 0u)
@@ -99,6 +101,12 @@ bool Spirv::UsesNativeComputeWave() const
 	       (m_code.GetType() == ShaderType::Compute && m_cs_input_info != nullptr && m_cs_input_info->native_wave_sensitive &&
 	        m_cs_input_info->wave_layout.strategy == ShaderComputeWaveStrategy::Native &&
 	        m_cs_input_info->wave_layout.guest_wave_size == kNativeSubgroupSize);
+}
+
+bool Spirv::UsesLanePrivateMasks() const
+{
+	return m_code.GetType() == ShaderType::Compute && m_cs_input_info != nullptr && m_cs_input_info->lane_private_masks &&
+	       !UsesNativeComputeWave() && !UsesGeometryCompute();
 }
 
 bool Spirv::NativeComputeWaveLayoutIsValid() const
@@ -181,6 +189,71 @@ const ShaderFragmentMaskFlow& Spirv::FragmentMaskFlow() const
 	return m_fragment_mask_flow;
 }
 
+bool Spirv::ExitEdgeKeepsWaveAtBarriers(const ShaderInstruction& inst) const
+{
+	// Split-wave parts also meet at workgroup barriers wherever they exchange lanes.
+	return m_code.GetType() == ShaderType::Compute && m_cs_input_info != nullptr && ScJoinIsProgramExitEdge(m_code, inst) &&
+	       (UsesSplitComputeWave() || ScJoinExitPrecedesBarrier(m_code, inst));
+}
+
+bool Spirv::KeepsEndedWavesAtBarriers() const
+{
+	if (m_keeps_ended_waves < 0)
+	{
+		m_keeps_ended_waves = 0;
+		for (const auto& inst: m_code.GetInstructions())
+		{
+			if (ExitEdgeKeepsWaveAtBarriers(inst))
+			{
+				m_keeps_ended_waves = 1;
+				break;
+			}
+		}
+	}
+	return m_keeps_ended_waves != 0;
+}
+
+bool Spirv::EndedWaveLeavesLoop(uint32_t latch_pc) const
+{
+	// On the console an ended wave runs nothing more. Here it runs on with EXEC empty only to meet barriers,
+	// and a loop whose exit waits on values its masked vector work no longer produces would never end.
+	if (!KeepsEndedWavesAtBarriers())
+	{
+		return false;
+	}
+	uint32_t header_pc = latch_pc + 1;
+	for (const auto& inst: m_code.GetInstructions())
+	{
+		if (inst.pc == latch_pc)
+		{
+			header_pc = ShaderLabel(inst).GetDst();
+		}
+	}
+	EXIT_IF(header_pc > latch_pc);
+	for (const auto& inst: m_code.GetInstructions())
+	{
+		if (inst.pc >= header_pc && inst.pc <= latch_pc && inst.type == ShaderInstructionType::SBarrier)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+String8 Spirv::LoopHeaderBranch(const String8& merge, const String8& cont, const String8& body, uint32_t latch_pc) const
+{
+	String8 ended;
+	String8 branch = String8::FromPrintf("OpBranch %%%s\n", body.c_str());
+	if (EndedWaveLeavesLoop(latch_pc))
+	{
+		ended  = String8("%<body>_ended = OpLoad %uint %wave_ended\n%<body>_ended_b = OpINotEqual %bool %<body>_ended %uint_0\n")
+		            .ReplaceStr("<body>", body);
+		branch = String8::FromPrintf("OpBranchConditional %%%s_ended_b %%%s %%%s\n", body.c_str(), merge.c_str(), body.c_str());
+	}
+	return ended + String8::FromPrintf("OpLoopMerge %%%s %%%s None\n", merge.c_str(), cont.c_str()) + branch +
+	       String8::FromPrintf("%%%s = OpLabel\n", body.c_str());
+}
+
 bool Spirv::ExecFullAfter(uint32_t index) const
 {
 	if (HasFusedVertexLanes())
@@ -200,6 +273,59 @@ bool Spirv::ExecFullAfter(uint32_t index) const
 	}
 	const auto& flow = FragmentMaskFlow();
 	return flow.lane_local && index + 1u < flow.exec_full.size() && flow.exec_full[index + 1u];
+}
+
+bool Spirv::HasWholeComputeWavesAtEntry() const
+{
+	return UsesNativeComputeWave() && !UsesGeometryCompute() && m_cs_input_info != nullptr &&
+	       !(m_bind != nullptr && m_bind->thread_limits_used) &&
+	       (m_cs_input_info->wave_layout.guest_local[0] * m_cs_input_info->wave_layout.guest_local[1] *
+	        m_cs_input_info->wave_layout.guest_local[2]) %
+	               m_cs_input_info->wave_layout.guest_wave_size ==
+	           0u;
+}
+
+bool Spirv::SkipDestinationExecGuard(uint32_t index) const
+{
+	if (UsesFragmentCompute()) { return false; }
+	if (!m_dead_vgpr_guards_ready)
+	{
+		m_dead_vgpr_guards_ready = true;
+		std::vector<bool> exec_full;
+		std::vector<bool> quad_mask_gather;
+		bool              entry_exec_full = false;
+		if (HasFusedVertexLanes())
+		{
+			if (!m_vertex_exec_full_ready)
+			{
+				m_vertex_exec_full_ready = true;
+				m_vertex_exec_full       = ShaderAnalyzeVertexExecFull(m_code, NativeWave32());
+			}
+			exec_full = m_vertex_exec_full;
+		} else if (HasWholeComputeWavesAtEntry() ||
+		           (m_code.GetType() == ShaderType::Compute && !UsesNativeComputeWave() && !UsesGeometryCompute() &&
+		            !(m_bind != nullptr && m_bind->thread_limits_used)))
+		{
+			entry_exec_full = true;
+		} else if (m_code.GetType() == ShaderType::Pixel && !UsesFragmentCompute() &&
+		           !(m_bind != nullptr && m_bind->thread_limits_used))
+		{
+			entry_exec_full = true;
+			if (m_ps_input_info != nullptr && m_ps_input_info->native_wave.refusal_reason == nullptr &&
+			    FragmentMaskFlow().lane_local)
+			{
+				exec_full = FragmentMaskFlow().exec_full;
+			}
+			if (m_ps_input_info != nullptr && m_ps_input_info->native_wave.refusal_reason == nullptr && GathersMasksInQuad())
+			{
+				quad_mask_gather.resize(m_code.GetInstructions().Size());
+				for (uint32_t i = 0; i < quad_mask_gather.size(); ++i) { quad_mask_gather[i] = IsLaneMaskGather(i); }
+			}
+		}
+		m_dead_vgpr_guards =
+		    ShaderAnalyzeDeadVgprDstGuards(m_code, exec_full, entry_exec_full, UsesLanePrivateMasks(), quad_mask_gather);
+	}
+	return index < m_dead_vgpr_guards.size() && m_dead_vgpr_guards[index];
 }
 
 const ShaderLaneReductions& Spirv::LaneReductions() const

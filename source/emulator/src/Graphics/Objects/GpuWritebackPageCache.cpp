@@ -37,14 +37,29 @@ static void VisitChangedRuns(const std::vector<uint8_t>& changed, uint64_t page_
 void GpuWritebackPageCache::Reset(const void* source, uint64_t size)
 {
 	EXIT_IF(source == nullptr || size == 0u || m_page_size == 0u);
-	const auto* bytes = static_cast<const uint8_t*>(source);
-	m_snapshot.assign(bytes, bytes + size);
+	m_size    = size;
 	m_uniform = false;
+	if (size <= kMaxSnapshotBytes)
+	{
+		const auto* bytes = static_cast<const uint8_t*>(source);
+		m_snapshot.assign(bytes, bytes + size);
+		m_has_snapshot = true;
+	} else
+	{
+		m_snapshot.clear();
+		m_snapshot.shrink_to_fit();
+		m_has_snapshot = false;
+	}
 }
 
 void GpuWritebackPageCache::Refresh(const void* source, const GpuByteRun& run)
 {
-	EXIT_IF(source == nullptr || run.bytes == 0u || run.offset > m_snapshot.size() || run.bytes > m_snapshot.size() - run.offset);
+	EXIT_IF(source == nullptr || run.bytes == 0u || run.offset > m_size || run.bytes > m_size - run.offset);
+	if (!m_has_snapshot)
+	{
+		m_uniform = false;
+		return;
+	}
 	Materialize();
 	std::memcpy(m_snapshot.data() + run.offset, static_cast<const uint8_t*>(source) + run.offset, static_cast<size_t>(run.bytes));
 }
@@ -52,7 +67,7 @@ void GpuWritebackPageCache::Refresh(const void* source, const GpuByteRun& run)
 std::vector<uint8_t> GpuWritebackPageCache::TakeChangedPages(const uint8_t* source)
 {
 	EXIT_IF(m_written_pages == nullptr);
-	const uint64_t       size  = m_snapshot.size();
+	const uint64_t       size  = m_size;
 	const uint64_t       pages = (size + m_page_size - 1u) / m_page_size;
 	std::vector<uint8_t> changed(static_cast<size_t>(pages));
 	for (uint64_t page = 0; page < pages; page++)
@@ -62,6 +77,11 @@ std::vector<uint8_t> GpuWritebackPageCache::TakeChangedPages(const uint8_t* sour
 			continue;
 		}
 		m_written_pages[page] = 0u;
+		if (!m_has_snapshot)
+		{
+			changed[page] = 1u;
+			continue;
+		}
 		const uint64_t offset = page * m_page_size;
 		const uint64_t bytes  = std::min(m_page_size, size - offset);
 		changed[page]         = std::memcmp(m_snapshot.data() + offset, source + offset, static_cast<size_t>(bytes)) != 0 ? 1u : 0u;
@@ -71,8 +91,9 @@ std::vector<uint8_t> GpuWritebackPageCache::TakeChangedPages(const uint8_t* sour
 
 void GpuWritebackPageCache::Materialize()
 {
-	if (!m_uniform)
+	if (!m_uniform || !m_has_snapshot)
 	{
+		m_uniform = false;
 		return;
 	}
 	for (uint64_t offset = 0; offset + kUniformRecordBytes <= m_snapshot.size(); offset += kUniformRecordBytes)
@@ -87,9 +108,22 @@ bool GpuWritebackPageCache::AdoptUniform(const UniformWords& words, uint64_t siz
 	EXIT_IF(size == 0u || size % kUniformRecordBytes != 0u || m_written_pages == nullptr);
 	std::fill_n(m_written_pages, (size + m_page_size - 1u) / m_page_size, 0u);
 	bool changed = true;
-	if (m_snapshot.size() != size)
+	if (size > kMaxSnapshotBytes)
+	{
+		changed = m_size != size || !m_uniform || m_uniform_words != words;
+		m_snapshot.clear();
+		m_snapshot.shrink_to_fit();
+		m_size          = size;
+		m_has_snapshot  = false;
+		m_uniform_words = words;
+		m_uniform       = true;
+		return changed;
+	}
+	if (!m_has_snapshot || m_snapshot.size() != size)
 	{
 		m_snapshot.resize(size);
+		m_size         = size;
+		m_has_snapshot = true;
 	} else if (m_uniform)
 	{
 		changed = m_uniform_words != words;
@@ -110,7 +144,7 @@ GpuWritebackResult GpuWritebackPageCache::AdoptChangedPages(uint64_t guest_va, c
                                                            NotifyWriteFunc notify_write, void* notify_opaque)
 {
 	EXIT_IF(gpu_src == nullptr || size == 0u || notify_write == nullptr);
-	EXIT_IF(m_snapshot.size() != size || m_page_size == 0u);
+	EXIT_IF(m_size != size || m_page_size == 0u);
 	Materialize();
 
 	const auto*        gpu     = static_cast<const uint8_t*>(gpu_src);
@@ -120,7 +154,10 @@ GpuWritebackResult GpuWritebackPageCache::AdoptChangedPages(uint64_t guest_va, c
 	                 [&](uint64_t offset, uint64_t bytes, uint64_t pages)
 	                 {
 		                 notify_write(notify_opaque, guest_va + offset, bytes);
-		                 std::memcpy(m_snapshot.data() + offset, gpu + offset, static_cast<size_t>(bytes));
+		                 if (m_has_snapshot)
+		                 {
+			                 std::memcpy(m_snapshot.data() + offset, gpu + offset, static_cast<size_t>(bytes));
+		                 }
 		                 result.changed_pages += pages;
 	                 });
 	result.content_changed = result.changed_pages != 0u;
@@ -132,7 +169,7 @@ GpuWritebackResult GpuWritebackPageCache::CopyChangedPages(void* guest_dst, cons
                                                           NotifyWriteFunc notify_write, void* notify_opaque)
 {
 	EXIT_IF(guest_dst == nullptr || gpu_src == nullptr || size == 0u || notify_write == nullptr);
-	EXIT_IF(m_snapshot.size() != size || m_page_size == 0u);
+	EXIT_IF(m_size != size || m_page_size == 0u);
 	Materialize();
 
 	auto*       guest    = static_cast<uint8_t*>(guest_dst);
@@ -150,7 +187,10 @@ GpuWritebackResult GpuWritebackPageCache::CopyChangedPages(void* guest_dst, cons
 		                 {
 			                 MemcpySkipAbsoluteRanges(guest + offset, gpu + offset, bytes, hole_begin, hole_end, hole_count);
 		                 }
-		                 std::memcpy(m_snapshot.data() + offset, gpu + offset, static_cast<size_t>(bytes));
+		                 if (m_has_snapshot)
+		                 {
+			                 std::memcpy(m_snapshot.data() + offset, gpu + offset, static_cast<size_t>(bytes));
+		                 }
 		                 result.changed_pages += pages;
 		                 result.copied_bytes += bytes;
 	                 });

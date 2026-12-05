@@ -27,9 +27,11 @@ enum class ShaderParseBoundary
 {
 	CompleteProgram,
 	RegisteredFront,
+	Subroutine,
 };
 // Copied source has no guest address to query. RegisteredFront is valid only
 // after the caller binds a continuation under the shader-generation lease.
+// Subroutine ends at the first return no static branch passes (a call target).
 // Instruction decoding and all ordinary terminator checks are shared.
 [[nodiscard]] bool ShaderTryParseBounded(const uint32_t* src, uint32_t code_size_bytes, ShaderCode* dst,
                                          ShaderParseBoundary boundary);

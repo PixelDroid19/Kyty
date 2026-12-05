@@ -129,7 +129,7 @@ uint32_t FragmentTransportLaneWords(const ShaderCode& code, const ShaderPixelInp
 }
 
 bool FragmentTransportBuildShadeModule(const ShaderCode& code, const ShaderPixelInputInfo& pixel, uint32_t user_sgpr_count,
-                                       uint32_t lds_dwords, Vector<uint32_t>* binary, String8* error)
+                                       uint32_t lds_dwords, uint32_t part_lanes, Vector<uint32_t>* binary, String8* error)
 {
 	EXIT_IF(binary == nullptr || error == nullptr);
 	binary->Clear();
@@ -153,12 +153,12 @@ bool FragmentTransportBuildShadeModule(const ShaderCode& code, const ShaderPixel
 	compute.wave_layout.physical_local[1]    = 1u;
 	compute.wave_layout.physical_local[2]    = 1u;
 	compute.wave_layout.guest_wave_size      = 64u;
-	compute.wave_layout.native_subgroup_size = 32u;
+	compute.wave_layout.native_subgroup_size = part_lanes;
 	compute.wave_layout.banks                = 1u;
 	compute.wave_layout.waves                = 1u;
 	compute.wave_layout.lds_dwords           = lds_dwords;
 	compute.native_wave_sensitive            = true;
-	compute.required_subgroup_size           = 32u;
+	compute.required_subgroup_size           = part_lanes;
 	compute.threads_num[0]                   = 64u;
 	compute.threads_num[1]                   = 1u;
 	compute.threads_num[2]                   = 1u;
@@ -180,7 +180,7 @@ bool FragmentTransportBuildShadeModule(const ShaderCode& code, const ShaderPixel
 }
 
 bool FragmentTransportCreateShadePipeline(VkDevice device, VkPipelineCache pipeline_cache, const ShaderBindResources& ps_bind,
-                                          const Vector<uint32_t>& binary, bool require_subgroup_size,
+                                          const Vector<uint32_t>& binary, uint32_t part_lanes,
                                           VkDescriptorSetLayout transport_layout, VkPipelineLayout* layout, VkPipeline* pipeline,
                                           String8* error)
 {
@@ -223,10 +223,18 @@ bool FragmentTransportCreateShadePipeline(VkDevice device, VkPipelineCache pipel
 		return false;
 	}
 
-	VkDescriptorSetLayout sets[3] = {empty_layout, empty_layout, transport_layout};
+	VkDescriptorSetLayout sets[4]  = {empty_layout, empty_layout, transport_layout, VK_NULL_HANDLE};
+	uint32_t              set_count = 3;
 	if (has_ps_set)
 	{
 		sets[ps_slot] = ps_layout;
+	}
+	// A pixel shader reads its bindless heap at set 3, as the graphics layout places it.
+	if (ps_bind.bindless_heap.used)
+	{
+		EXIT_IF(ps_bind.bindless_heap.descriptor_set_slot != 3u);
+		sets[3]   = g_render_ctx->GetBindlessHeapCache()->GetDescriptorSetLayout();
+		set_count = 4;
 	}
 
 	VkPushConstantRange push_constant {};
@@ -241,7 +249,7 @@ bool FragmentTransportCreateShadePipeline(VkDevice device, VkPipelineCache pipel
 
 	VkPipelineLayoutCreateInfo layout_info {};
 	layout_info.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	layout_info.setLayoutCount         = 3;
+	layout_info.setLayoutCount         = set_count;
 	layout_info.pSetLayouts            = sets;
 	layout_info.pushConstantRangeCount = push_constant_count;
 	layout_info.pPushConstantRanges    = push_constant_count != 0 ? &push_constant : nullptr;
@@ -262,12 +270,12 @@ bool FragmentTransportCreateShadePipeline(VkDevice device, VkPipelineCache pipel
 	{
 		VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT required {};
 		required.sType                = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
-		required.requiredSubgroupSize = 32;
+		required.requiredSubgroupSize = part_lanes;
 
 		VkPipelineShaderStageCreateInfo stage {};
 		stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-		stage.pNext  = require_subgroup_size ? &required : nullptr;
-		stage.flags  = require_subgroup_size ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0;
+		stage.pNext  = &required;
+		stage.flags  = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
 		stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
 		stage.module = module;
 		stage.pName  = "main";
@@ -377,7 +385,8 @@ FragmentTransportRequirement FragmentTransportRequire(const ShaderCode& code, co
 	                             user_sgpr_count);
 	facts += Capacities(lane_words, 0u, limits);
 	facts += Assembled("capture", FragmentTransport::GenerateCaptureSource(code, resolved, info));
-	facts += Assembled("resolve", FragmentTransport::GenerateResolveSource(kTransportDescriptorSet, ColorWriteMask(state)));
+	facts += Assembled("resolve", FragmentTransport::GenerateResolveSource(kTransportDescriptorSet, pixel.bind.push_constant_offset, ColorWriteMask(state),
+	                                                                         ShaderHasPixelDepthExport(code)));
 	requirement.facts = facts;
 	return requirement;
 }

@@ -5,6 +5,7 @@
 #include "Kyty/Core/Threads.h"
 
 #include "Emulator/Common.h"
+#include "Emulator/Graphics/GpuSubmissionTracker.h"
 #include "Emulator/Graphics/Objects/GpuWritebackPageCache.h"
 #include "Emulator/Graphics/Objects/Label.h"
 #include "Emulator/Graphics/SampleLocations.h"
@@ -221,6 +222,8 @@ struct GraphicContext
 	// VK_EXT_image_view_min_lod clamps sampled LOD per view; it carries the
 	// guest T# MIN_LOD, which streaming titles raise above non-resident mips.
 	bool image_view_min_lod_supported = false;
+	// VK_EXT_shader_image_atomic_int64 enables 64-bit integer atomics on R64_UINT storage images.
+	bool shader_image_int64_atomics_supported = false;
 	// VK_EXT_device_fault describes a device loss (faulting addresses, vendor fault codes).
 	bool device_fault_supported = false;
 	// Intel parts lose the device (engine reset, fixed-function units busy, shader units idle) in depth passes that
@@ -263,6 +266,12 @@ struct GraphicContext
 	// programs custom guest locations is rejected when the selected host cannot
 	// represent the exact state.
 	VulkanSampleLocationCapabilities sample_location_capabilities;
+
+	// Vulkan 1.2 descriptor indexing for GPU-indexed descriptor heaps.
+	bool     bindless_descriptors_supported = false;
+	uint32_t bindless_max_sampled_images    = 0;
+	uint32_t bindless_max_storage_images    = 0;
+	uint32_t bindless_max_samplers          = 0;
 };
 
 // vkDeviceWaitIdle needs every queue externally synchronized, but submitters
@@ -406,6 +415,9 @@ struct VulkanImage
 	uint64_t               guest_size           = 0;
 	// Created mutable with every same-size table format as a view format.
 	bool                   mutable_format       = false;
+	// Created with R64_UINT in its view formats and extended usage, so a
+	// 64-bit image atomic may bind it through an R64_UINT storage view.
+	bool                   r64_atomic_view      = false;
 	// Stamps from VulkanImageNextStamp: when a storage bind last let a
 	// dispatch write this image, and when this image's content was last
 	// established (guest upload, copy from its parents or a block refresh).
@@ -440,7 +452,8 @@ struct StorageTextureVulkanImage;
 struct DepthSliceArrayLayer
 {
 	// content_stamp of the slice image last copied into the layer, a digest of the images whose 64 KiB blocks
-	// were last assembled into it, or the marker of a read from guest memory.
+	// were last assembled into it (over guest bytes read at guest_generation when some blocks lie in no image), or
+	// the marker of a read from guest memory.
 	uint64_t stamp = 0;
 	// Guest range registered with the dirty-page tracker by the first read from guest memory (size 0 before it), and
 	// the page generation of the last read.
@@ -451,6 +464,30 @@ struct DepthSliceArrayLayer
 
 struct DepthStencilVulkanImage;
 
+// What the last read of a slice array looked at, when every layer it read came from depth images. A later read of
+// the same view in the same submission and frame, while no object entered, left or re-backed GPU memory and these
+// images and layer states are unchanged, finds the same images, records the same uses and has nothing to copy.
+struct DepthSliceArrayRead
+{
+	struct Source
+	{
+		const DepthStencilVulkanImage* image         = nullptr;
+		uint64_t                       content_stamp = 0;
+		uint32_t                       depth_slice   = 0;
+	};
+	bool                  valid             = false;
+	uint64_t              addr              = 0;
+	uint64_t              slice_size        = 0;
+	uint32_t              fmt               = 0;
+	uint32_t              pitch             = 0;
+	bool                  plain_guest_depth = false;
+	SubmissionId          submission;
+	uint64_t              graph_generation = 0;
+	uint64_t              frame            = 0;
+	std::vector<Source>   sources;
+	std::vector<uint64_t> layer_stamps;
+};
+
 // An array image that a sampled view of the memory starting at a depth image's depth plane reads, and the state
 // of each layer.
 struct DepthSliceArray
@@ -459,7 +496,8 @@ struct DepthSliceArray
 	VulkanMemory                      memory;
 	std::vector<DepthSliceArrayLayer> layers;
 	// A layered pass renders into the array and has not yet copied its layers back to the slice images.
-	bool store_pending = false;
+	bool                store_pending = false;
+	DepthSliceArrayRead last_read;
 };
 
 struct DepthStencilVulkanImage: public VulkanImage
@@ -562,6 +600,10 @@ struct VulkanBuffer
 	bool guest_in_place = false;
 	// Where the guest object starts inside `buffer`: memory binds are coarser than guest addresses.
 	uint64_t guest_offset = 0;
+	// Byte remainder of `guest_offset` below minStorageBufferOffsetAlignment; the
+	// descriptor binds at `guest_offset - descriptor_sub_offset` and translated
+	// storage loads/stores add this sub-offset from V# word 1 low bits.
+	uint32_t descriptor_sub_offset = 0;
 	// The transient snapshot pool recaptured this buffer for another guest range: no
 	// lookup finds a descriptor set built with it again, so such sets skip the cache.
 	bool uncached_descriptor_sets = false;

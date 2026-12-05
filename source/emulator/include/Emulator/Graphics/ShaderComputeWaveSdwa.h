@@ -37,7 +37,7 @@ namespace Kyty::Libs::Graphics {
 // BYTE_0-3, WORD_0-1) and pads, sign-extends or preserves the other bits (dst_u 0-2; ISA table 88).
 // The result's low byte or word lands in the selected field, as a compiler folds a following left
 // shift by 16 or 24 into WORD_1 or BYTE_3. No clamp or output modifier, and no opcode that also
-// reads its destination.
+// reads its destination. The VOP2 carry-in add/sub forms write their whole carry to VCC.
 [[nodiscard]] bool ShaderSdwaPartialDestinationSupported(const ShaderInstruction& instruction);
 // The same instruction with a whole-dword destination: what the per-lane emitter computes before it
 // merges the selected bits into the destination.

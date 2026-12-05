@@ -723,10 +723,12 @@ VulkanDescriptorSet* DescriptorCache::GetDescriptor(CommandBuffer* buffer, Stage
 		// PrepareStorageBuffers must always materialize a carrier (including empty OOB
 		// and null V#). A null entry here is a host bug, not a guest layout.
 		EXIT_IF(storage_buffers[i] == nullptr || storage_buffers[i]->buffer == nullptr);
+		const uint64_t sub = storage_buffers[i]->descriptor_sub_offset;
+		EXIT_IF(storage_buffers[i]->guest_offset < sub);
 		buffer_info[i].buffer = storage_buffers[i]->buffer;
-		buffer_info[i].offset = storage_buffers[i]->guest_offset;
+		buffer_info[i].offset = storage_buffers[i]->guest_offset - sub;
 		EXIT_IF(storage_buffers[i]->descriptor_range == 0u);
-		buffer_info[i].range  = storage_buffers[i]->descriptor_range;
+		buffer_info[i].range  = storage_buffers[i]->descriptor_range + sub;
 	}
 
 	const bool             write_mask = bind.storage_buffers.write_mask_binding_index >= 0;
@@ -1476,6 +1478,7 @@ VkDescriptorSetLayout DescriptorCache::GetDescriptorSetLayout(Stage stage, const
 
 void DeleteFramebuffer(VideoOutVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->GetFramebufferCache()->FreeFramebufferByColor(image);
 }
 
@@ -1486,6 +1489,7 @@ void DeleteFramebuffer(RenderTextureVulkanImage* image)
 
 void DeleteFramebuffer(DepthStencilVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->ReleaseDepthStencilCopySource(image->memory.unique_id);
 	g_render_ctx->GetFramebufferCache()->FreeFramebufferByDepth(image);
 }
@@ -1497,16 +1501,19 @@ void DeleteDescriptor(VulkanBuffer* buffer)
 
 void DeleteDescriptor(TextureVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->GetDescriptorCache()->FreeDescriptor(image);
 }
 
 void DeleteDescriptor(StorageTextureVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->GetDescriptorCache()->FreeDescriptor(image);
 }
 
 void DeleteDescriptor(RenderTextureVulkanImage* image)
 {
+	g_render_ctx->GetBindlessHeapCache()->OnImageDeleted(image);
 	g_render_ctx->GetDescriptorCache()->FreeDescriptor(image);
 }
 

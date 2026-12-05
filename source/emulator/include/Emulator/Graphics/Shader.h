@@ -60,7 +60,15 @@ enum class ShaderInstructionType : uint32_t
 	BufferLoadFormatXy,
 	BufferLoadFormatXyz,
 	BufferLoadFormatXyzw,
+	BufferLoadFormatD16X,
+	BufferLoadFormatD16HiX,
+	BufferLoadFormatD16Xy,
+	BufferLoadFormatD16Xyz,
+	BufferLoadFormatD16Xyzw,
 	BufferLoadUbyte,
+	BufferLoadUshort,
+	BufferLoadSbyte,
+	BufferLoadSshort,
 	BufferAtomicAdd,
 	BufferAtomicAnd,
 	BufferAtomicOr,
@@ -70,6 +78,10 @@ enum class ShaderInstructionType : uint32_t
 	BufferAtomicUmax,
 	BufferAtomicUmin,
 	BufferAtomicXor,
+	BufferAtomicFmin,
+	BufferAtomicFmax,
+	BufferStoreByte,
+	BufferStoreShort,
 	BufferStoreDword,
 	BufferStoreDwordx2,
 	BufferStoreDwordx3,
@@ -77,6 +89,11 @@ enum class ShaderInstructionType : uint32_t
 	BufferStoreFormatX,
 	BufferStoreFormatXy,
 	BufferStoreFormatXyzw,
+	BufferStoreFormatD16X,
+	BufferStoreFormatD16HiX,
+	BufferStoreFormatD16Xy,
+	BufferStoreFormatD16Xyz,
+	BufferStoreFormatD16Xyzw,
 	DsAppend,
 	DsConsume,
 	DsAddU32,
@@ -85,6 +102,8 @@ enum class ShaderInstructionType : uint32_t
 	DsIncU32,
 	DsMaxI32,
 	DsMaxU32,
+	DsMinF32,
+	DsMaxF32,
 	DsMinI32,
 	DsMinU32,
 	DsOrB32,
@@ -92,12 +111,21 @@ enum class ShaderInstructionType : uint32_t
 	DsSubU32,
 	DsXorB32,
 	DsReadB32,
+	DsReadI8,
+	DsReadU8,
+	DsReadI16,
+	DsReadU16,
+	DsReadU16D16,
+	DsReadU16D16Hi,
 	DsBpermuteB32,
 	// ds_swizzle_b32: a lane permute fixed by the offset; it does not access LDS.
 	DsSwizzleB32,
 	DsRead2B32,
 	DsRead2St64B32,
 	DsWriteB32,
+	DsWriteB8,
+	DsWriteB16,
+	DsWriteB16D16Hi,
 	// ds_write2[st64]_b32: two dwords at ADDR + OFFSET0 * 4 and ADDR + OFFSET1 * 4 (times 64 for st64).
 	DsWrite2B32,
 	DsWrite2St64B32,
@@ -148,6 +176,8 @@ enum class ShaderInstructionType : uint32_t
 	GlobalLoadDwordx4,
 	GlobalLoadUbyteD16Hi,
 	GlobalLoadSbyteD16Hi,
+	ScratchLoadDword,
+	FlatStoreDword,
 	ImageGetResinfo,
 	ImageGather4,
 	ImageLoad,
@@ -241,6 +271,10 @@ enum class ShaderInstructionType : uint32_t
 	SNotB32,
 	SNotB64,
 	SBrevB32,
+	// SOP1: each source bit fills two adjacent destination bits (SCC unchanged).
+	SBitreplicateB64B32,
+	SQuadmaskB32,
+	SQuadmaskB64,
 	SMulHiU32,
 	SMulI32,
 	SMulkI32,
@@ -497,6 +531,9 @@ enum class ShaderInstructionType : uint32_t
 	VLshlrevB32,
 	VLshrB32,
 	VLshrrevB32,
+	VLshlrevB64,
+	VLshrrevB64,
+	VAshrrevI64,
 	VMacF32,
 	VMadakF32,
 	VMadF32,
@@ -578,7 +615,14 @@ enum class ShaderInstructionType : uint32_t
 	VRsqF32,
 	VRsqF64,
 	VRsqF16,
+	VMsadU8,
+	VDivScaleF32,
+	VDivFmasF32,
+	VDivFixupF32,
+	VSadHiU8,
+	VSadU16,
 	VSadU32,
+	VSadU8,
 	VSinF32,
 	VSinF16,
 	VSqrtF32,
@@ -660,6 +704,7 @@ enum class ShaderInstructionType : uint32_t
 	VPkMinU16,
 	VXor3B32,
 	VAlignbitB32,
+	VAlignbyteB32,
 	VPermB32,
 	VMadI32I24,
 	VMadU32U16,
@@ -710,6 +755,20 @@ enum class ShaderInstructionType : uint32_t
 	VCmpxClassF64,
 	// Gen5 VOP2/VOP3B V_SUB_CO_CI_U32: src0 - src1 - borrow-in.
 	VSubCoCiU32,
+	// MUBUF 32-bit atomic compare-and-swap: vdata[0] = src (and returned old value when glc=1), vdata[1] = cmp.
+	BufferAtomicCmpswap,
+	// MUBUF 64-bit bitwise atomics: vdata[0:1] = data (and the returned old value when glc=1).
+	BufferAtomicAndX2,
+	BufferAtomicOrX2,
+	BufferAtomicXorX2,
+	// MUBUF 64-bit swap and arithmetic atomics, one 64-bit atomic each: vdata[0:1] = data (and the returned old value when glc=1).
+	BufferAtomicSwapX2,
+	BufferAtomicAddX2,
+	BufferAtomicSubX2,
+	BufferAtomicSminX2,
+	BufferAtomicUminX2,
+	BufferAtomicSmaxX2,
+	BufferAtomicUmaxX2,
 
 	ZMax
 };
@@ -920,6 +979,8 @@ enum Format : uint64_t
 	Pos1OffOffVsrc0Off                = FormatDefine({Pos1, Off, Off, S0, Off}),
 	Pos1Vsrc0OffOffOff                 = FormatDefine({Pos1, S0, Off, Off, Off}),
 	Pos1Vsrc0OffOffOffDone             = FormatDefine({Pos1, S0, Off, Off, Off, Done}),
+	Pos1Vsrc0Vsrc1Vsrc2Vsrc3           = FormatDefine({Pos1, S0, S1, S2, S3}),
+	Pos1Vsrc0Vsrc1Vsrc2Vsrc3Done       = FormatDefine({Pos1, S0, S1, S2, S3, Done}),
 	PrimVsrc0OffOffOffDone              = FormatDefine({Prim, S0, Off, Off, Off, Done}),
 	Saddr                               = FormatDefine({S0A2}),
 	SdstSbaseSoffset                    = FormatDefine({D, S0A2, S1}),
@@ -936,6 +997,7 @@ enum Format : uint64_t
 	Sdst8SvSoffset                      = FormatDefine({DA8, S0A4, S1}),
 	SdstSvSoffset                       = FormatDefine({D, S0A4, S1}),
 	SmaskVsrc0Vsrc1                     = FormatDefine({DA2, S0, S1}),
+	Sdst2Ssrc0                          = FormatDefine({DA2, S0}),
 	Ssrc0Ssrc1                          = FormatDefine({S0, S1}),
 	Ssrc02Ssrc12                        = FormatDefine({S0A2, S1A2}),
 	Ssrc02Ssrc1                         = FormatDefine({S0A2, S1}),
@@ -993,6 +1055,10 @@ enum Format : uint64_t
 	// GLOBAL: a 64-bit VGPR address, or a 32-bit VGPR offset from a 64-bit SGPR base.
 	VdataVaddr2Off                      = FormatDefine({DA, S0A2, Off}),
 	VdataVaddrSaddr2                    = FormatDefine({DA, S0, S1A2}),
+	// SCRATCH without SADDR: a 32-bit VGPR byte offset into the lane's private space.
+	VdataVaddrOff                       = FormatDefine({DA, S0, Off}),
+	// FLAT store: the 64-bit VGPR address (S0) and the data VGPR (S1).
+	Vaddr2VdataOff                      = FormatDefine({S0A2, S1, Off}),
 	Vdata4VaddrSvSoffsIdxenFloat4       = FormatDefine({DA4, S0, S1A4, S2, Idxen, Float4}),
 	VdstGds                             = FormatDefine({D, Gds}),
 	VaddrVdataOffset                    = FormatDefine({S0, S1}),
@@ -1014,8 +1080,11 @@ enum Format : uint64_t
 	VaddrVdata2Offset             = FormatDefine({S0, S1, S2, DsOff}),
 	VdstVaddrVdata2Offset         = FormatDefine({D, S0, S1, S2, DsOff}),
 	VdstSdst2Vsrc0Vsrc1           = FormatDefine({D, D2A2, S0, S1}),
+	VdstSdst2Vsrc0Vsrc1Vsrc2      = FormatDefine({D, D2A2, S0, S1, S2}),
 	VdstSdst2Vsrc0Vsrc1Ssrc2A2    = FormatDefine({D, D2A2, S0, S1, S2A2}),
 	Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair = FormatDefine({DA2, D2A2, S0, S1, S2A2}),
+	// v_*_b64 shifts: a 32-bit count in S0 and a 64-bit value in S1.
+	Vdst2Vsrc0Vsrc1Pair           = FormatDefine({DA2, S0, S1A2}),
 	VdstVsrc0Vsrc1Smask2          = FormatDefine({D, S0, S1, S2A2}),
 	VdstVsrc0Vsrc1Vsrc2           = FormatDefine({D, S0, S1, S2}),
 	VdstVsrcAttrChan              = FormatDefine({D, S0, Attr}),
@@ -1046,7 +1115,9 @@ enum class ShaderOperandType
 	Vgpr,
 	Sgpr,
 	M0,
-	Null
+	Null,
+	// SRC_SHARED_BASE (235) or SRC_PRIVATE_BASE (237); register_id holds the code.
+	MemoryAperture
 };
 
 union ShaderConstant
@@ -1137,6 +1208,8 @@ struct ShaderInstruction
 	bool mimg_offset = false;
 	// Image atomics replace VDATA with the pre-operation value only for GLC=1.
 	bool mimg_return_old_value = false;
+	// GLC=1 on an image load or store: a globally coherent access, whose reads miss the L0 cache (RDNA2 8.1.10).
+	bool mimg_coherent = false;
 	// SMEM: signed immediate offset added to SGPR soffset when both are present
 	// (addr = sbase + soffset + imm). Zero when offset is fully represented in src[1].
 	int32_t smem_imm_offset = 0;
@@ -1277,6 +1350,11 @@ public:
 	void                   SetVsEmbedded(bool embedded) { this->m_vs_embedded = embedded; }
 	[[nodiscard]] uint32_t GetVsEmbeddedId() const { return m_vs_embedded_id; }
 	void                   SetVsEmbeddedId(uint32_t embedded_id) { m_vs_embedded_id = embedded_id; }
+	// The program holds only while the guest runs it as wave32, so a compare or carry-out writes the low SGPR of the pair
+	// it names: set for a compute program analyzed at guest width 32 and by a lowered wave32 mask idiom
+	// (ShaderLowerWaterfallMoves).
+	[[nodiscard]] bool     UsesWave32Masks() const { return m_wave32_masks; }
+	void                   SetWave32Masks() { m_wave32_masks = true; }
 	[[nodiscard]] bool     IsPsEmbedded() const { return m_ps_embedded; }
 	void                   SetPsEmbedded(bool embedded) { this->m_ps_embedded = embedded; }
 	[[nodiscard]] uint32_t GetPsEmbeddedId() const { return m_ps_embedded_id; }
@@ -1330,6 +1408,7 @@ private:
 	uint32_t                  m_ps_embedded_id = 0;
 	bool                      m_vs_embedded    = false;
 	bool                      m_ps_embedded    = false;
+	bool                      m_wave32_masks   = false;
 };
 
 // Returns true when a scalar VCC branch can be evaluated once per invocation
@@ -1413,6 +1492,7 @@ enum class ShaderVertexPosition1Usage : uint32_t
 	Unknown,
 	RenderTargetLayer,
 	ClipDistance0,
+	ClipDistances4,
 };
 
 [[nodiscard]] ShaderVertexPosition1Usage ShaderDecodeVertexPosition1Usage(uint32_t position_format, uint32_t output_control,
@@ -1958,12 +2038,28 @@ struct ShaderCopiedImageDescriptor
 	int      sampler_index = -1;
 };
 
-// An S# the shader assembles from constants (an inline sampler): the image
+// An S# whose words are fixed for the draw: constants the shader assembles (an
+// inline sampler) or the sampler-table record user data selects. The image
 // read at consumer_pc samples through sampler resource sampler_index.
 struct ShaderConstantSampler
 {
 	uint32_t consumer_pc   = 0;
 	int      sampler_index = -1;
+};
+
+// A T# an image read takes from a bindless heap, for one record of the loop
+// that indexes the heap: the load at load_pc read it when the record index the
+// S_MUL_I32 at slot_pc scales (slot_index) was record, and the read at
+// consumer_pc then samples texture_index. Without a loop slot_pc is UINT32_MAX
+// and the read has the one record 0.
+struct ShaderHeapTexture
+{
+	uint32_t      consumer_pc   = 0;
+	uint32_t      load_pc       = 0;
+	uint32_t      slot_pc       = UINT32_MAX;
+	ShaderOperand slot_index    = {};
+	uint32_t      record        = 0;
+	int           texture_index = -1;
 };
 
 enum class ShaderTextureUsage
@@ -1987,7 +2083,9 @@ struct ShaderDirectImageUse
 
 struct ShaderStorageResources
 {
-	static constexpr int BUFFERS_MAX = 16;
+	// Guest programs are not limited to 16 V#s: a compute program reads 17 distinct buffers through nested tables.
+	// The host limits are checked against the device when the descriptor layout is planned.
+	static constexpr int BUFFERS_MAX = 64;
 
 	ShaderBufferResource       buffers[BUFFERS_MAX];
 	ShaderStorageUsage         usages[BUFFERS_MAX]                  = {};
@@ -2118,6 +2216,9 @@ void               ShaderSetStorageAddressReads(bool supported);
 // storage buffer register still holding its user data nor the destination of a mapped descriptor S_LOAD
 // that reaches this consumer. It is built at run time (for example from
 // s_getpc), so its base is a guest address, never a descriptor slot.
+// A MUBUF store (not D16) or 32-bit integer atomic through a V# that no binding
+// and no assembled record describes; it writes through guest device addressing.
+[[nodiscard]] bool ShaderBufferStoreUsesGuestAddress(const ShaderBindResources& bind, const ShaderInstruction& inst);
 [[nodiscard]] bool ShaderVectorBufferUsesRuntimeDescriptor(const ShaderBindResources& bind, const ShaderInstruction& inst,
                                                            int user_data_register_base = 0);
 // The instruction's V# register is a bound descriptor's, redefined before it.
@@ -2132,6 +2233,9 @@ void               ShaderSetStorageAddressReads(bool supported);
 [[nodiscard]] bool ShaderImageReadReturnsDmaskComponents(ShaderInstructionType type);
 // The image read's T# is an all-zero resource recorded by the usage parse.
 [[nodiscard]] bool ShaderImageReadsZeroResource(const ShaderBindResources& bind, const ShaderInstruction& inst);
+// An image store or atomic through an all-zero T# loaded from memory, which the ISA defines as unbound: the write is
+// discarded and an atomic's returned value is zero.
+[[nodiscard]] bool ShaderImageWriteTargetsZeroResource(const ShaderBindResources& bind, const ShaderInstruction& inst);
 void ShaderAddZeroImageResource(ShaderZeroImageResources* resources, int register_id);
 void ShaderAddLoadedZeroImageResource(ShaderZeroImageResources* resources, int register_id, uint32_t load_pc, uint32_t last_pc);
 void ShaderAddZeroDescriptorLoad(ShaderZeroDescriptorLoads* loads, uint32_t pc, int first_register, int dwords);
@@ -2186,6 +2290,7 @@ struct ShaderTextureDescriptor
 	// no image read for this descriptor. The dispatch still has to prove full
 	// coverage before the backing upload can be omitted.
 	bool                  storage_image_write_only   = false;
+	bool                  atomic_64bit               = false;
 };
 
 constexpr ShaderGen5SampledTextureShape ShaderResolvedSampledTextureShape(const ShaderTextureDescriptor& descriptor)
@@ -2297,6 +2402,41 @@ struct ShaderExtendedResources
 	ShaderExtendedResource data;
 };
 
+struct ShaderBindlessHeapLoad
+{
+	uint32_t load_pc      = 0;
+	int      dst_register = -1;
+	bool     sampler      = false;
+	bool     skip_raw_load = false;
+};
+
+struct ShaderBindlessHeapConsumer
+{
+	uint32_t consumer_pc      = 0;
+	bool     bindless_texture = false;
+	bool     bindless_sampler = false;
+};
+
+struct ShaderBindlessHeapResources
+{
+	static constexpr uint32_t MAX_LOADS     = 64;
+	static constexpr uint32_t MAX_CONSUMERS = 128;
+
+	bool     used                = false;
+	uint32_t descriptor_set_slot = 0; // Set 1 for Compute, Set 3 for Graphics
+	// Per-draw/dispatch runtime guest heap ranges (never part of ShaderGetBindIds).
+	uint64_t texture_heap_base   = 0;
+	uint64_t texture_heap_bytes  = 0;
+	uint64_t sampler_heap_base   = 0;
+	uint64_t sampler_heap_bytes  = 0;
+	// Static program structure (part of ShaderGetBindIds).
+	bool                               uses_texture_heap  = false;
+	bool                               uses_sampler_heap  = false;
+	bool                               uses_storage_write = false;
+	Vector<ShaderBindlessHeapLoad>     loads;
+	Vector<ShaderBindlessHeapConsumer> consumers;
+};
+
 struct ShaderBindResources
 {
 	// Vulkan guarantees only 128 bytes of push constants. Larger descriptor
@@ -2309,15 +2449,23 @@ struct ShaderBindResources
 	bool                       vsharp_uniform_buffer = false;
 	int                        vsharp_binding_index  = -1;
 	// Address values are per-dispatch data, never part of shader identity.
-	bool                       program_base_used      = false;
-	uint32_t                   program_base_offset_dw = 0;
-	uint64_t                   program_base           = 0;
+	bool                       program_base_used             = false;
+	uint32_t                   program_base_offset_dw        = 0;
+	uint64_t                   program_base                  = 0;
+	// Minimum program-base window bytes covering every program-relative scalar
+	// table load in this stage (0 when none). Runtime check, not shader identity.
+	uint64_t                   program_window_required_bytes = 0;
 	// Guest-memory device addressing: a metadata block {table_lo, table_hi,
 	// entries, 0} filled at bind time (see GuestDeviceAddress.h).
 	bool     device_address_used      = false;
 	uint32_t device_address_offset_dw = 0;
+	// A compute stage stores through a V# no binding describes: the block is
+	// followed by {report_lo, report_hi, 0, 0}, its GuestDeviceStoreReport.
+	bool device_store_used = false;
 	// Some storage buffer is read by address (storage_buffers.by_address).
 	bool storage_address_used = false;
+	// Explicit-LOD gather4 specializes sampler address/LOD controls into SPIR-V.
+	bool explicit_lod_gather_used = false;
 	// The scalar flow resolved, so redefined_descriptor_consumers and
 	// storage_buffers.row_redefined are complete.
 	bool descriptor_flow_proven = false;
@@ -2351,7 +2499,41 @@ struct ShaderBindResources
 	Vector<uint32_t> slot_only_consumers;
 	Vector<ShaderCopiedImageDescriptor> copied_image_descriptors;
 	Vector<ShaderConstantSampler>       constant_samplers;
+	Vector<ShaderHeapTexture>           heap_textures;
+	ShaderBindlessHeapResources         bindless_heap;
 };
+
+[[nodiscard]] inline const ShaderBindlessHeapLoad* ShaderFindBindlessHeapLoad(const ShaderBindResources& bind, uint32_t pc)
+{
+	if (!bind.bindless_heap.used)
+	{
+		return nullptr;
+	}
+	for (uint32_t i = 0; i < bind.bindless_heap.loads.Size(); ++i)
+	{
+		if (bind.bindless_heap.loads.At(i).load_pc == pc)
+		{
+			return &bind.bindless_heap.loads.At(i);
+		}
+	}
+	return nullptr;
+}
+
+[[nodiscard]] inline const ShaderBindlessHeapConsumer* ShaderFindBindlessHeapConsumer(const ShaderBindResources& bind, uint32_t pc)
+{
+	if (!bind.bindless_heap.used)
+	{
+		return nullptr;
+	}
+	for (uint32_t i = 0; i < bind.bindless_heap.consumers.Size(); ++i)
+	{
+		if (bind.bindless_heap.consumers.At(i).consumer_pc == pc)
+		{
+			return &bind.bindless_heap.consumers.At(i);
+		}
+	}
+	return nullptr;
+}
 
 [[nodiscard]] int ShaderFindImageSampledTextureDescriptor(const ShaderInstruction& inst, const ShaderBindResources& bind,
 	                                                       int user_data_register_base);
@@ -2360,11 +2542,15 @@ struct ShaderBindResources
 // IMAGE_ATOMIC_ADD and IMAGE_ATOMIC_SWAP: 32-bit read-modify-writes of one storage image texel.
 [[nodiscard]] bool ShaderIsImageAtomic(ShaderInstructionType type);
 [[nodiscard]] bool ShaderHasImageAtomic(const ShaderCode& code);
+[[nodiscard]] bool ShaderHasImageAtomic64(const ShaderCode& code);
+// True when a pixel program exports depth (target Z) on any path.
+[[nodiscard]] bool ShaderHasPixelDepthExport(const ShaderCode& code);
 [[nodiscard]] bool ShaderImageAtomicSupported(const ShaderInstruction& instruction);
 [[nodiscard]] bool ShaderImageAtomicResourceSupported(const ShaderCode& code, uint32_t index, const ShaderBindResources& bind);
 // 16, 32 or 64 for a v_cmp(x)_class form, 0 otherwise.
 [[nodiscard]] int  ShaderFloatClassWidth(ShaderInstructionType type);
-[[nodiscard]] bool ShaderFloatClassComparisonSupported(const ShaderInstruction& instruction);
+// guest_wave32: the mask destination is the one SGPR the pair decode starts at.
+[[nodiscard]] bool ShaderFloatClassComparisonSupported(const ShaderInstruction& instruction, bool guest_wave32);
 [[nodiscard]] int ShaderFindImageSamplerDescriptor(const ShaderInstruction& inst, const ShaderBindResources& bind,
 	                                                int user_data_register_base);
 class ShaderCodeResourceMemo;
@@ -2648,7 +2834,16 @@ struct ShaderComputeInputInfo
 	// instructions observe wave state. Generated subgroup operations by
 	// themselves do not establish guest sensitivity.
 	bool                    native_wave_sensitive = false;
+	// Proven wave-width-independent compute program with no cross-lane or
+	// barrier instructions: every lane keeps its own mask state without
+	// subgroup ballots, and EXEC/VCC branches lower to per-lane control flow.
+	bool                    lane_private_masks    = false;
+	// See ShaderComputeWaveAnalysisResult::lds_order_barriers; empty unless the native-equivalent layout needs them.
+	std::vector<uint32_t>   lds_order_barriers;
 	uint32_t                required_subgroup_size = 0;
+	// Identity of the subroutines linked into the program (targets and their
+	// guest words); zero when the program makes no calls.
+	uint64_t                call_link_hash = 0;
 	// See ShaderComputeWaveDispatchPlan::native_equivalent_layout.
 	bool                    native_equivalent_valid = false;
 	ShaderComputeWaveLayout native_equivalent_layout;
@@ -2661,6 +2856,9 @@ struct ShaderComputeInputInfo
 	uint32_t            dispatch_mode      = 0;
 	uint32_t            threads_num[3]     = {0, 0, 0};
 	uint32_t            lds_dwords         = 0;
+	// Private (scratch) dwords of each lane, from the shader header; zero unless the
+	// program addresses scratch or the private aperture.
+	uint32_t            scratch_dwords     = 0;
 	bool                group_id[3]        = {false, false, false};
 	int                 thread_ids_num     = 0;
 	int                 workgroup_register = 0;
@@ -2732,6 +2930,7 @@ struct ShaderImmutablePixelAnalysis
 	ShaderPixelInterpolationUse interpolation;
 	bool uses_native_wave_state = false;
 	bool has_getpc = false;
+	uint64_t program_window_required_bytes = 0;
 	bool has_global_memory_load = false;
 	// Buffer, typed buffer and scalar loads, in instruction order: the only
 	// instructions whose per-draw descriptor checks can require the guest
@@ -2740,6 +2939,9 @@ struct ShaderImmutablePixelAnalysis
 };
 
 [[nodiscard]] ShaderPixelColorExports ShaderSummarizePixelColorExports(const ShaderCode& code);
+// Minimum program-base window size in bytes that covers every in-bounds
+// program-relative scalar buffer load of `code` (0 when none).
+[[nodiscard]] uint64_t ShaderProgramWindowRequiredBytes(const ShaderCode& code);
 
 struct ShaderPixelInputInfo
 {
@@ -2796,11 +2998,14 @@ struct ShaderPixelInputInfo
 		return (system_input_enable & system_input_address & (1u << 13u)) != 0;
 	}
 };
-// The shader input information of one indexed draw, prepared ahead of its recording.
+// The shader input information of one direct draw, prepared ahead of its recording.
 struct PreparedDrawInputs
 {
-	ShaderVertexInputInfo vs;
-	ShaderPixelInputInfo  ps {};
+	// For a geometry pass, `vs` is the host vertex stage that draws the pass output and
+	// `geometry_front` the input of the pass itself; otherwise `geometry_front` is null.
+	ShaderVertexInputInfo                  vs;
+	std::unique_ptr<ShaderVertexInputInfo> geometry_front;
+	ShaderPixelInputInfo                   ps {};
 	// The shader ids of `vs` and `ps` as prepared. The recording sets the two pixel fields copied
 	// below after it takes the inputs, so it reuses the ids only while both keep these values.
 	ShaderId               vs_id;
@@ -2836,6 +3041,7 @@ struct ShaderPixelInterpolator
 [[nodiscard]] uint32_t ShaderPixelSystemInputRegister(const ShaderPixelInputInfo& info, uint32_t field);
 void ShaderResolveCustomInterpolation(const ShaderPixelInterpolationUse& use, const ShaderVertexInputInfo& producer, ShaderPixelInputInfo* info);
 [[nodiscard]] Vector<uint32_t> ShaderCompileInterpolationGeometry(const ShaderPixelInputInfo& info, bool forward_primitive_id);
+[[nodiscard]] Vector<uint32_t> ShaderCompileRectGeometry(uint32_t parameter_count, uint32_t flat_parameters);
 
 struct ShaderSharp
 {
@@ -2972,6 +3178,7 @@ struct ShaderMappedData
 	ShaderSemantic* input_semantics     = nullptr;
 	uint32_t        num_input_semantics = 0;
 	uint32_t        code_size_bytes     = 0;
+	uint32_t        scratch_dwords_per_lane = 0;
 };
 
 void ShaderInit();

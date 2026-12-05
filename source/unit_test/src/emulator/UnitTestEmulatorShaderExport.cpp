@@ -78,6 +78,8 @@ constexpr ExportCase kPos1Done = {ShaderType::Vertex, 0xf80008d4u, ShaderInstruc
 constexpr ExportCase kPos1X = {ShaderType::Vertex, 0xf80000d1u, ShaderInstructionFormat::Pos1Vsrc0OffOffOff, 1, 1, 0};
 constexpr ExportCase kPixelZ = {ShaderType::Pixel, 0xf8001881u, ShaderInstructionFormat::PixelZVsrc0VmDone, 1, 1, 3};
 constexpr ExportCase kPixelZNoDone = {ShaderType::Pixel, 0xf8001081u, ShaderInstructionFormat::PixelZVsrc0Vm, 1, 1, 1};
+// A non-final depth export may leave the valid mask to the color export after it.
+constexpr ExportCase kPixelZNoValidMask = {ShaderType::Pixel, 0xf8000081u, ShaderInstructionFormat::PixelZVsrc0Vm, 1, 1, 0};
 constexpr ExportCase kNull = {ShaderType::Pixel, 0xf8001890u, ShaderInstructionFormat::NullVmDone, 0, 0, 3};
 constexpr ExportCase kPixelZNull = {ShaderType::Pixel, 0xf8001880u, ShaderInstructionFormat::NullVmDone, 0, 0, 3};
 constexpr ExportCase kPos0 = {ShaderType::Vertex, 0xf80008cfu, ShaderInstructionFormat::Pos0Vsrc0Vsrc1Vsrc2Vsrc3Done, 4, 15, 2};
@@ -776,7 +778,7 @@ TEST(EmulatorShaderExport, ParsesReducedNonColorExportsWithExactEmptyTails)
 	ASSERT_EXIT(
 	    ([] {
 		    Initialize();
-		    for (const auto& test: {kPrim, kPos1, kPos1Done, kPixelZ, kPixelZNoDone, kNull, kPixelZNull}) { (void)Parse(test); }
+		    for (const auto& test: {kPrim, kPos1, kPos1Done, kPixelZ, kPixelZNoDone, kPixelZNoValidMask, kNull, kPixelZNull}) { (void)Parse(test); }
 		    std::_Exit(0);
 	    }()),
 	    ::testing::ExitedWithCode(0), "");
@@ -1210,7 +1212,7 @@ TEST(EmulatorShaderExport, ValidatesNonFinalPixelZAheadOfColorExport)
 	    ::testing::ExitedWithCode(0), "");
 }
 
-Program ParseDepthWithDiscardTail(bool clear_exec)
+Program ParseDepthWithDiscardTail(bool clear_exec, uint32_t tail_export = kPixelZNull.word)
 {
 	// Movs, s_cbranch_scc0 to the tail, MRTZ (no DONE), full MRT0 (DONE),
 	// s_endpgm; tail: s_mov_b64 exec, 0 (or a NOP), MRTZ with no channel
@@ -1223,7 +1225,7 @@ Program ParseDepthWithDiscardTail(bool clear_exec)
 	}
 	const auto color = Mrt(0u, 15u, 3u);
 	words.insert(words.end(), {0xbf840005u, kPixelZNoDone.word, kSourceWord, color.word, kSourceWord, kEndpgm,
-	                           clear_exec ? 0xbefe0480u : 0xbf800000u, kPixelZNull.word, kSourceWord, kEndpgm});
+	                           clear_exec ? 0xbefe0480u : 0xbf800000u, tail_export, kSourceWord, kEndpgm});
 	Program program;
 	program.code.SetType(ShaderType::Pixel);
 	Require(ShaderTryParseBounded(words.data(), static_cast<uint32_t>(words.size() * sizeof(uint32_t)), &program.code),
@@ -1243,6 +1245,24 @@ TEST(EmulatorShaderExport, PixelZWithDiscardTailWritesDepthOnEveryLiveExit)
 		    const auto source = Validate(program, nullptr, &input);
 		    Has(source, "OpExecutionMode %main DepthReplacing");
 		    Has(source, "%t0_5 = OpLoad %float %v17\nOpStore %fragDepth %t0_5");
+		    std::_Exit(0);
+	    }()),
+	    ::testing::ExitedWithCode(0), "");
+}
+
+TEST(EmulatorShaderExport, PixelZAcceptsAnOffOffColorDiscardTail)
+{
+	ASSERT_EXIT(
+	    ([] {
+		    Initialize();
+		    const auto tail    = Mrt(0u, 0u, 7u);
+		    const auto program = ParseDepthWithDiscardTail(true, tail.word);
+		    Require(program.code.GetInstructions().At(9).format == ShaderInstructionFormat::Mrt0OffOffComprVmDone,
+		            "MRT0 with no channel is an off-off done export");
+		    ShaderPixelInputInfo input {};
+		    input.target_output_mode[0] = 9u;
+		    const auto source = Validate(program, nullptr, &input);
+		    Has(source, "OpExecutionMode %main DepthReplacing");
 		    std::_Exit(0);
 	    }()),
 	    ::testing::ExitedWithCode(0), "");
@@ -1536,6 +1556,14 @@ TEST(EmulatorShaderExport, RejectsUnsigned16CompressedMrtOutsideBoundedMetadataA
 		    },
 		    ::testing::ExitedWithCode(kRejectedExit), diagnostic.c_str());
 	}
+}
+
+TEST(EmulatorShaderExport, ResolvesUnsigned8ColorAttachmentFormat)
+{
+	const auto r8 = ResolveRenderTextureFormat(1u, 4u, 0u);
+	EXPECT_EQ(r8.format, RenderTextureFormat::R8Uint);
+	EXPECT_EQ(r8.bytes_per_element, 1u);
+	EXPECT_EQ(VulkanResolveRenderTextureFormat(r8.format), VK_FORMAT_R8_UINT);
 }
 
 TEST(EmulatorShaderExport, ResolvesUnsigned16ColorAttachmentFormats)
@@ -1850,7 +1878,7 @@ TEST(EmulatorShaderExport, RetainsExistingParserControlAndStageRejections)
 	    {ShaderType::Pixel, 13, 1, 0, true}, {ShaderType::Vertex, 13, 1, 1, true}, {ShaderType::Vertex, 13, 1, 3, true},
 	    {ShaderType::Vertex, 13, 1, 4, true}, {ShaderType::Vertex, 13, 1, 6, true},
 	    {ShaderType::Vertex, 13, 0, 2, true}, {ShaderType::Vertex, 13, 2, 2, true},
-	    {ShaderType::Vertex, 13, 15, 2, true}, {ShaderType::Vertex, 13, 1, 0, false},
+	    {ShaderType::Vertex, 13, 14, 2, true}, {ShaderType::Vertex, 13, 15, 1, true}, {ShaderType::Vertex, 13, 1, 0, false},
 	    {ShaderType::Pixel, 12, 15, 0, true}, {ShaderType::Vertex, 12, 15, 1, true},
 	    {ShaderType::Vertex, 12, 15, 4, true}, {ShaderType::Vertex, 12, 14, 0, true},
 	    {ShaderType::Vertex, 12, 15, 0, false},

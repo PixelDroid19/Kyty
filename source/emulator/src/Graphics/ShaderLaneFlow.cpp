@@ -134,6 +134,7 @@ int ImageReadAddressCount(const ShaderInstruction& inst)
 		case Type::ImageSampleCd:
 		case Type::ImageSampleD: return kDerivatives[inst.mimg_dimension & 7u] + coordinates;
 		case Type::ImageSampleLz: return coordinates;
+		case Type::ImageGetResinfo: return 1; // the mip level
 		default: return coordinates + (inst.mimg_explicit_lod ? 1 : 0);
 	}
 }

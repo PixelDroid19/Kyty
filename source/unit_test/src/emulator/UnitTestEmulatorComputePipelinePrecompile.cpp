@@ -38,12 +38,22 @@ TEST(EmulatorComputePipelinePrecompile, RecipeSurvivesEncoding)
 	EXPECT_EQ(decoded.required_subgroup_size, recipe.required_subgroup_size);
 	EXPECT_EQ(decoded.push_constant_size, recipe.push_constant_size);
 	EXPECT_TRUE(decoded.has_set_layout);
+	EXPECT_FALSE(decoded.has_bindless_set);
 	ASSERT_EQ(decoded.plan.binding_count, 2u);
 	EXPECT_EQ(decoded.plan.bindings[1].binding, 3u);
 	EXPECT_EQ(decoded.plan.bindings[1].type, ShaderDescriptorLimits::DescriptorType::SampledImage);
 	EXPECT_EQ(decoded.plan.bindings[1].count, 10u);
 	EXPECT_EQ(decoded.spirv, recipe.spirv);
 	EXPECT_EQ(ComputePipelineRecipeHash(decoded), ComputePipelineRecipeHash(recipe));
+
+	auto bindless            = SampleRecipe();
+	bindless.has_bindless_set = true;
+	const auto bwords        = ComputePipelineRecipeEncode(bindless);
+	ComputePipelineRecipe bdecoded;
+	ASSERT_TRUE(ComputePipelineRecipeDecode(bwords.data(), bwords.size(), &bdecoded));
+	EXPECT_TRUE(bdecoded.has_set_layout);
+	EXPECT_TRUE(bdecoded.has_bindless_set);
+	EXPECT_NE(ComputePipelineRecipeHash(bindless), ComputePipelineRecipeHash(recipe));
 }
 
 TEST(EmulatorComputePipelinePrecompile, HashFollowsEveryCreateInput)
@@ -86,6 +96,10 @@ TEST(EmulatorComputePipelinePrecompile, RejectsDamagedRecipes)
 	auto grown = words;
 	grown.push_back(0u);
 	EXPECT_FALSE(ComputePipelineRecipeDecode(grown.data(), grown.size(), &decoded));
+
+	auto bad_flags = words;
+	bad_flags[9]   = 4u;
+	EXPECT_FALSE(ComputePipelineRecipeDecode(bad_flags.data(), bad_flags.size(), &decoded));
 }
 
 UT_END();

@@ -119,7 +119,8 @@ String8 Spirv::FragmentLocalVariables() const
 		return {};
 	}
 	String8 source = "%fragment_alive = OpVariable %_ptr_Function_uint Function\n"
-	                 "%fragment_mask = OpVariable %_ptr_Function_uint Function\n";
+	                 "%fragment_mask = OpVariable %_ptr_Function_uint Function\n"
+	                 "%fragment_depth = OpVariable %_ptr_Function_float Function\n";
 	for (uint32_t component = 0; component < 32u; ++component)
 	{
 		source += String8::FromPrintf("%%fragment_color_%u = OpVariable %%_ptr_Function_float Function\n", component);
@@ -245,7 +246,7 @@ String8 Spirv::FragmentProlog() const
 		source += String8::FromPrintf("%%%s_float = OpBitcast %%float %%%s\nOpStore %%v%u %%%s_float\n", value.c_str(), value.c_str(), reg,
 		                              value.c_str());
 	}
-	source += "OpStore %fragment_alive %uint_0\nOpStore %fragment_mask %uint_0\n";
+	source += "OpStore %fragment_alive %uint_0\nOpStore %fragment_mask %uint_0\nOpStore %fragment_depth %float_0_000000\n";
 	for (uint32_t component = 0; component < 32u; ++component)
 	{
 		source += String8::FromPrintf("OpStore %%fragment_color_%u %%float_0_000000\n", component);
@@ -261,8 +262,8 @@ String8 Spirv::FragmentEpilog(uint32_t index) const
 	}
 	const auto tag = String8::FromPrintf("fragment_out_%u", index);
 	String8    source = String8::FromPrintf("%%%s_lane = OpIAdd %%uint %%fragment_wave_base %%fragment_lane\n"
-	                                        "%%%s_base = OpIMul %%uint %%%s_lane %%uint_34\n",
-	                                        tag.c_str(), tag.c_str(), tag.c_str());
+	                                        "%%%s_base = OpIMul %%uint %%%s_lane %%%s\n",
+	                                        tag.c_str(), tag.c_str(), tag.c_str(), GetConstantUint(kOutputWords).c_str());
 	for (uint32_t word = 0; word < kOutputWords; ++word)
 	{
 		const auto id = String8::FromPrintf("%s_%u", tag.c_str(), word);
@@ -272,6 +273,10 @@ String8 Spirv::FragmentEpilog(uint32_t index) const
 		if (word < 2u)
 		{
 			source += String8::FromPrintf("%%%s = OpLoad %%uint %%fragment_%s\n", id.c_str(), word == 0u ? "alive" : "mask");
+		} else if (word == kOutputWords - 1u)
+		{
+			source += String8::FromPrintf("%%%s_float = OpLoad %%float %%fragment_depth\n%%%s = OpBitcast %%uint %%%s_float\n", id.c_str(),
+			                              id.c_str(), id.c_str());
 		} else
 		{
 			source += String8::FromPrintf("%%%s_float = OpLoad %%float %%fragment_color_%u\n"
@@ -331,6 +336,22 @@ bool Spirv::EmitFragmentExport(const ShaderInstruction& instruction, uint32_t in
 	{
 		return true;
 	}
+	if (instruction.format == ShaderInstructionFormat::PixelZVsrc0Vm || instruction.format == ShaderInstructionFormat::PixelZVsrc0VmDone)
+	{
+		// The program-wide FragDepth proof already requires a depth write on every exit that keeps a lane alive.
+		String8 load;
+		if (!operand_load_uint(this, instruction.src[0], tag + "_depth_raw", String8(), &load))
+		{
+			return false;
+		}
+		*output += load + String8::FromPrintf("\n%%%s_depth_value = OpBitcast %%float %%%s_depth_raw\n"
+		                                      "%%%s_depth_old = OpLoad %%float %%fragment_depth\n"
+		                                      "%%%s_depth = OpSelect %%float %%%s_write %%%s_depth_value %%%s_depth_old\n"
+		                                      "OpStore %%fragment_depth %%%s_depth\n",
+		                                      tag.c_str(), tag.c_str(), tag.c_str(), tag.c_str(), tag.c_str(), tag.c_str(), tag.c_str(),
+		                                      tag.c_str());
+		return true;
+	}
 	const uint32_t target = Target(instruction);
 	if (target >= 8u)
 	{
@@ -341,11 +362,13 @@ bool Spirv::EmitFragmentExport(const ShaderInstruction& instruction, uint32_t in
 		return true;
 	}
 	// COMPR packs two halves per VGPR; otherwise each channel is its own 32-bit VGPR.
-	const bool compressed = (instruction.exp_control & 4u) != 0u;
+	const bool    compressed = (instruction.exp_control & 4u) != 0u;
+	const uint8_t mode       = m_ps_input_info->target_output_mode[target];
+	const bool    int16_comp = compressed && (mode == 7u || mode == 8u);
 	for (uint32_t pair = 0; compressed && pair < 2u; ++pair)
 	{
 		const auto id = tag + String8::FromPrintf("_pair%u", pair);
-		if (CanLoadPackedHalfForExport(static_cast<int>(index), instruction.src[pair]))
+		if (!int16_comp && CanLoadPackedHalfForExport(static_cast<int>(index), instruction.src[pair]))
 		{
 			*output += String8::FromPrintf("%%%s_raw = OpLoad %%uint %%v%d_packed_half\n", id.c_str(), instruction.src[pair].register_id);
 		} else
@@ -358,8 +381,11 @@ bool Spirv::EmitFragmentExport(const ShaderInstruction& instruction, uint32_t in
 			}
 			*output += load + "\n";
 		}
-		*output += String8::FromPrintf("%%%s = OpExtInst %%v2float %%GLSL_std_450 %s %%%s_raw\n", id.c_str(),
-		                               ShaderCompressedColorExportUnpack(m_ps_input_info->target_output_mode[target]), id.c_str());
+		if (!int16_comp)
+		{
+			*output += String8::FromPrintf("%%%s = OpExtInst %%v2float %%GLSL_std_450 %s %%%s_raw\n", id.c_str(),
+			                               ShaderCompressedColorExportUnpack(mode), id.c_str());
+		}
 	}
 	uint32_t mask = 0u;
 	for (uint32_t component = 0; component < 4u; ++component)
@@ -371,7 +397,24 @@ bool Spirv::EmitFragmentExport(const ShaderInstruction& instruction, uint32_t in
 		}
 		mask |= 1u << (target * 4u + component);
 		const auto id = tag + String8::FromPrintf("_component%u", component);
-		if (compressed)
+		if (int16_comp)
+		{
+			const uint32_t offset = (selected % 2u) * 16u;
+			if (mode == 7u)
+			{
+				*output += String8::FromPrintf("%%%s_u16 = OpBitFieldUExtract %%uint %%%s_pair%u_raw %%%s %%%s\n"
+				                               "%%%s_value = OpBitcast %%float %%%s_u16\n",
+				                               id.c_str(), tag.c_str(), selected / 2u, GetConstantUint(offset).c_str(),
+				                               GetConstantUint(16u).c_str(), id.c_str(), id.c_str());
+			} else
+			{
+				*output += String8::FromPrintf("%%%s_i32 = OpBitcast %%int %%%s_pair%u_raw\n"
+				                               "%%%s_s16 = OpBitFieldSExtract %%int %%%s_i32 %%%s %%%s\n"
+				                               "%%%s_value = OpBitcast %%float %%%s_s16\n",
+				                               id.c_str(), tag.c_str(), selected / 2u, id.c_str(), id.c_str(),
+				                               GetConstantUint(offset).c_str(), GetConstantUint(16u).c_str(), id.c_str(), id.c_str());
+			}
+		} else if (compressed)
 		{
 			*output += String8::FromPrintf("%%%s_value = OpCompositeExtract %%float %%%s_pair%u %u\n", id.c_str(), tag.c_str(), selected / 2u,
 			                               selected % 2u);

@@ -46,7 +46,9 @@ KYTY_RECOMPILER_FUNC(Recompile_VCmp_XXX_64)
 		const auto dst0 = operand_variable_to_str(inst.dst, 0);
 		const auto dst1 = operand_variable_to_str(inst.dst, 1);
 		if (dst0.type != SpirvType::Uint) { return false; }
-		store = String8("OpStore %<dst0> %t3_<index>\nOpStore %<dst1> %uint_0\n").ReplaceStr("<dst0>", dst0.value).ReplaceStr("<dst1>", dst1.value);
+		// A wave32 mask is one dword: the register after it keeps its value.
+		const auto clear_high = spirv->NativeWave32() ? String8 {} : String8("OpStore %<dst1> %uint_0\n").ReplaceStr("<dst1>", dst1.value);
+		store = String8("OpStore %<dst0> %t3_<index>\n").ReplaceStr("<dst0>", dst0.value) + clear_high;
 	}
 	source += R"(
 %c64_hi_eq_<index> = OpIEqual %bool %c64_a_hi_<index> %c64_b_hi_<index>

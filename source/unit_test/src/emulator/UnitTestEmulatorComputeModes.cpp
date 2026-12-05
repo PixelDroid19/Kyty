@@ -486,4 +486,54 @@ TEST(EmulatorComputeModes, GraphicsFp16OverflowMetadataSelectsTheStageAndKeysBot
 	EXPECT_FALSE(PixelInputFromRegisters(regs).fp16_overflow_known);
 }
 
+// A storage view's level selects data, not code: only whether it holds a single
+// level changes the translated module (storage resinfo admission).
+TEST(EmulatorComputeModes, StorageTextureIdentityKeysASingleLevelViewNotWhichLevel)
+{
+	const ComputeMetadata metadata;
+	const auto            regs  = metadata.Registers();
+	auto                  input = InputFromRegisters(regs);
+	const ScopedGeneration generation(true);
+	input.bind.textures2D.textures_num  = 1;
+	input.bind.textures2D.desc[0].usage = ShaderTextureUsage::ReadWrite;
+	const auto view = [&](uint32_t base, uint32_t last, uint32_t max_mip) {
+		auto& fields = input.bind.textures2D.desc[0].texture.fields;
+		fields[3]    = (base << 12u) | (last << 16u);
+		fields[5]    = max_mip << 4u;
+		return ShaderGetIdCS(&regs, &input);
+	};
+	const auto level0 = view(0u, 0u, 11u);
+	EXPECT_EQ(view(5u, 5u, 11u), level0);
+	EXPECT_EQ(view(3u, 3u, 9u), level0);
+	const auto four_levels = view(0u, 3u, 11u);
+	EXPECT_NE(four_levels, level0);
+	EXPECT_EQ(view(2u, 5u, 11u), four_levels);
+	EXPECT_NE(view(0u, 5u, 11u), four_levels);
+}
+
+TEST(EmulatorComputeModes, ExplicitLodGatherKeysSamplerAddressAndLodFieldsOnlyWhenUsed)
+{
+	const ComputeMetadata metadata;
+	const auto            regs  = metadata.Registers();
+	auto                  input = InputFromRegisters(regs);
+	const ScopedGeneration generation(true);
+	input.bind.samplers.samplers_num = 1;
+	const auto key = [&](bool gather_l, uint32_t clamp_x, uint32_t max_lod, uint32_t mip_filter, uint32_t border_type)
+	{
+		input.bind.explicit_lod_gather_used      = gather_l;
+		input.bind.samplers.samplers[0].fields[0] = clamp_x;
+		input.bind.samplers.samplers[0].fields[1] = max_lod << 12u;
+		input.bind.samplers.samplers[0].fields[2] = mip_filter << 26u;
+		input.bind.samplers.samplers[0].fields[3] = border_type << 30u;
+		return ShaderGetIdCS(&regs, &input);
+	};
+	const auto base_off = key(false, 0u, 256u, 1u, 0u);
+	EXPECT_EQ(key(false, 2u, 512u, 2u, 1u), base_off);
+	const auto base_on = key(true, 0u, 256u, 1u, 0u);
+	EXPECT_NE(key(true, 2u, 256u, 1u, 0u), base_on);
+	EXPECT_NE(key(true, 0u, 512u, 1u, 0u), base_on);
+	EXPECT_NE(key(true, 0u, 256u, 2u, 0u), base_on);
+	EXPECT_NE(key(true, 0u, 256u, 1u, 2u), base_on);
+}
+
 UT_END();

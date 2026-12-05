@@ -163,6 +163,9 @@ bool EvaluateWideLoadAddress(const String8& source, uint32_t components, uint32_
 			if (pointer == "%s24")
 			{
 				values[tokens[0]] = register_offset;
+			} else if (pointer == "%s17")
+			{
+				values[tokens[0]] = 16u << 16u;
 			} else if (const auto loaded = memory.find(pointer); loaded != memory.end())
 			{
 				values[tokens[0]] = loaded->second;
@@ -175,6 +178,11 @@ bool EvaluateWideLoadAddress(const String8& source, uint32_t components, uint32_
 			const auto lhs = values.find(tokens[4]);
 			const auto rhs = values.find(tokens[5]);
 			if (lhs != values.end() && rhs != values.end()) { values[tokens[0]] = lhs->second + rhs->second; }
+		} else if (operation == "OpBitwiseAnd")
+		{
+			const auto lhs = values.find(tokens[4]);
+			const auto rhs = values.find(tokens[5]);
+			if (lhs != values.end() && rhs != values.end()) { values[tokens[0]] = lhs->second & rhs->second; }
 		}
 	}
 	return false;

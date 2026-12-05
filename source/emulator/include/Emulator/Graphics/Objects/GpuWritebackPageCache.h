@@ -26,7 +26,10 @@ class GpuWritebackPageCache final
 public:
 	using NotifyWriteFunc = void (*)(void* opaque, uint64_t address, uint64_t size);
 
-	static constexpr uint64_t kDefaultPageSize = 4096u;
+	static constexpr uint64_t kDefaultPageSize  = 4096u;
+	// Cap the host shadow snapshot so multi-gigabyte storage buffers do not
+	// duplicate gigabytes of RAM; larger buffers rely on GPU write-mask flags.
+	static constexpr uint64_t kMaxSnapshotBytes = 64u * 1024u * 1024u;
 
 	explicit GpuWritebackPageCache(uint64_t page_size = kDefaultPageSize): m_page_size(page_size) {}
 
@@ -63,6 +66,8 @@ private:
 	std::vector<uint8_t> TakeChangedPages(const uint8_t* source);
 
 	std::vector<uint8_t> m_snapshot;
+	uint64_t             m_size          = 0;
+	bool                 m_has_snapshot  = false;
 	uint32_t*            m_written_pages = nullptr;
 	uint64_t             m_page_size     = kDefaultPageSize;
 	UniformWords         m_uniform_words {};

@@ -143,17 +143,27 @@ bool RenderTextureChangesHostExtent(const uint64_t* existing, const uint64_t* in
 
 RenderTextureFormatInfo ResolveRenderTextureFormat(uint32_t format, uint32_t channel_type, uint32_t channel_order)
 {
-	if (format == 0x1u && channel_type == 0x0u && channel_order == 0x0u)
+	// COMP_SWAP ALT_REV (3) on a one-channel format keeps the memory layout; the pixel
+	// export moves W into the channel (HW::kColorExportOrderOneChannelAlpha).
+	if (format == 0x1u && channel_type == 0x0u && (channel_order == 0x0u || channel_order == 0x3u))
 	{
 		return {RenderTextureFormat::R8Unorm, 1};
 	}
-	if (format == 0x2u && channel_type == 0x7u && channel_order == 0x0u)
+	if (format == 0x1u && channel_type == 0x4u && (channel_order == 0x0u || channel_order == 0x3u))
+	{
+		return {RenderTextureFormat::R8Uint, 1};
+	}
+	if (format == 0x2u && channel_type == 0x7u && (channel_order == 0x0u || channel_order == 0x3u))
 	{
 		return {RenderTextureFormat::R16Sfloat, 2};
 	}
-	if (format == 0x2u && channel_type == 0x4u && channel_order == 0x0u)
+	if (format == 0x2u && channel_type == 0x4u && (channel_order == 0x0u || channel_order == 0x3u))
 	{
 		return {RenderTextureFormat::R16Uint, 2};
+	}
+	if (format == 0x2u && channel_type == 0x0u && (channel_order == 0x0u || channel_order == 0x3u))
+	{
+		return {RenderTextureFormat::R16Unorm, 2};
 	}
 	// COMP_SWAP ALT (1) on a two-channel format keeps the memory layout; the pixel
 	// export moves W into the second channel (HW::kColorExportOrderTwoChannelAlt).
@@ -161,13 +171,21 @@ RenderTextureFormatInfo ResolveRenderTextureFormat(uint32_t format, uint32_t cha
 	{
 		return {RenderTextureFormat::R8G8Unorm, 2};
 	}
-	if (format == 0x4u && channel_type == 0x7u && channel_order == 0x0u)
+	if (format == 0x3u && channel_type == 0x4u && (channel_order == 0x0u || channel_order == 0x1u))
+	{
+		return {RenderTextureFormat::R8G8Uint, 2};
+	}
+	if (format == 0x4u && channel_type == 0x7u && (channel_order == 0x0u || channel_order == 0x3u))
 	{
 		return {RenderTextureFormat::R32Sfloat, 4};
 	}
-	if (format == 0x4u && channel_type == 0x4u && channel_order == 0x0u)
+	if (format == 0x4u && channel_type == 0x4u && (channel_order == 0x0u || channel_order == 0x3u))
 	{
 		return {RenderTextureFormat::R32Uint, 4};
+	}
+	if (format == 0x4u && channel_type == 0x5u && (channel_order == 0x0u || channel_order == 0x3u))
+	{
+		return {RenderTextureFormat::R32Sint, 4};
 	}
 	if (format == 0x5u && channel_type == 0x7u && (channel_order == 0x0u || channel_order == 0x1u))
 	{
@@ -210,6 +228,10 @@ RenderTextureFormatInfo ResolveRenderTextureFormat(uint32_t format, uint32_t cha
 	{
 		return {RenderTextureFormat::R8G8B8A8Snorm, 4};
 	}
+	if (format == 0xau && channel_type == 0x4u && channel_order == 0x0u)
+	{
+		return {RenderTextureFormat::R8G8B8A8Uint, 4};
+	}
 	if (format == 0xau && channel_type == 0x0u && channel_order == 0x1u)
 	{
 		return {RenderTextureFormat::B8G8R8A8Unorm, 4};
@@ -218,10 +240,16 @@ RenderTextureFormatInfo ResolveRenderTextureFormat(uint32_t format, uint32_t cha
 	{
 		return {RenderTextureFormat::B8G8R8A8Srgb, 4};
 	}
-	// CB COLOR_32_32 (format 11) with FLOAT.
-	if (format == 0xbu && channel_type == 0x7u && channel_order == 0x0u)
+	// CB COLOR_32_32 (format 11) with UINT, SINT, or FLOAT.
+	if (format == 0xbu && channel_order == 0x0u)
 	{
-		return {RenderTextureFormat::R32G32Sfloat, 8};
+		switch (channel_type)
+		{
+			case 0x4u: return {RenderTextureFormat::R32G32Uint, 8};
+			case 0x5u: return {RenderTextureFormat::R32G32Sint, 8};
+			case 0x7u: return {RenderTextureFormat::R32G32Sfloat, 8};
+			default: break;
+		}
 	}
 	if (format == 0xcu && channel_order == 0x0u)
 	{
@@ -239,10 +267,16 @@ RenderTextureFormatInfo ResolveRenderTextureFormat(uint32_t format, uint32_t cha
 	{
 		return {RenderTextureFormat::R16G16B16A16Sfloat, 8};
 	}
-	// CB COLOR_32_32_32_32 (format 14) with FLOAT.
-	if (format == 0xeu && channel_type == 0x7u && channel_order == 0x0u)
+	// CB COLOR_32_32_32_32 (format 14) with UINT, SINT, or FLOAT.
+	if (format == 0xeu && channel_order == 0x0u)
 	{
-		return {RenderTextureFormat::R32G32B32A32Sfloat, 16};
+		switch (channel_type)
+		{
+			case 0x4u: return {RenderTextureFormat::R32G32B32A32Uint, 16};
+			case 0x5u: return {RenderTextureFormat::R32G32B32A32Sint, 16};
+			case 0x7u: return {RenderTextureFormat::R32G32B32A32Sfloat, 16};
+			default: break;
+		}
 	}
 	return {};
 }
@@ -251,19 +285,24 @@ uint32_t RenderTextureBytesPerElement(RenderTextureFormat format)
 {
 	switch (format)
 	{
-		case RenderTextureFormat::R8Unorm: return 1;
+		case RenderTextureFormat::R8Unorm:
+		case RenderTextureFormat::R8Uint: return 1;
 		case RenderTextureFormat::R8G8Unorm:
+		case RenderTextureFormat::R8G8Uint:
 		case RenderTextureFormat::R16Sfloat:
-		case RenderTextureFormat::R16Uint: return 2;
+		case RenderTextureFormat::R16Uint:
+		case RenderTextureFormat::R16Unorm: return 2;
 		case RenderTextureFormat::R8G8B8A8Unorm:
 		case RenderTextureFormat::R8G8B8A8Srgb:
 		case RenderTextureFormat::R8G8B8A8Snorm:
+		case RenderTextureFormat::R8G8B8A8Uint:
 		case RenderTextureFormat::B8G8R8A8Unorm:
 		case RenderTextureFormat::B8G8R8A8Srgb:
 		case RenderTextureFormat::R16G16Sfloat:
 		case RenderTextureFormat::R16G16Uint:
 		case RenderTextureFormat::R16G16Unorm:
 		case RenderTextureFormat::R32Uint:
+		case RenderTextureFormat::R32Sint:
 		case RenderTextureFormat::R32Sfloat:
 		case RenderTextureFormat::B10G11R11Ufloat:
 		case RenderTextureFormat::A2R10G10B10Unorm:
@@ -273,8 +312,12 @@ uint32_t RenderTextureBytesPerElement(RenderTextureFormat format)
 		case RenderTextureFormat::R16G16B16A16Uint:
 		case RenderTextureFormat::R16G16B16A16Sint:
 		case RenderTextureFormat::R16G16B16A16Sfloat:
-		case RenderTextureFormat::R32G32Sfloat: return 8;
-		case RenderTextureFormat::R32G32B32A32Sfloat: return 16;
+		case RenderTextureFormat::R32G32Sfloat:
+		case RenderTextureFormat::R32G32Uint:
+		case RenderTextureFormat::R32G32Sint: return 8;
+		case RenderTextureFormat::R32G32B32A32Sfloat:
+		case RenderTextureFormat::R32G32B32A32Uint:
+		case RenderTextureFormat::R32G32B32A32Sint: return 16;
 		case RenderTextureFormat::Unknown: break;
 	}
 	return 0;
@@ -477,19 +520,24 @@ uint32_t VulkanResolveRenderTextureFormat(RenderTextureFormat format)
 	switch (format)
 	{
 		case RenderTextureFormat::R8Unorm: return VK_FORMAT_R8_UNORM;
+		case RenderTextureFormat::R8Uint: return VK_FORMAT_R8_UINT;
 		case RenderTextureFormat::R8G8Unorm: return VK_FORMAT_R8G8_UNORM;
+		case RenderTextureFormat::R8G8Uint: return VK_FORMAT_R8G8_UINT;
 		case RenderTextureFormat::R8G8B8A8Unorm: return VK_FORMAT_R8G8B8A8_UNORM;
 		case RenderTextureFormat::R8G8B8A8Snorm: return VK_FORMAT_R8G8B8A8_SNORM;
+		case RenderTextureFormat::R8G8B8A8Uint: return VK_FORMAT_R8G8B8A8_UINT;
 		case RenderTextureFormat::R8G8B8A8Srgb: return VK_FORMAT_R8G8B8A8_SRGB;
 		case RenderTextureFormat::B8G8R8A8Unorm: return VK_FORMAT_B8G8R8A8_UNORM;
 		case RenderTextureFormat::B8G8R8A8Srgb: return VK_FORMAT_B8G8R8A8_SRGB;
 		case RenderTextureFormat::R16Sfloat: return VK_FORMAT_R16_SFLOAT;
 		case RenderTextureFormat::R16G16Sfloat: return VK_FORMAT_R16G16_SFLOAT;
 		case RenderTextureFormat::R16Uint: return VK_FORMAT_R16_UINT;
+		case RenderTextureFormat::R16Unorm: return VK_FORMAT_R16_UNORM;
 		case RenderTextureFormat::R16G16Uint: return VK_FORMAT_R16G16_UINT;
 		case RenderTextureFormat::R16G16Unorm: return VK_FORMAT_R16G16_UNORM;
 		case RenderTextureFormat::R32Sfloat: return VK_FORMAT_R32_SFLOAT;
 		case RenderTextureFormat::R32Uint: return VK_FORMAT_R32_UINT;
+		case RenderTextureFormat::R32Sint: return VK_FORMAT_R32_SINT;
 		case RenderTextureFormat::B10G11R11Ufloat: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 		case RenderTextureFormat::A2R10G10B10Unorm: return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
 		case RenderTextureFormat::A2B10G10R10Unorm: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
@@ -499,7 +547,11 @@ uint32_t VulkanResolveRenderTextureFormat(RenderTextureFormat format)
 		case RenderTextureFormat::R16G16B16A16Sint: return VK_FORMAT_R16G16B16A16_SINT;
 		case RenderTextureFormat::R16G16B16A16Sfloat: return VK_FORMAT_R16G16B16A16_SFLOAT;
 		case RenderTextureFormat::R32G32Sfloat: return VK_FORMAT_R32G32_SFLOAT;
+		case RenderTextureFormat::R32G32Uint: return VK_FORMAT_R32G32_UINT;
+		case RenderTextureFormat::R32G32Sint: return VK_FORMAT_R32G32_SINT;
 		case RenderTextureFormat::R32G32B32A32Sfloat: return VK_FORMAT_R32G32B32A32_SFLOAT;
+		case RenderTextureFormat::R32G32B32A32Uint: return VK_FORMAT_R32G32B32A32_UINT;
+		case RenderTextureFormat::R32G32B32A32Sint: return VK_FORMAT_R32G32B32A32_SINT;
 		case RenderTextureFormat::Unknown: break;
 	}
 	return VK_FORMAT_UNDEFINED;
@@ -591,18 +643,20 @@ static RenderTextureVulkanImage* create_render_texture_image(GraphicContext* ctx
 	// Guest memory is untyped: a target rendered in one gamma may be sampled
 	// in the other. Only the gamma pair is listed, so the driver keeps its
 	// color compression on the target.
-	const VkFormat              view_formats[2] = {vk_format, VulkanColorGammaTwin(vk_format)};
+	const bool                  allow_r64_atomic = ctx->shader_image_int64_atomics_supported && vk_format == VK_FORMAT_R32G32_UINT;
+	const VkFormat              view_formats[2]  = {vk_format, allow_r64_atomic ? VK_FORMAT_R64_UINT : VulkanColorGammaTwin(vk_format)};
 	VkImageFormatListCreateInfo format_list {};
 	format_list.sType           = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
 	format_list.viewFormatCount = 2u;
 	format_list.pViewFormats    = view_formats;
 	auto mutable_info           = image_info;
-	mutable_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	mutable_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (allow_r64_atomic ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u);
 	mutable_info.pNext = &format_list;
 	if (view_formats[1] != VK_FORMAT_UNDEFINED && VulkanImageFormatSupported(ctx, mutable_info))
 	{
-		image_info             = mutable_info;
-		vk_obj->mutable_format = true;
+		image_info              = mutable_info;
+		vk_obj->mutable_format  = true;
+		vk_obj->r64_atomic_view = allow_r64_atomic;
 	}
 	if (!VulkanCreateDeviceImage(ctx, image_info, vk_obj, mem))
 	{

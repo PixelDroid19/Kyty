@@ -24,13 +24,17 @@ write mask (`docs/bringup/cross-title.md`, "Proven one-word buffer fills
 recorded as transfer fills"). Afterwards:
 
 - Every exact live color-image alias of the filled range is prevalidated
-  before any image clear: render targets and sampled texture copies whose
-  range equals the buffer range. Partial (containing or crossing) aliases and
-  other object types fail closed. Each alias must be single-sample, cover the
+  before any image clear: render targets, sampled texture copies and storage
+  images whose range equals the buffer range. Partial (containing or
+  crossing) aliases and other object types fail closed. A storage image keeps
+  the general layout and counts as written, like a storage bind that lets a
+  dispatch write it, so copies taken from its bytes earlier are older than
+  it. Each alias must be single-sample, cover the
   complete range, and use a format whose texel repeats exactly within each
   16-byte word quad: RGBA32F (the quad is one texel, red at the lowest
   address), RGBA16F (two texels per quad) or RGBA8/BGRA8 UNORM/sRGB and R32F
-  (four texels per quad). Because every texel of every level and layer
+  (four texels per quad). An all-zero fill decodes to zero in every
+  uncompressed format. Because every texel of every level and layer
   holds the same value, the clear is independent of tiling. sRGB images are
   cleared with the decoded linear value so the stored bytes match the guest
   write. The clear is ordered in the same recording and the image's defined
@@ -55,7 +59,12 @@ with propagation the frames match the earlier clear-on-rebind captures. The
 robot platformer resets a 1x1 RGBA32F exposure-state texture with this kernel
 (`(1, -1, 0.5, 0.18)`); without the RGBA32F alias the texture stayed zero, the
 exposure pass wrote zero and the final composite multiplied the whole 3D scene
-by it, leaving only the UI visible.
+by it, leaving only the UI visible. The same title zeroes the 128x128 R32_UINT
+head grid of a per-cell linked list with this kernel every frame; a pixel
+shader then links nodes into it through a storage image. While storage-image
+aliases refused the fill, the grid kept the previous frame's heads, a list
+walk cycled and the device was lost
+(`docs/titles/robot-platformer.md`, 2026-12-04).
 
 This is not general buffer/image coherence or support for other clear kernels,
 compressed formats, partial fills or arbitrary alias topologies.

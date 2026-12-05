@@ -179,7 +179,10 @@ startup samples above 50/100 ms fell from 14/9 to 11/7; the single multi-second
 loading interval remained in both runs and is therefore not attributed to the
 cache. The synchronous Vulkan-cache checkpoint was also measured directly:
 0.081 ms cold and 0.341 ms warm in this pair, too small to justify another
-writer solely for frame-time improvement.
+writer solely for frame-time improvement. With a 76.5 MB blob on a slow cache volume
+the first checkpoint of a session took 271-319 ms on the thread that missed
+(2026-11-21, `docs/titles/robot-platformer.md`), dominated by the file write;
+it now runs off the recording thread (05afcbc25).
 
 ### Redundant hashes on GPU-owned surfaces
 
@@ -3332,6 +3335,21 @@ against the same correct gameplay capture.
   worse; removing every rendezvous still leaves 1740 fills; relaxed exchange
   ordering removes fences but no fills. The spills are the guest's live
   ranges at 128 registers. Record: `docs/titles/robot-platformer.md`.
+- Crash-site white blotches and the ghost in the wall shadow (2026-12-05,
+  PPSA21567 - ASTRO BOT; ghost fixed, blotches open). Excluded:
+  - the bindless T# origin memo: 2.12 M memo-free collections matched;
+  - the bindless heap cache for the rock draws: no draw used it in a
+    one-present census at the wall (182 draws, part of a frame) nor in a
+    three-present census of a patched run (1099 draws);
+  - for the ghost, in runs that showed it: the volumetric chain's depth seeds.
+
+  The ghost was fixed. The translator passed a sampled cube face id
+  (`slice * 8 + face`) as the 2D-array layer (`slice * 6 + face`), so the
+  lighting pass read the wrong local probe cube for its ambient term. On the
+  way, atlas layer 1, the atlas alpha term, conservative rasterization, DMA
+  into the atlas and the screen-space reflection chain were each excluded.
+  The never-written atlas layer 1 and the blotches remain open. Record:
+  `docs/titles/robot-platformer.md`.
 
 ## Validation gate for the next change
 

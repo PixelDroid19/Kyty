@@ -1,3 +1,6 @@
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include "Emulator/Graphics/ShaderComputeWaveRuntime.h"
 
 #include <limits>
@@ -141,6 +144,7 @@ constexpr uint32_t kGen5AllowedNativeBits = kComputeShaderEnable | kOrderMode | 
 	layout_request.lane_order    = request.lane_order;
 	// Wave64 allocates VGPRs in granules of 4.
 	layout_request.vgprs = (request.vgpr_granules + 1u) * 4u;
+	layout_request.sgprs = (request.sgpr_granules + 1u) * 8u;
 
 	ShaderComputeWaveLayout split {};
 	auto                    result = LayoutResult(ShaderBuildSplitComputeWaveLayout(layout_request, capabilities, &split));
@@ -297,6 +301,7 @@ ShaderComputeWavePreflightResult ShaderBuildComputeWaveDispatchPlan(const Shader
 		split_request.lane_order = ShaderGuestLaneOrder::LinearXFirst;
 		// Wave32 allocates VGPRs in granules of 8.
 		split_request.vgprs = (request.vgpr_granules + 1u) * 8u;
+		split_request.sgprs = (request.sgpr_granules + 1u) * 8u;
 		candidate.wave32_split_valid =
 		    ShaderBuildSplitComputeWaveLayout(split_request, capabilities, &candidate.wave32_split_layout) ==
 		    ShaderComputeWaveLayoutStatus::Supported;

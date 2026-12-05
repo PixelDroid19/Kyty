@@ -5,9 +5,11 @@
 #include "ShaderSpirvLds.h"
 #include "ShaderSpirvTemplates.h"
 #include "ShaderStorageAnalysis.h"
+#include "ShaderLaneFlow.h"
 
 #include "Emulator/Config.h"
 #include "Emulator/Graphics/GdsRange.h"
+#include "Emulator/Graphics/ShaderBufferFormat.h"
 #include "Emulator/Graphics/Objects/VulkanImageFormat.h"
 #include "Emulator/Graphics/ShaderComputeWaveAnalysis.h"
 #include "Emulator/Graphics/ShaderComputeWaveLds.h"
@@ -20,6 +22,7 @@
 #ifdef KYTY_EMU_ENABLED
 
 namespace Kyty::Libs::Graphics {
+
 
 static String8 GetBufferOffsetIntConstant(Spirv* spirv, ShaderOperand op)
 {
@@ -47,7 +50,8 @@ static String8 GetBufferOffsetIntConstant(Spirv* spirv, ShaderOperand op)
 enum class BufferAddressRangeCheck
 {
 	None,
-	RawZeroRecord,
+	// The V#'s OOB_SELECT bounds: out-of-range reads return zero and writes are dropped.
+	GuestBounds,
 };
 
 static constexpr uint32_t SPIRV_SCOPE_DEVICE             = 1;
@@ -76,8 +80,25 @@ static bool buffer_reads_by_address(const Spirv* spirv, const ShaderInstruction&
 {
 	const auto* bind   = spirv->GetBindInfo();
 	const auto* vertex = spirv->GetVsInputInfo();
+	if (bind == nullptr || !bind->storage_address_used)
+	{
+		return false;
+	}
+	if (inst.src_num > resource_operand && inst.src[resource_operand].type == ShaderOperandType::Sgpr)
+	{
+		for (const auto& record: bind->dynamic_sloads.records)
+		{
+			if (record.kind == ShaderDynamicSLoadResourceKind::StorageBuffer &&
+			    record.destination_register == inst.src[resource_operand].register_id && inst.pc > record.instruction_pc &&
+			    inst.pc <= record.last_consumer_pc)
+			{
+				return record.resource_index >= 0 && record.resource_index < bind->storage_buffers.buffers_num &&
+				       bind->storage_buffers.by_address[record.resource_index];
+			}
+		}
+	}
 	// A consumer whose register no longer holds the bound V# reads its own V#.
-	if (bind == nullptr || !bind->storage_address_used || ShaderBufferConsumerRedefinesDescriptor(*bind, inst) ||
+	if (ShaderBufferConsumerRedefinesDescriptor(*bind, inst) ||
 	    std::find(bind->slot_only_consumers.begin(), bind->slot_only_consumers.end(), inst.pc) != bind->slot_only_consumers.end() ||
 	    ShaderIsDynamicVectorStorageConsumer(*bind, inst) || ShaderIsDynamicScalarStorageConsumer(*bind, inst))
 	{
@@ -91,6 +112,8 @@ static bool buffer_reads_by_address(const Spirv* spirv, const ShaderInstruction&
 // Materialize a descriptor-driven byte address into the legacy buffer helper
 // scratch arguments. All MUBUF/MTBUF users share this so index/offset ordering
 // and the Gen5 swizzle equation cannot drift between loads and stores.
+static bool buffer_descriptor_is_runtime(const Spirv* spirv, const ShaderInstruction& inst);
+
 static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& inst, int instruction_index,
                                       uint32_t component_byte_offset, uint32_t access_size_bytes,
                                       BufferAddressRangeCheck range_check, BufferAddressSetup* setup,
@@ -110,6 +133,13 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
 		EXIT("instruction %d (type %d) reads a V# row that holds a device address\n", instruction_index,
 		     static_cast<int>(inst.type));
 	}
+	// Word 0 of a V# that no binding describes is a guest base, an out-of-range slot index; only the vertex
+	// stream resolve below handles one.
+	const auto* stream_input = spirv->GetVsInputInfo();
+	if (!(resolve_streams && stream_input != nullptr && stream_input->fetch_embedded) && buffer_descriptor_is_runtime(spirv, inst))
+	{
+		return false;
+	}
 
 	const auto descriptor0 = operand_variable_to_str(inst.src[1], 0);
 	const auto descriptor1 = operand_variable_to_str(inst.src[1], 1);
@@ -123,25 +153,10 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
 	const auto make_name = [&tag](const char* prefix) { return String8::FromPrintf("%s_%s", prefix, tag.c_str()); };
 	const auto make_id = [](const String8& name) { return String8::FromPrintf("%%%s", name.c_str()); };
 
-	String8 range_guard;
-	setup->access_enabled = "";
-	if (range_check == BufferAddressRangeCheck::RawZeroRecord)
+	const auto descriptor2 = operand_variable_to_str(inst.src[1], 2);
+	if (range_check == BufferAddressRangeCheck::GuestBounds && descriptor2.type != SpirvType::Uint)
 	{
-		const auto descriptor2 = operand_variable_to_str(inst.src[1], 2);
-		if (descriptor2.type != SpirvType::Uint)
-		{
-			return false;
-		}
-
-		const auto access_enabled_name = make_name("buf_addr_access_enabled");
-		setup->access_enabled          = make_id(access_enabled_name);
-		range_guard = String8(R"(
-        %buf_addr_desc2_<tag> = OpLoad %uint %<desc2>
-        %buf_addr_records_empty_<tag> = OpIEqual %bool %buf_addr_desc2_<tag> %uint_0
-        %buf_addr_access_enabled_<tag> = OpLogicalNot %bool %buf_addr_records_empty_<tag>
-)")
-		                  .ReplaceStr("<tag>", tag)
-		                  .ReplaceStr("<desc2>", descriptor2.value);
+		return false;
 	}
 
 	String8 index_load;
@@ -207,6 +222,103 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
 		                    .ReplaceStr("<offset>", offset_id)
 		                    .ReplaceStr("<voffset>", vector_offset_id);
 		offset_id = make_id(offset_name);
+	}
+
+	// Only a V# the host rewrote to a bound slot carries in word 1's address bits the bytes its binding
+	// starts below the guest base. A live V# keeps the guest base there, and a by-address row the
+	// device address: neither may move the offset.
+	String8    slot_sub_offset;
+	const auto field_mask = spirv->GetConstantUint(0xffff0000u);
+	if (field_mask == "unknown_uint_constant")
+	{
+		return false;
+	}
+	const auto* slot_bind = spirv->GetBindInfo();
+	if (slot_bind != nullptr && slot_bind->storage_buffers.buffers_num > 0 && !buffer_reads_by_address(spirv, inst))
+	{
+		const auto bound_id = spirv->GetConstantUint(static_cast<uint32_t>(slot_bind->storage_buffers.buffers_num));
+		if (bound_id == "unknown_uint_constant")
+		{
+			return false;
+		}
+		slot_sub_offset = String8(R"(
+        %buf_addr_bound_slot_<tag> = OpULessThan %bool %buf_addr_desc0_<tag> %<bound>
+        %buf_addr_desc1_fields_<tag> = OpBitwiseAnd %uint %buf_addr_desc1_<tag> %<field_mask>
+        %buf_addr_desc1_sub_<tag> = OpSelect %uint %buf_addr_bound_slot_<tag> %buf_addr_desc1_<tag> %buf_addr_desc1_fields_<tag>
+)")
+		                      .ReplaceStr("<tag>", tag)
+		                      .ReplaceStr("<bound>", bound_id)
+		                      .ReplaceStr("<field_mask>", field_mask);
+	} else
+	{
+		slot_sub_offset = String8("        %buf_addr_desc1_sub_<tag> = OpBitwiseAnd %uint %buf_addr_desc1_<tag> %<field_mask>\n")
+		                      .ReplaceStr("<tag>", tag)
+		                      .ReplaceStr("<field_mask>", field_mask);
+	}
+
+	String8 range_guard;
+	setup->access_enabled = "";
+	if (range_check == BufferAddressRangeCheck::GuestBounds)
+	{
+		const auto access_size_id = spirv->GetConstantUint(access_size_bytes);
+		const auto select_shift   = spirv->GetConstantUint(28);
+		if (access_size_id == "unknown_uint_constant" || select_shift == "unknown_uint_constant")
+		{
+			return false;
+		}
+		setup->access_enabled = make_id(make_name("buf_addr_access_enabled"));
+		// RDNA2 ISA table 35, OOB_SELECT in word 3 bits 28-29: 0 index >= NUM_RECORDS or offset >= stride,
+		// 1 index >= NUM_RECORDS, 2 NUM_RECORDS == 0, 3 index >= NUM_RECORDS or offset + payload > stride
+		// when swizzled, else the byte range past NUM_RECORDS less the scalar offset. The index includes
+		// ADD_TID like the address does; the offset excludes the scalar offset.
+		range_guard = String8(R"(
+        %buf_addr_desc2_<tag> = OpLoad %uint %<desc2>
+        %buf_addr_oob_sh_<tag> = OpShiftRightLogical %uint %buf_addr_desc3_<tag> %<shift28>
+        %buf_addr_oob_sel_<tag> = OpBitwiseAnd %uint %buf_addr_oob_sh_<tag> %uint_3
+        %buf_addr_chk_stride_sh_<tag> = OpShiftRightLogical %uint %buf_addr_desc1_<tag> %uint_16
+        %buf_addr_chk_stride_<tag> = OpBitwiseAnd %uint %buf_addr_chk_stride_sh_<tag> %uint_0x00003fff
+        %buf_addr_chk_tid_f_<tag> = OpBitwiseAnd %uint %buf_addr_desc3_<tag> %uint_0x00800000
+        %buf_addr_chk_tid_<tag> = OpINotEqual %bool %buf_addr_chk_tid_f_<tag> %uint_0
+        %buf_addr_chk_lane_<tag> = OpLoad %uint %gl_SubgroupInvocationID
+        %buf_addr_chk_lane_m_<tag> = OpBitwiseAnd %uint %buf_addr_chk_lane_<tag> %uint_63
+        %buf_addr_chk_index_tid_<tag> = OpIAdd %uint <index> %buf_addr_chk_lane_m_<tag>
+        %buf_addr_chk_index_<tag> = OpSelect %uint %buf_addr_chk_tid_<tag> %buf_addr_chk_index_tid_<tag> <index>
+        %buf_addr_index_out_<tag> = OpUGreaterThanEqual %bool %buf_addr_chk_index_<tag> %buf_addr_desc2_<tag>
+        %buf_addr_offset_out_<tag> = OpUGreaterThanEqual %bool <offset> %buf_addr_chk_stride_<tag>
+        %buf_addr_out0_<tag> = OpLogicalOr %bool %buf_addr_index_out_<tag> %buf_addr_offset_out_<tag>
+        %buf_addr_out2_<tag> = OpIEqual %bool %buf_addr_desc2_<tag> %uint_0
+        %buf_addr_end_<tag> = OpIAdd %uint <offset> %<size>
+        %buf_addr_past_stride_<tag> = OpUGreaterThan %bool %buf_addr_end_<tag> %buf_addr_chk_stride_<tag>
+        %buf_addr_out3_swz_<tag> = OpLogicalOr %bool %buf_addr_index_out_<tag> %buf_addr_past_stride_<tag>
+        %buf_addr_lin_i_<tag> = OpIMul %uint %buf_addr_chk_index_<tag> %buf_addr_chk_stride_<tag>
+        %buf_addr_lin_<tag> = OpIAdd %uint %buf_addr_lin_i_<tag> <offset>
+        %buf_addr_lin_end_<tag> = OpIAdd %uint %buf_addr_lin_<tag> %<size>
+        %buf_addr_lin_wrap_<tag> = OpULessThan %bool %buf_addr_lin_end_<tag> %buf_addr_lin_<tag>
+        %buf_addr_soff_out_<tag> = OpUGreaterThan %bool <soffset> %buf_addr_desc2_<tag>
+        %buf_addr_room_<tag> = OpISub %uint %buf_addr_desc2_<tag> <soffset>
+        %buf_addr_past_room_<tag> = OpUGreaterThan %bool %buf_addr_lin_end_<tag> %buf_addr_room_<tag>
+        %buf_addr_out3_raw_a_<tag> = OpLogicalOr %bool %buf_addr_soff_out_<tag> %buf_addr_past_room_<tag>
+        %buf_addr_out3_raw_<tag> = OpLogicalOr %bool %buf_addr_out3_raw_a_<tag> %buf_addr_lin_wrap_<tag>
+        %buf_addr_swz_f_<tag> = OpBitwiseAnd %uint %buf_addr_desc1_<tag> %uint_0x80000000
+        %buf_addr_swz_on_<tag> = OpINotEqual %bool %buf_addr_swz_f_<tag> %uint_0
+        %buf_addr_stride_nz_<tag> = OpINotEqual %bool %buf_addr_chk_stride_<tag> %uint_0
+        %buf_addr_swz_<tag> = OpLogicalAnd %bool %buf_addr_swz_on_<tag> %buf_addr_stride_nz_<tag>
+        %buf_addr_out3_<tag> = OpSelect %bool %buf_addr_swz_<tag> %buf_addr_out3_swz_<tag> %buf_addr_out3_raw_<tag>
+        %buf_addr_sel0_<tag> = OpIEqual %bool %buf_addr_oob_sel_<tag> %uint_0
+        %buf_addr_sel1_<tag> = OpIEqual %bool %buf_addr_oob_sel_<tag> %uint_1
+        %buf_addr_sel2_<tag> = OpIEqual %bool %buf_addr_oob_sel_<tag> %uint_2
+        %buf_addr_out23_<tag> = OpSelect %bool %buf_addr_sel2_<tag> %buf_addr_out2_<tag> %buf_addr_out3_<tag>
+        %buf_addr_out123_<tag> = OpSelect %bool %buf_addr_sel1_<tag> %buf_addr_index_out_<tag> %buf_addr_out23_<tag>
+        %buf_addr_out_<tag> = OpSelect %bool %buf_addr_sel0_<tag> %buf_addr_out0_<tag> %buf_addr_out123_<tag>
+        %buf_addr_access_enabled_<tag> = OpLogicalNot %bool %buf_addr_out_<tag>
+)")
+		                  .ReplaceStr("<tag>", tag)
+		                  .ReplaceStr("<desc2>", descriptor2.value)
+		                  .ReplaceStr("<shift28>", select_shift)
+		                  .ReplaceStr("<size>", access_size_id)
+		                  .ReplaceStr("<index>", index_id)
+		                  .ReplaceStr("<offset>", offset_id)
+		                  .ReplaceStr("<soffset>", make_id(scalar_offset_name));
 	}
 
 	// desc0 is a rewritten slot only when it is strictly less than the bound
@@ -400,8 +512,9 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
         %buf_addr_desc0_<tag> = OpLoad %uint %<desc0>
         %buf_addr_desc1_<tag> = OpLoad %uint %<desc1>
         %buf_addr_desc3_<tag> = OpLoad %uint %<desc3>
+<slot_sub_offset>
 <range_guard>
-        %buf_addr_<tag> = OpFunctionCall %uint %buffer_raw_address <index_value> <offset_value> <soffset_value> %buf_addr_desc1_<tag> %buf_addr_desc3_<tag>
+        %buf_addr_<tag> = OpFunctionCall %uint %buffer_raw_address <index_value> <offset_value> <soffset_value> %buf_addr_desc1_sub_<tag> %buf_addr_desc3_<tag>
 <access_size_setup>
 <live_resolve>
 <live_access_guard>
@@ -439,6 +552,7 @@ static bool emit_buffer_address_setup(Spirv* spirv, const ShaderInstruction& ins
 	                     .ReplaceStr("<desc0>", descriptor0.value)
 	                     .ReplaceStr("<desc1>", descriptor1.value)
 	                     .ReplaceStr("<desc3>", descriptor3.value)
+	                     .ReplaceStr("<slot_sub_offset>", slot_sub_offset)
 	                     .ReplaceStr("<range_guard>", range_guard)
 	                     .ReplaceStr("<access_size_setup>", access_size_setup)
 	                     .ReplaceStr("<live_resolve>", live_resolve)
@@ -464,13 +578,30 @@ static bool emit_address_words(Spirv* spirv, const ShaderInstruction& inst, cons
 {
 	const auto all  = spirv->GetConstantUint(dwords * 4u);
 	const auto zero = type == SpirvType::Float ? spirv->GetConstantFloat(0.0f) : spirv->GetConstantUint(0u);
+	const auto u0   = spirv->GetConstantUint(0u);
+	const auto u1   = spirv->GetConstantUint(1u);
+	const auto u2   = spirv->GetConstantUint(2u);
+	const auto u4   = spirv->GetConstantUint(4u);
+	const auto u8   = spirv->GetConstantUint(8u);
+	const auto u12  = spirv->GetConstantUint(12u);
 	if (dwords == 0u || dwords > 16u || all == "unknown_uint_constant" || zero == "unknown_float_constant" ||
-	    zero == "unknown_uint_constant")
+	    zero == "unknown_uint_constant" || u0 == "unknown_uint_constant" || u1 == "unknown_uint_constant" ||
+	    u2 == "unknown_uint_constant" || u4 == "unknown_uint_constant" || u8 == "unknown_uint_constant" ||
+	    u12 == "unknown_uint_constant")
 	{
 		return false;
 	}
 	const char* value_type = type == SpirvType::Float ? "float" : "uint";
 	const auto  t          = tag.c_str();
+	SpirvValue  dsts[16];
+	for (uint32_t word = 0; word < dwords; word++)
+	{
+		dsts[word] = operand_variable_to_str(inst.dst, static_cast<int>(word));
+		if (dsts[word].type != type)
+		{
+			return false;
+		}
+	}
 	*body += String8(R"(
 %<t>_off64 = OpUConvert %ulong <off>
 %<t>_addr = OpIAdd %ulong <base> %<t>_off64
@@ -487,49 +618,162 @@ OpBranchConditional %<t>_in %<t>_whole %<t>_part
 	             .ReplaceStr("<off>", off)
 	             .ReplaceStr("<bytes>", bytes)
 	             .ReplaceStr("<all>", all);
+	for (uint32_t word = 0; word < dwords; word++)
+	{
+		*body += String8(R"(%<t>_a<w> = OpIAdd %ulong %<t>_addr %gda_u64_<bytes>
+%<t>_p<w> = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %<t>_a<w>
+%<t>_w<w> = OpLoad %uint %<t>_p<w> Aligned 4
+%<t>_v<w> = OpBitcast %<type> %<t>_w<w>
+OpStore %<dst> %<t>_v<w>
+)")
+		             .ReplaceStr("<t>", tag)
+		             .ReplaceStr("<w>", String8::FromPrintf("%u", word))
+		             .ReplaceStr("<bytes>", String8::FromPrintf("%u", word * 4u))
+		             .ReplaceStr("<type>", value_type)
+		             .ReplaceStr("<dst>", dsts[word].value);
+	}
 	String8 part;
 	for (uint32_t word = 0; word < dwords; word++)
 	{
-		const auto dst  = operand_variable_to_str(inst.dst, static_cast<int>(word));
-		const auto need = spirv->GetConstantUint(word * 4u + 4u);
-		if (dst.type != type || need == "unknown_uint_constant")
+		part += String8::FromPrintf("OpStore %%%s %%%s\n", dsts[word].value.c_str(), zero.c_str());
+	}
+	if (dwords >= 2u && dwords <= 4u)
+	{
+		// In the partial branch at most dwords - 1 leading words fit (4 <= bytes - off < dwords * 4).
+		// Emit a straight-line cascade instead of a loop so drivers avoid loop setup and extra spills.
+		String8 tail;
+		if (dwords == 3u)
 		{
-			return false;
-		}
-		const auto load = [&](const char* name)
-		{
-			return String8(R"(%<t>_<n>a<w> = OpIAdd %ulong %<t>_addr %gda_u64_<bytes>
-%<t>_<n>p<w> = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %<t>_<n>a<w>
-%<t>_<n>w<w> = OpLoad %uint %<t>_<n>p<w> Aligned 4
-%<t>_<n>v<w> = OpBitcast %<type> %<t>_<n>w<w>
-OpStore %<dst> %<t>_<n>v<w>
+			tail = String8(R"(%<t>_prem = OpISub %uint <bytes> <off>
+%<t>_pin1 = OpUGreaterThanEqual %bool %<t>_prem %<u8>
+OpSelectionMerge %<t>_pm1 None
+OpBranchConditional %<t>_pin1 %<t>_pl1 %<t>_pm1
+%<t>_pl1 = OpLabel
+%<t>_pa1 = OpIAdd %ulong %<t>_addr %gda_u64_4
+%<t>_pp1 = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %<t>_pa1
+%<t>_pw1 = OpLoad %uint %<t>_pp1 Aligned 4
+%<t>_pv1 = OpBitcast %<type> %<t>_pw1
+OpStore %<dst1> %<t>_pv1
+OpBranch %<t>_pm1
+%<t>_pm1 = OpLabel
 )")
-			    .ReplaceStr("<t>", tag)
-			    .ReplaceStr("<n>", name)
-			    .ReplaceStr("<w>", String8::FromPrintf("%u", word))
-			    .ReplaceStr("<bytes>", String8::FromPrintf("%u", word * 4u))
-			    .ReplaceStr("<type>", value_type)
-			    .ReplaceStr("<dst>", dst.value);
-		};
-		*body += load("");
-		// A partly backed access: the backed leading words load one at a time.
-		part += String8(R"(%<t>_room<w> = OpUGreaterThanEqual %bool <bytes> %<need>
-%<t>_last<w> = OpISub %uint <bytes> %<need>
-%<t>_fits<w> = OpULessThanEqual %bool <off> %<t>_last<w>
-%<t>_in<w> = OpLogicalAnd %bool %<t>_room<w> %<t>_fits<w>
-OpSelectionMerge %<t>_pmerge<w> None
-OpBranchConditional %<t>_in<w> %<t>_pload<w> %<t>_pzero<w>
-%<t>_pload<w> = OpLabel
+			           .ReplaceStr("<t>", tag)
+			           .ReplaceStr("<bytes>", bytes)
+			           .ReplaceStr("<off>", off)
+			           .ReplaceStr("<u8>", u8)
+			           .ReplaceStr("<type>", value_type)
+			           .ReplaceStr("<dst1>", dsts[1].value);
+		} else if (dwords == 4u)
+		{
+			tail = String8(R"(%<t>_prem = OpISub %uint <bytes> <off>
+%<t>_pin1 = OpUGreaterThanEqual %bool %<t>_prem %<u8>
+OpSelectionMerge %<t>_pm1 None
+OpBranchConditional %<t>_pin1 %<t>_pl1 %<t>_pm1
+%<t>_pl1 = OpLabel
+%<t>_pa1 = OpIAdd %ulong %<t>_addr %gda_u64_4
+%<t>_pp1 = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %<t>_pa1
+%<t>_pw1 = OpLoad %uint %<t>_pp1 Aligned 4
+%<t>_pv1 = OpBitcast %<type> %<t>_pw1
+OpStore %<dst1> %<t>_pv1
+%<t>_pin2 = OpUGreaterThanEqual %bool %<t>_prem %<u12>
+OpSelectionMerge %<t>_pm2 None
+OpBranchConditional %<t>_pin2 %<t>_pl2 %<t>_pm2
+%<t>_pl2 = OpLabel
+%<t>_pa2 = OpIAdd %ulong %<t>_addr %gda_u64_8
+%<t>_pp2 = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %<t>_pa2
+%<t>_pw2 = OpLoad %uint %<t>_pp2 Aligned 4
+%<t>_pv2 = OpBitcast %<type> %<t>_pw2
+OpStore %<dst2> %<t>_pv2
+OpBranch %<t>_pm2
+%<t>_pm2 = OpLabel
+OpBranch %<t>_pm1
+%<t>_pm1 = OpLabel
+)")
+			           .ReplaceStr("<t>", tag)
+			           .ReplaceStr("<bytes>", bytes)
+			           .ReplaceStr("<off>", off)
+			           .ReplaceStr("<u8>", u8)
+			           .ReplaceStr("<u12>", u12)
+			           .ReplaceStr("<type>", value_type)
+			           .ReplaceStr("<dst1>", dsts[1].value)
+			           .ReplaceStr("<dst2>", dsts[2].value);
+		}
+		part += String8(R"(%<t>_room0 = OpUGreaterThanEqual %bool <bytes> %<u4>
+%<t>_last0 = OpISub %uint <bytes> %<u4>
+%<t>_fits0 = OpULessThanEqual %bool <off> %<t>_last0
+%<t>_in0 = OpLogicalAnd %bool %<t>_room0 %<t>_fits0
+OpSelectionMerge %<t>_pmerge0 None
+OpBranchConditional %<t>_in0 %<t>_pload0 %<t>_pmerge0
+%<t>_pload0 = OpLabel
+%<t>_pp0 = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %<t>_addr
+%<t>_pw0 = OpLoad %uint %<t>_pp0 Aligned 4
+%<t>_pv0 = OpBitcast %<type> %<t>_pw0
+OpStore %<dst0> %<t>_pv0
+<tail>OpBranch %<t>_pmerge0
+%<t>_pmerge0 = OpLabel
 )")
 		            .ReplaceStr("<t>", tag)
-		            .ReplaceStr("<w>", String8::FromPrintf("%u", word))
 		            .ReplaceStr("<bytes>", bytes)
 		            .ReplaceStr("<off>", off)
-		            .ReplaceStr("<need>", need);
-		part += load("p");
-		part += String8::FromPrintf("OpBranch %%%s_pmerge%u\n%%%s_pzero%u = OpLabel\nOpStore %%%s %%%s\nOpBranch %%%s_pmerge%u\n"
-		                            "%%%s_pmerge%u = OpLabel\n",
-		                            t, word, t, word, dst.value.c_str(), zero.c_str(), t, word, t, word);
+		            .ReplaceStr("<u4>", u4)
+		            .ReplaceStr("<type>", value_type)
+		            .ReplaceStr("<dst0>", dsts[0].value)
+		            .ReplaceStr("<tail>", tail);
+	} else if (dwords > 4u)
+	{
+		// Keep partial-OOB handling in a non-unrolled loop (one load instead of dwords unrolled branches).
+		// Because the whole-range check failed, backed leading words satisfy 1 <= ((bytes - off) >> 2) < dwords.
+		String8 sw_cases;
+		String8 sw_blocks;
+		for (uint32_t word = 0; word + 1u < dwords; word++)
+		{
+			sw_cases += String8::FromPrintf(" %u %%%s_sw%u", word, t, word);
+			sw_blocks += String8::FromPrintf("%%%s_sw%u = OpLabel\nOpStore %%%s %%%s_pv\nOpBranch %%%s_psend\n", t, word,
+			                                 dsts[word].value.c_str(), t, t);
+		}
+		part += String8(R"(%<t>_proom = OpUGreaterThanEqual %bool <bytes> %<u4>
+%<t>_plast = OpISub %uint <bytes> %<u4>
+%<t>_pfits = OpULessThanEqual %bool <off> %<t>_plast
+%<t>_pany = OpLogicalAnd %bool %<t>_proom %<t>_pfits
+OpSelectionMerge %<t>_pfin None
+OpBranchConditional %<t>_pany %<t>_plpre %<t>_pfin
+%<t>_plpre = OpLabel
+%<t>_prem = OpISub %uint <bytes> <off>
+%<t>_pnw = OpShiftRightLogical %uint %<t>_prem %<u2>
+OpBranch %<t>_ploop
+%<t>_ploop = OpLabel
+%<t>_pw = OpPhi %uint %<u0> %<t>_plpre %<t>_pwnext %<t>_pcont
+OpLoopMerge %<t>_pexit %<t>_pcont DontUnroll
+OpBranch %<t>_pbody
+%<t>_pbody = OpLabel
+%<t>_pwsh = OpShiftLeftLogical %uint %<t>_pw %<u2>
+%<t>_pw64 = OpUConvert %ulong %<t>_pwsh
+%<t>_pwa = OpIAdd %ulong %<t>_addr %<t>_pw64
+%<t>_pwp = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %<t>_pwa
+%<t>_pwv = OpLoad %uint %<t>_pwp Aligned 4
+%<t>_pv = OpBitcast %<type> %<t>_pwv
+OpSelectionMerge %<t>_psend None
+OpSwitch %<t>_pw %<t>_psend<sw_cases>
+<sw_blocks>%<t>_psend = OpLabel
+OpBranch %<t>_pcont
+%<t>_pcont = OpLabel
+%<t>_pwnext = OpIAdd %uint %<t>_pw %<u1>
+%<t>_pmore = OpULessThan %bool %<t>_pwnext %<t>_pnw
+OpBranchConditional %<t>_pmore %<t>_ploop %<t>_pexit
+%<t>_pexit = OpLabel
+OpBranch %<t>_pfin
+%<t>_pfin = OpLabel
+)")
+		            .ReplaceStr("<t>", tag)
+		            .ReplaceStr("<bytes>", bytes)
+		            .ReplaceStr("<off>", off)
+		            .ReplaceStr("<u0>", u0)
+		            .ReplaceStr("<u1>", u1)
+		            .ReplaceStr("<u2>", u2)
+		            .ReplaceStr("<u4>", u4)
+		            .ReplaceStr("<type>", value_type)
+		            .ReplaceStr("<sw_cases>", sw_cases)
+		            .ReplaceStr("<sw_blocks>", sw_blocks);
 	}
 	*body += String8::FromPrintf("OpBranch %%%s_merge\n%%%s_part = OpLabel\n%sOpBranch %%%s_merge\n%%%s_merge = OpLabel\n", t, t,
 	                             part.c_str(), t, t);
@@ -621,7 +865,7 @@ static bool emit_gen5_raw_buffer_load(Spirv* spirv, const ShaderInstruction& ins
 
 	const bool         by_address = buffer_reads_by_address(spirv, inst);
 	BufferAddressSetup address_setup;
-	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, dwords * 4u, BufferAddressRangeCheck::RawZeroRecord,
+	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, dwords * 4u, BufferAddressRangeCheck::GuestBounds,
 	                               &address_setup, false, !by_address) ||
 	    address_setup.access_enabled.IsEmpty())
 	{
@@ -774,6 +1018,13 @@ static bool emit_guest_store_words(const ShaderInstruction& inst, const String8&
 	return true;
 }
 
+// GLC (MUBUF keeps it in buffer_return_old_value) or DLC on a buffer load: the load misses the per-CU caches
+// and rereads L2 (RDNA2 ISA 8.1.10), so it observes stores from other workgroups.
+static bool buffer_load_is_coherent(const ShaderInstruction& inst)
+{
+	return inst.buffer_return_old_value || (inst.buffer_flags & 0x08u) != 0u;
+}
+
 // Buffer load of `dwords` unconverted dwords through a V# that no binding
 // describes, read through guest device addressing; an access of
 // `access_bytes` out of range reads zero.
@@ -787,7 +1038,7 @@ static bool emit_guest_buffer_load(Spirv* spirv, const ShaderInstruction& inst, 
 	const auto tag = String8::FromPrintf("gbl_%d", instruction_index);
 	String8    source;
 	if (!emit_guest_buffer_access_begin(spirv, inst, tag, spirv->GetConstantUint(access_bytes), &source) ||
-	    !spirv->EmitGuestLoad(tag + "_lo", tag + "_hi", static_cast<int>(dwords), tag + "_g", &source) ||
+	    !spirv->EmitGuestLoad(tag + "_lo", tag + "_hi", static_cast<int>(dwords), tag + "_g", &source, buffer_load_is_coherent(inst)) ||
 	    !emit_guest_store_words(inst, tag + "_g", dwords, &source) || !emit_guest_buffer_access_end(spirv, inst, tag, dwords, &source))
 	{
 		return false;
@@ -796,12 +1047,323 @@ static bool emit_guest_buffer_load(Spirv* spirv, const ShaderInstruction& inst, 
 	return true;
 }
 
+// A MUBUF store that writes through guest device addressing
+// (ShaderBufferStoreUsesGuestAddress) in a stage that reports its stores.
+static bool buffer_store_is_guest_addressed(const Spirv* spirv, const ShaderInstruction& inst)
+{
+	const auto* bind = spirv->GetBindInfo();
+	return spirv->UsesGuestDeviceStore() && bind != nullptr && ShaderBufferStoreUsesGuestAddress(*bind, inst);
+}
+
+
+// MUBUF store through a V# that no binding describes, written through guest
+// device addressing (guest_device_store): the low `value_bytes` (1, 2 or 4) of
+// each of the first `components` values, or with value_bytes 0 the element the
+// V#'s format encodes from them. An inactive lane, an access out of range (RDNA2 ISA
+// 8.1.5, as for a bound V#) or a store no writable guest import holds writes nothing.
+static bool emit_guest_buffer_store(Spirv* spirv, const ShaderInstruction& inst, int instruction_index, uint32_t components,
+                                    uint32_t value_bytes, String8* dst_source)
+{
+	if (components == 0 || components > 4u || inst.src_num < 3 || inst.src[1].size < 4)
+	{
+		return false;
+	}
+	const auto tag    = String8::FromPrintf("gbs_%d", instruction_index);
+	const bool format = value_bytes == 0;
+	String8    source;
+	String8    value_ids;
+	for (uint32_t component = 0; component < 4; component++)
+	{
+		if (component >= components)
+		{
+			value_ids += " %" + spirv->GetConstantUint(0u);
+			continue;
+		}
+		const auto value = operand_variable_to_str(inst.dst, static_cast<int>(component));
+		if (value.type != SpirvType::Float)
+		{
+			return false;
+		}
+		source += String8::FromPrintf("%%%s_f%u = OpLoad %%float %%%s\n%%%s_u%u = OpBitcast %%uint %%%s_f%u\n", tag.c_str(), component,
+		                              value.value.c_str(), tag.c_str(), component, tag.c_str(), component);
+		value_ids += String8::FromPrintf(" %%%s_u%u", tag.c_str(), component);
+	}
+	source += String8(R"(%<t>_exec = OpLoad %uint %exec_lo
+%<t>_active = OpINotEqual %bool %<t>_exec %uint_0
+OpSelectionMerge %<t>_done None
+OpBranchConditional %<t>_active %<t>_live %<t>_done
+%<t>_live = OpLabel
+)")
+	              .ReplaceStr("<t>", tag);
+	String8 size = spirv->GetConstantUint(value_bytes * components);
+	if (format)
+	{
+		source += String8(R"(%<t>_fd3 = OpLoad %uint %<desc3>
+%<t>_fmt_u = OpShiftRightLogical %uint %<t>_fd3 %<u12>
+%<t>_fmt = OpBitwiseAnd %uint %<t>_fmt_u %<u127>
+%<t>_bytes = OpFunctionCall %uint %gen5_buffer_format_bytes %<t>_fmt
+)")
+		              .ReplaceStr("<t>", tag)
+		              .ReplaceStr("<desc3>", operand_variable_to_str(inst.src[1], 3).value)
+		              .ReplaceStr("<u12>", spirv->GetConstantUint(12u))
+		              .ReplaceStr("<u127>", spirv->GetConstantUint(127u));
+		size = tag + "_bytes";
+	}
+	if (!emit_guest_buffer_access_begin(spirv, inst, tag, size, &source))
+	{
+		return false;
+	}
+	// An undecodable format has no bytes and, as on the bound path, writes
+	// nothing; it never reaches the table (the guest's null V# is one).
+	const String8 sized_begin = format ? R"(%<t>_sized = OpINotEqual %bool %<size> %uint_0
+OpSelectionMerge %<t>_written None
+OpBranchConditional %<t>_sized %<t>_write %<t>_written
+%<t>_write = OpLabel
+)"
+	                                   : "";
+	const String8 sized_end = format ? "OpBranch %<t>_written\n%<t>_written = OpLabel\n" : "";
+	source += (String8(R"(%<t>_values = OpCompositeConstruct %v4uint<values>
+<encode>)") + sized_begin + R"(%<t>_glo = OpUConvert %ulong %<t>_lo
+%<t>_ghi = OpUConvert %ulong %<t>_hi
+%<t>_ghs = OpShiftLeftLogical %ulong %<t>_ghi %uint_32
+%<t>_guest = OpBitwiseOr %ulong %<t>_ghs %<t>_glo
+%<t>_bytes64 = OpUConvert %ulong %<size>
+%<t>_device = OpFunctionCall %ulong %guest_device_store %<t>_guest %<t>_bytes64
+%<t>_hit = OpINotEqual %bool %<t>_device %gda_u64_0
+OpSelectionMerge %<t>_stored None
+OpBranchConditional %<t>_hit %<t>_store %<t>_miss
+%<t>_store = OpLabel
+%<t>_call = OpFunctionCall %void %gen5_guest_store_words %<t>_device %<size> %<t>_<words>
+OpBranch %<t>_stored
+%<t>_miss = OpLabel
+OpBranch %<t>_stored
+%<t>_stored = OpLabel
+)" + sized_end)
+	              .ReplaceStr("<encode>", format ? "%<t>_words = OpFunctionCall %v4uint %gen5_buffer_format_encode %<t>_values %<t>_fmt %<t>_fd3\n"
+	                                             : "")
+	              .ReplaceStr("<words>", format ? "words" : "values")
+	              .ReplaceStr("<values>", value_ids)
+	              .ReplaceStr("<size>", size)
+	              .ReplaceStr("<t>", tag);
+	// Nothing to zero: a store has no destination.
+	if (!emit_guest_buffer_access_end(spirv, inst, tag, 0, &source))
+	{
+		return false;
+	}
+	source += String8::FromPrintf("OpBranch %%%s_done\n%%%s_done = OpLabel\n", tag.c_str(), tag.c_str());
+	*dst_source += source;
+	return true;
+}
+
+// BUFFER_LOAD_USHORT through a V# that no binding describes: the dword holding
+// the short, and the next one when the short straddles them, read through guest
+// device addressing; an access out of range reads zero.
+// %<prefix>_result_<tag>: the loaded byte or short (zero-extended in %<prefix>_value_<tag>), sign-extended from
+// `bits` for buffer_load_sbyte / buffer_load_sshort (RDNA2 ISA 12.14).
+static String8 buffer_load_sign_extend(const ShaderInstruction& inst, const char* prefix, uint32_t bits)
+{
+	const bool sign_extend = inst.type == ShaderInstructionType::BufferLoadSbyte || inst.type == ShaderInstructionType::BufferLoadSshort;
+	if (!sign_extend)
+	{
+		return String8::FromPrintf("%%%s_result_<tag> = OpCopyObject %%uint %%%s_value_<tag>", prefix, prefix);
+	}
+	return String8::FromPrintf("%%%s_result_<tag> = OpBitFieldSExtract %%uint %%%s_value_<tag> %%uint_0 %%uint_%u", prefix, prefix, bits);
+}
+
+static bool emit_guest_buffer_load_ushort(Spirv* spirv, const ShaderInstruction& inst, int instruction_index, String8* dst_source)
+{
+	const auto dst = operand_variable_to_str(inst.dst);
+	if (!spirv->UsesGuestDeviceAddress() || dst.type != SpirvType::Float)
+	{
+		return false;
+	}
+	static constexpr const char* kNames[]  = {"<c0>", "<c3>", "<c4>", "<c8>", "<c16>", "<c24>", "<mask>"};
+	static constexpr uint32_t    kValues[] = {0u, 3u, 4u, 8u, 16u, 24u, 0xffffu};
+	const auto tag = String8::FromPrintf("gus_%d", instruction_index);
+	String8    source;
+	if (!emit_guest_buffer_access_begin(spirv, inst, tag, spirv->GetConstantUint(2u), &source))
+	{
+		return false;
+	}
+	String8 text = R"(%<t>_sb = OpBitwiseAnd %uint %<t>_lo %<c3>
+%<t>_alo = OpISub %uint %<t>_lo %<t>_sb
+%<t>_sh = OpShiftLeftLogical %uint %<t>_sb %<c3>
+)";
+	String8 cross = R"(%<t>_v0 = OpShiftRightLogical %uint %<t>_w_d0 %<t>_sh
+OpStore %temp_uint_0 %<t>_v0
+%<t>_cross = OpIEqual %bool %<t>_sh %<c24>
+OpSelectionMerge %<t>_xmerge None
+OpBranchConditional %<t>_cross %<t>_x %<t>_xmerge
+%<t>_x = OpLabel
+%<t>_nlo = OpIAdd %uint %<t>_alo %<c4>
+%<t>_nc_b = OpULessThan %bool %<t>_nlo %<t>_alo
+%<t>_nc = OpSelect %uint %<t>_nc_b %uint_1 %uint_0
+%<t>_nhi = OpIAdd %uint %<t>_hi %<t>_nc
+)";
+	String8 join = R"(%<t>_nsh = OpShiftLeftLogical %uint %<t>_n_d0 %<c8>
+%<t>_vx = OpBitwiseOr %uint %<t>_v0 %<t>_nsh
+OpStore %temp_uint_0 %<t>_vx
+OpBranch %<t>_xmerge
+%<t>_xmerge = OpLabel
+%<t>_v = OpLoad %uint %temp_uint_0
+%<t>_m = OpBitwiseAnd %uint %<t>_v %<mask>
+%<t>_f = OpBitcast %float %<t>_m
+OpStore %<dst> %<t>_f
+)";
+	if (inst.type == ShaderInstructionType::BufferLoadSshort)
+	{
+		join = join.ReplaceStr("OpBitwiseAnd %uint %<t>_v %<mask>", "OpBitFieldSExtract %uint %<t>_v %<c0> %<c16>");
+	}
+	for (size_t c = 0; c < std::size(kNames); ++c)
+	{
+		const auto id = spirv->GetConstantUint(kValues[c]);
+		if (id == "unknown_uint_constant")
+		{
+			return false;
+		}
+		text  = text.ReplaceStr(kNames[c], id);
+		cross = cross.ReplaceStr(kNames[c], id);
+		join  = join.ReplaceStr(kNames[c], id);
+	}
+	source += text.ReplaceStr("<t>", tag);
+	if (!spirv->EmitGuestLoad(tag + "_alo", tag + "_hi", 1, tag + "_w", &source, buffer_load_is_coherent(inst)))
+	{
+		return false;
+	}
+	source += cross.ReplaceStr("<t>", tag);
+	if (!spirv->EmitGuestLoad(tag + "_nlo", tag + "_nhi", 1, tag + "_n", &source, buffer_load_is_coherent(inst)))
+	{
+		return false;
+	}
+	source += join.ReplaceStr("<t>", tag).ReplaceStr("<dst>", dst.value);
+	if (!emit_guest_buffer_access_end(spirv, inst, tag, 1, &source))
+	{
+		return false;
+	}
+	*dst_source += source;
+	return true;
+}
+
+// BUFFER_LOAD_UBYTE / SBYTE through a V# that no binding describes: the byte of
+// the dword holding it, read through guest device addressing; an access out of
+// range reads zero.
+static bool emit_guest_buffer_load_ubyte(Spirv* spirv, const ShaderInstruction& inst, int instruction_index, String8* dst_source)
+{
+	const auto dst = operand_variable_to_str(inst.dst);
+	if (!spirv->UsesGuestDeviceAddress() || dst.type != SpirvType::Float)
+	{
+		return false;
+	}
+	static constexpr const char* kNames[]  = {"<c0>", "<c3>", "<c8>", "<mask>"};
+	static constexpr uint32_t    kValues[] = {0u, 3u, 8u, 0xffu};
+	const auto tag = String8::FromPrintf("gub_%d", instruction_index);
+	String8    source;
+	if (!emit_guest_buffer_access_begin(spirv, inst, tag, spirv->GetConstantUint(1u), &source))
+	{
+		return false;
+	}
+	String8 text = R"(%<t>_sb = OpBitwiseAnd %uint %<t>_lo %<c3>
+%<t>_alo = OpISub %uint %<t>_lo %<t>_sb
+%<t>_sh = OpShiftLeftLogical %uint %<t>_sb %<c3>
+)";
+	String8 value = inst.type == ShaderInstructionType::BufferLoadSbyte ? R"(%<t>_v = OpShiftRightLogical %uint %<t>_w_d0 %<t>_sh
+%<t>_m = OpBitFieldSExtract %uint %<t>_v %<c0> %<c8>
+%<t>_f = OpBitcast %float %<t>_m
+OpStore %<dst> %<t>_f
+)"
+	                                                                    : R"(%<t>_v = OpShiftRightLogical %uint %<t>_w_d0 %<t>_sh
+%<t>_m = OpBitwiseAnd %uint %<t>_v %<mask>
+%<t>_f = OpBitcast %float %<t>_m
+OpStore %<dst> %<t>_f
+)";
+	for (size_t c = 0; c < std::size(kNames); ++c)
+	{
+		const auto id = spirv->GetConstantUint(kValues[c]);
+		if (id == "unknown_uint_constant")
+		{
+			return false;
+		}
+		text  = text.ReplaceStr(kNames[c], id);
+		value = value.ReplaceStr(kNames[c], id);
+	}
+	source += text.ReplaceStr("<t>", tag);
+	if (!spirv->EmitGuestLoad(tag + "_alo", tag + "_hi", 1, tag + "_w", &source, buffer_load_is_coherent(inst)))
+	{
+		return false;
+	}
+	source += value.ReplaceStr("<t>", tag).ReplaceStr("<dst>", dst.value);
+	if (!emit_guest_buffer_access_end(spirv, inst, tag, 1, &source))
+	{
+		return false;
+	}
+	*dst_source += source;
+	return true;
+}
+
+// BUFFER_LOAD_FORMAT_D16: the four decoded components packed by pairs into the two destination VGPRs, low
+// half first (x, y then z, w). An integer format keeps each component's low 16 bits; every other format
+// converts its float result to binary16. BUFFER_LOAD_FORMAT_D16_HI_X writes x to the high half and keeps the
+// low half (RDNA2 ISA 12.14).
+static bool emit_gen5_d16_load_pack(Spirv* spirv, const ShaderInstruction& inst, uint32_t components, const String8& value,
+                                    const String8& format, const String8& tag, String8* source)
+{
+	*source += String8(R"(%<t>_d16n = OpFunctionCall %uint %gen5_buffer_format_number <format>
+%<t>_d16u = OpIEqual %bool %<t>_d16n %<uint>
+%<t>_d16s = OpIEqual %bool %<t>_d16n %<sint>
+%<t>_d16i = OpLogicalOr %bool %<t>_d16u %<t>_d16s
+)")
+	               .ReplaceStr("<t>", tag)
+	               .ReplaceStr("<format>", format)
+	               .ReplaceStr("<uint>", spirv->GetConstantUint(static_cast<uint32_t>(ShaderBufferNumber::Uint)))
+	               .ReplaceStr("<sint>", spirv->GetConstantUint(static_cast<uint32_t>(ShaderBufferNumber::Sint)));
+	for (uint32_t reg = 0; reg * 2u < components; reg++)
+	{
+		const auto dst = operand_variable_to_str(inst.dst, static_cast<int>(reg));
+		if (dst.type != SpirvType::Float)
+		{
+			return false;
+		}
+		// An odd count leaves the high half of the last VGPR zero, as the D16 image reads do.
+		const String8 high = reg * 2u + 1u < components
+		                         ? String8::FromPrintf("OpCompositeExtract %%uint %s %u", value.c_str(), reg * 2u + 1u)
+		                         : "OpCopyObject %uint %" + spirv->GetConstantUint(0u);
+		*source += String8(R"(%<t>_d16a<r> = OpCompositeExtract %uint <value> <lo>
+%<t>_d16b<r> = <high>
+%<t>_d16bits<r> = OpBitFieldInsert %uint %<t>_d16a<r> %<t>_d16b<r> %<c16> %<c16>
+%<t>_d16fa<r> = OpBitcast %float %<t>_d16a<r>
+%<t>_d16fb<r> = OpBitcast %float %<t>_d16b<r>
+%<t>_d16v<r> = OpCompositeConstruct %v2float %<t>_d16fa<r> %<t>_d16fb<r>
+%<t>_d16h<r> = OpExtInst %uint %GLSL_std_450 PackHalf2x16 %<t>_d16v<r>
+%<t>_d16w<r> = OpSelect %uint %<t>_d16i %<t>_d16bits<r> %<t>_d16h<r>
+)")
+		               .ReplaceStr("<high>", high)
+		               .ReplaceStr("<t>", tag)
+		               .ReplaceStr("<r>", String8::FromPrintf("%u", reg))
+		               .ReplaceStr("<value>", value)
+		               .ReplaceStr("<lo>", String8::FromPrintf("%u", reg * 2u))
+		               .ReplaceStr("<c16>", spirv->GetConstantUint(16u));
+		String8 store = inst.type == ShaderInstructionType::BufferLoadFormatD16HiX ? R"(%<t>_d16old<r> = OpLoad %float %<dst>
+%<t>_d16oldb<r> = OpBitcast %uint %<t>_d16old<r>
+%<t>_d16hi<r> = OpBitFieldInsert %uint %<t>_d16oldb<r> %<t>_d16w<r> %<c16> %<c16>
+%<t>_d16f<r> = OpBitcast %float %<t>_d16hi<r>
+)"
+		                                                                           : "%<t>_d16f<r> = OpBitcast %float %<t>_d16w<r>\n";
+		store += "OpStore %<dst> %<t>_d16f<r>\n";
+		*source += store.ReplaceStr("<t>", tag)
+		               .ReplaceStr("<r>", String8::FromPrintf("%u", reg))
+		               .ReplaceStr("<c16>", spirv->GetConstantUint(16u))
+		               .ReplaceStr("<dst>", dst.value);
+	}
+	return true;
+}
+
 // BUFFER_LOAD_FORMAT through a V# that no binding describes: the element's
 // dwords through guest device addressing, decoded by the V#'s format with its
-// DST_SEL. Only the dwords the element covers are read; an out-of-range access
-// decodes a zero element.
+// DST_SEL (a TBUFFER load: the instruction's format, identity DST_SEL). Only
+// the dwords the element covers are read; an out-of-range access decodes a
+// zero element.
 static bool emit_guest_typed_buffer_load(Spirv* spirv, const ShaderInstruction& inst, int instruction_index, uint32_t components,
-                                         String8* dst_source)
+                                         String8* dst_source, bool d16 = false)
 {
 	if (!spirv->UsesGuestDeviceAddress() || components == 0 || components > 4u)
 	{
@@ -810,15 +1372,21 @@ static bool emit_guest_typed_buffer_load(Spirv* spirv, const ShaderInstruction& 
 	const auto tag    = String8::FromPrintf("gtl_%d", instruction_index);
 	const auto t      = tag.c_str();
 	const auto zero   = spirv->GetConstantUint(0u);
-	String8    source = String8(R"(%<t>_fd3 = OpLoad %uint %<desc3>
+	const bool tbuffer = inst.mtbuf_components != 0u;
+	String8    source  = (String8(tbuffer ? R"(%<t>_fd3 = OpCopyObject %uint %<identity>
+%<t>_fmt = OpCopyObject %uint %<format>
+)"
+	                                     : R"(%<t>_fd3 = OpLoad %uint %<desc3>
 %<t>_fmt_s = OpShiftRightLogical %uint %<t>_fd3 %uint_12
 %<t>_fmt = OpBitwiseAnd %uint %<t>_fmt_s %uint_127
-%<t>_bytes = OpFunctionCall %uint %gen5_buffer_format_bytes %<t>_fmt
+)") + R"(%<t>_bytes = OpFunctionCall %uint %gen5_buffer_format_bytes %<t>_fmt
 %<t>_known = OpINotEqual %bool %<t>_bytes %<zero>
 %<t>_size = OpSelect %uint %<t>_known %<t>_bytes %<words>
 )")
 	                        .ReplaceStr("<t>", tag)
 	                        .ReplaceStr("<desc3>", operand_variable_to_str(inst.src[1], 3).value)
+	                        .ReplaceStr("<identity>", spirv->GetConstantUint(kSpirvIdentityDstSel))
+	                        .ReplaceStr("<format>", spirv->GetConstantUint(inst.mtbuf_format))
 	                        .ReplaceStr("<zero>", zero)
 	                        .ReplaceStr("<words>", spirv->GetConstantUint(components * 4u));
 	if (!emit_guest_buffer_access_begin(spirv, inst, tag, tag + "_size", &source))
@@ -839,7 +1407,7 @@ static bool emit_guest_typed_buffer_load(Spirv* spirv, const ShaderInstruction& 
 	              .ReplaceStr("<three>", spirv->GetConstantUint(3u))
 	              .ReplaceStr("<two>", spirv->GetConstantUint(2u))
 	              .ReplaceStr("<align>", spirv->GetConstantUint(0xfffffffcu));
-	if (!spirv->EmitGuestLoad(tag + "_alo", tag + "_hi", 4, tag + "_r", &source))
+	if (!spirv->EmitGuestLoad(tag + "_alo", tag + "_hi", 4, tag + "_r", &source, buffer_load_is_coherent(inst)))
 	{
 		return false;
 	}
@@ -863,6 +1431,15 @@ OpBranch %<t>_merge
 )")
 	              .ReplaceStr("<t>", tag)
 	              .ReplaceStr("<zero>", zero);
+	if (d16)
+	{
+		if (!emit_gen5_d16_load_pack(spirv, inst, components, "%" + tag + "_value", "%" + tag + "_fmt", tag, &source))
+		{
+			return false;
+		}
+		*dst_source += source;
+		return true;
+	}
 	for (uint32_t component = 0; component < components; component++)
 	{
 		const auto dst = operand_variable_to_str(inst.dst, static_cast<int>(component));
@@ -993,7 +1570,7 @@ static bool emit_gen5_raw_buffer_store(Spirv* spirv, const ShaderInstruction& in
 	}
 
 	BufferAddressSetup first_address_setup;
-	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, dwords * 4u, BufferAddressRangeCheck::RawZeroRecord,
+	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, dwords * 4u, BufferAddressRangeCheck::GuestBounds,
 	                               &first_address_setup) ||
 	    first_address_setup.access_enabled.IsEmpty())
 	{
@@ -1043,10 +1620,78 @@ static bool emit_gen5_raw_buffer_store(Spirv* spirv, const ShaderInstruction& in
 	return true;
 }
 
+// A 32-bit integer MUBUF atomic (`op`, e.g. OpAtomicIAdd) through a V# that no
+// binding describes, on the dword holding its address (the low two bits are
+// dropped, as on the bound path) through guest device addressing
+// (guest_device_store). GLC returns the prior value; an inactive lane or an
+// access out of range changes nothing.
+static bool emit_guest_buffer_atomic(Spirv* spirv, const ShaderInstruction& inst, int instruction_index, const char* op,
+                                     String8* dst_source)
+{
+	const auto value     = operand_variable_to_str(inst.dst);
+	const auto scope     = spirv->GetConstantUint(SPIRV_SCOPE_DEVICE);
+	const auto semantics = spirv->GetConstantUint(SPIRV_DEVICE_MEMORY_ACQ_REL);
+	const auto word_mask = spirv->GetConstantUint(0xfffffffcu);
+	if (value.type != SpirvType::Float || scope == "unknown_uint_constant" || semantics == "unknown_uint_constant" ||
+	    word_mask == "unknown_uint_constant")
+	{
+		return false;
+	}
+	const auto tag = String8::FromPrintf("gba_%d", instruction_index);
+	String8    source = String8(R"(%<t>_exec = OpLoad %uint %exec_lo
+%<t>_active = OpINotEqual %bool %<t>_exec %uint_0
+OpSelectionMerge %<t>_done None
+OpBranchConditional %<t>_active %<t>_live %<t>_done
+%<t>_live = OpLabel
+)")
+	                        .ReplaceStr("<t>", tag);
+	if (!emit_guest_buffer_access_begin(spirv, inst, tag, spirv->GetConstantUint(4u), &source))
+	{
+		return false;
+	}
+	const String8 prior = inst.buffer_return_old_value ? "%<t>_prior_f = OpBitcast %float %<t>_prior\nOpStore %<value> %<t>_prior_f\n" : "";
+	source += (String8(R"(%<t>_alo = OpBitwiseAnd %uint %<t>_lo %<mask>
+%<t>_glo = OpUConvert %ulong %<t>_alo
+%<t>_ghi = OpUConvert %ulong %<t>_hi
+%<t>_ghs = OpShiftLeftLogical %ulong %<t>_ghi %uint_32
+%<t>_guest = OpBitwiseOr %ulong %<t>_ghs %<t>_glo
+%<t>_device = OpFunctionCall %ulong %guest_device_store %<t>_guest %gda_u64_4
+%<t>_hit = OpINotEqual %bool %<t>_device %gda_u64_0
+OpSelectionMerge %<t>_stored None
+OpBranchConditional %<t>_hit %<t>_store %<t>_stored
+%<t>_store = OpLabel
+%<t>_ptr = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_uint %<t>_device
+%<t>_value_f = OpLoad %float %<value>
+%<t>_value = OpBitcast %uint %<t>_value_f
+%<t>_prior = <op> %uint %<t>_ptr %<scope> %uint_0 %<t>_value
+OpMemoryBarrier %<scope> %<semantics>
+)") + prior + R"(OpBranch %<t>_stored
+%<t>_stored = OpLabel
+)")
+	              .ReplaceStr("<op>", op)
+	              .ReplaceStr("<mask>", word_mask)
+	              .ReplaceStr("<scope>", scope)
+	              .ReplaceStr("<semantics>", semantics)
+	              .ReplaceStr("<value>", value.value)
+	              .ReplaceStr("<t>", tag);
+	// Only a returning atomic owns its data VGPR.
+	if (!emit_guest_buffer_access_end(spirv, inst, tag, inst.buffer_return_old_value ? 1u : 0u, &source))
+	{
+		return false;
+	}
+	source += String8::FromPrintf("OpBranch %%%s_done\n%%%s_done = OpLabel\n", tag.c_str(), tag.c_str());
+	*dst_source += source;
+	return true;
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_BufferAtomicAdd_Vdata1VaddrSvSoffsIdxen)
 {
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_atomic(spirv, inst, static_cast<int>(index), "OpAtomicIAdd", dst_source);
+	}
 	const auto* bind_info = spirv->GetBindInfo();
 	if (!Config::IsNextGen() || bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0)
 	{
@@ -1060,7 +1705,7 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferAtomicAdd_Vdata1VaddrSvSoffsIdxen)
 	}
 
 	BufferAddressSetup address_setup;
-	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 4u, BufferAddressRangeCheck::RawZeroRecord,
+	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 4u, BufferAddressRangeCheck::GuestBounds,
 	                               &address_setup) ||
 	    address_setup.access_enabled.IsEmpty())
 	{
@@ -1122,6 +1767,11 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen)
 {
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	// Fmin and fmax are not guest-addressed (ShaderBufferStoreUsesGuestAddress).
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_atomic(spirv, inst, static_cast<int>(index), param[0], dst_source);
+	}
 	const auto* bind_info = spirv->GetBindInfo();
 	if (!Config::IsNextGen() || bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0)
 	{
@@ -1135,7 +1785,7 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen)
 	}
 
 	BufferAddressSetup address_setup;
-	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 4u, BufferAddressRangeCheck::RawZeroRecord,
+	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 4u, BufferAddressRangeCheck::GuestBounds,
 	                               &address_setup) ||
 	    address_setup.access_enabled.IsEmpty())
 	{
@@ -1149,6 +1799,31 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen)
 	{
 		return false;
 	}
+
+	// Float min/max: MEM = (DATA < MEM) ? DATA : MEM (max: >), an ordered compare
+	// that keeps memory on NaN. No portable SPIR-V atomic, so a compare-exchange loop.
+	const bool float_minmax =
+	    inst.type == ShaderInstructionType::BufferAtomicFmin || inst.type == ShaderInstructionType::BufferAtomicFmax;
+	const String8 atomic_update = float_minmax ? String8(R"(
+        %gen5_atomic_first_<tag> = OpLoad %uint %gen5_atomic_ptr_<tag>
+               OpBranch %gen5_atomic_loop_<tag>
+        %gen5_atomic_loop_<tag> = OpLabel
+        %gen5_atomic_old_<tag> = OpPhi %uint %gen5_atomic_first_<tag> %gen5_atomic_then_<tag> %gen5_atomic_prior_<tag> %gen5_atomic_cont_<tag>
+               OpLoopMerge %gen5_atomic_exit_<tag> %gen5_atomic_cont_<tag> None
+               OpBranch %gen5_atomic_body_<tag>
+        %gen5_atomic_body_<tag> = OpLabel
+        %gen5_atomic_old_f_<tag> = OpBitcast %float %gen5_atomic_old_<tag>
+        %gen5_atomic_pick_<tag> = <atomic_op> %bool %gen5_atomic_value_f_<tag> %gen5_atomic_old_f_<tag>
+        %gen5_atomic_new_f_<tag> = OpSelect %float %gen5_atomic_pick_<tag> %gen5_atomic_value_f_<tag> %gen5_atomic_old_f_<tag>
+        %gen5_atomic_new_<tag> = OpBitcast %uint %gen5_atomic_new_f_<tag>
+        %gen5_atomic_prior_<tag> = OpAtomicCompareExchange %uint %gen5_atomic_ptr_<tag> %<scope> %uint_0 %uint_0 %gen5_atomic_new_<tag> %gen5_atomic_old_<tag>
+        %gen5_atomic_done_<tag> = OpIEqual %bool %gen5_atomic_prior_<tag> %gen5_atomic_old_<tag>
+               OpBranch %gen5_atomic_cont_<tag>
+        %gen5_atomic_cont_<tag> = OpLabel
+               OpBranchConditional %gen5_atomic_done_<tag> %gen5_atomic_exit_<tag> %gen5_atomic_loop_<tag>
+        %gen5_atomic_exit_<tag> = OpLabel)")
+	                                             : String8(R"(
+        %gen5_atomic_prior_<tag> = <atomic_op> %uint %gen5_atomic_ptr_<tag> %<scope> %uint_0 %gen5_atomic_value_<tag>)");
 
 	String8 return_value;
 	if (inst.buffer_return_old_value)
@@ -1173,7 +1848,87 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen)
 		%gen5_atomic_ptr_<tag> = OpAccessChain %_ptr_StorageBuffer_uint %buf_uint <buffer_index> %int_0 %gen5_atomic_word_<tag>
         %gen5_atomic_value_f_<tag> = OpLoad %float %<value>
         %gen5_atomic_value_<tag> = OpBitcast %uint %gen5_atomic_value_f_<tag>
-        %gen5_atomic_prior_<tag> = <atomic_op> %uint %gen5_atomic_ptr_<tag> %<scope> %uint_0 %gen5_atomic_value_<tag>
+<atomic_update>
+               OpMemoryBarrier %<scope> %<semantics>
+<return_value>               OpBranch %gen5_atomic_merge_<tag>
+        %gen5_atomic_merge_<tag> = OpLabel
+)")
+	                   .ReplaceStr("<address_setup>", address_setup.source)
+	                   .ReplaceStr("<access_enabled>", address_setup.access_enabled)
+	                   .ReplaceStr("<buffer_index>", address_setup.buffer_index)
+	                   .ReplaceStr("<byte_offset>", address_setup.byte_offset)
+	                   .ReplaceStr("<atomic_update>", atomic_update)
+	                   .ReplaceStr("<tag>", tag)
+	                   .ReplaceStr("<scope>", scope)
+	                   .ReplaceStr("<semantics>", semantics)
+	                   .ReplaceStr("<value>", value.value)
+	                   .ReplaceStr("<return_value>", return_value)
+	                   .ReplaceStr("<atomic_op>", param[0]);
+	return true;
+}
+
+// Gen5 32-bit MUBUF atomic compare-and-swap (opcode 0x31).
+// RDNA2/GCN ABI: vdata[0] holds src (value to write on match) and receives the
+// prior memory value when glc=1; vdata[1] holds cmp (comparator).
+KYTY_RECOMPILER_FUNC(Recompile_BufferAtomicCmpswap_Vdata2VaddrSvSoffsIdxen)
+{
+	const auto& inst = code.GetInstructions().At(index);
+	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	const auto* bind_info = spirv->GetBindInfo();
+	if (!Config::IsNextGen() || bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0)
+	{
+		return false;
+	}
+
+	const auto src_val = operand_variable_to_str(inst.dst, 0);
+	const auto cmp_val = operand_variable_to_str(inst.dst, 1);
+	if (src_val.type != SpirvType::Float || cmp_val.type != SpirvType::Float)
+	{
+		return false;
+	}
+
+	BufferAddressSetup address_setup;
+	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 4u, BufferAddressRangeCheck::GuestBounds,
+	                               &address_setup) ||
+	    address_setup.access_enabled.IsEmpty())
+	{
+		return false;
+	}
+
+	const auto tag       = String8::FromPrintf("%u_0", index);
+	const auto scope     = spirv->GetConstantUint(SPIRV_SCOPE_DEVICE);
+	const auto semantics = spirv->GetConstantUint(SPIRV_DEVICE_MEMORY_ACQ_REL);
+	if (scope == "unknown_uint_constant" || semantics == "unknown_uint_constant")
+	{
+		return false;
+	}
+
+	String8 return_value;
+	if (inst.buffer_return_old_value)
+	{
+		return_value = String8(R"(
+        %gen5_atomic_prior_f_<tag> = OpBitcast %float %gen5_atomic_prior_<tag>
+               OpStore %<src_val> %gen5_atomic_prior_f_<tag>
+)")
+		                   .ReplaceStr("<tag>", tag)
+		                   .ReplaceStr("<src_val>", src_val.value);
+	}
+
+	*dst_source += String8(R"(
+<address_setup>
+        %gen5_atomic_exec_<tag> = OpLoad %uint %exec_lo
+        %gen5_atomic_active_<tag> = OpINotEqual %bool %gen5_atomic_exec_<tag> %uint_0
+        %gen5_atomic_enabled_<tag> = OpLogicalAnd %bool %gen5_atomic_active_<tag> <access_enabled>
+               OpSelectionMerge %gen5_atomic_merge_<tag> None
+               OpBranchConditional %gen5_atomic_enabled_<tag> %gen5_atomic_then_<tag> %gen5_atomic_merge_<tag>
+        %gen5_atomic_then_<tag> = OpLabel
+		%gen5_atomic_word_<tag> = OpShiftRightLogical %uint <byte_offset> %uint_2
+		%gen5_atomic_ptr_<tag> = OpAccessChain %_ptr_StorageBuffer_uint %buf_uint <buffer_index> %int_0 %gen5_atomic_word_<tag>
+        %gen5_atomic_src_f_<tag> = OpLoad %float %<src_val>
+        %gen5_atomic_src_<tag> = OpBitcast %uint %gen5_atomic_src_f_<tag>
+        %gen5_atomic_cmp_f_<tag> = OpLoad %float %<cmp_val>
+        %gen5_atomic_cmp_<tag> = OpBitcast %uint %gen5_atomic_cmp_f_<tag>
+        %gen5_atomic_prior_<tag> = OpAtomicCompareExchange %uint %gen5_atomic_ptr_<tag> %<scope> %uint_0 %uint_0 %gen5_atomic_src_<tag> %gen5_atomic_cmp_<tag>
                OpMemoryBarrier %<scope> %<semantics>
 <return_value>               OpBranch %gen5_atomic_merge_<tag>
         %gen5_atomic_merge_<tag> = OpLabel
@@ -1185,7 +1940,185 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferAtomic_XXX_Vdata1VaddrSvSoffsIdxen)
 	                   .ReplaceStr("<tag>", tag)
 	                   .ReplaceStr("<scope>", scope)
 	                   .ReplaceStr("<semantics>", semantics)
-	                   .ReplaceStr("<value>", value.value)
+	                   .ReplaceStr("<src_val>", src_val.value)
+	                   .ReplaceStr("<cmp_val>", cmp_val.value)
+	                   .ReplaceStr("<return_value>", return_value);
+	return true;
+}
+
+// Gen5 64-bit MUBUF AND/OR/XOR (opcodes 0x59..0x5B). A bitwise operation acts
+// on each bit alone, so one 32-bit atomic per dword leaves memory exactly as the
+// 64-bit atomic does; a concurrent reader may see one dword updated before the
+// other, and each returned dword is the prior value of that dword.
+KYTY_RECOMPILER_FUNC(Recompile_BufferAtomicBitwiseX2_Vdata2VaddrSvSoffsIdxen)
+{
+	const auto& inst = code.GetInstructions().At(index);
+	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	const auto* bind_info = spirv->GetBindInfo();
+	if (!Config::IsNextGen() || bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0)
+	{
+		return false;
+	}
+
+	const auto lo_val = operand_variable_to_str(inst.dst, 0);
+	const auto hi_val = operand_variable_to_str(inst.dst, 1);
+	if (lo_val.type != SpirvType::Float || hi_val.type != SpirvType::Float)
+	{
+		return false;
+	}
+
+	BufferAddressSetup address_setup;
+	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 8u, BufferAddressRangeCheck::GuestBounds,
+	                               &address_setup) ||
+	    address_setup.access_enabled.IsEmpty())
+	{
+		return false;
+	}
+
+	const auto tag       = String8::FromPrintf("%u_0", index);
+	const auto scope     = spirv->GetConstantUint(SPIRV_SCOPE_DEVICE);
+	const auto semantics = spirv->GetConstantUint(SPIRV_DEVICE_MEMORY_ACQ_REL);
+	if (scope == "unknown_uint_constant" || semantics == "unknown_uint_constant")
+	{
+		return false;
+	}
+
+	String8 return_value;
+	if (inst.buffer_return_old_value)
+	{
+		return_value = String8(R"(
+        %gen5_atomic_prior_lo_f_<tag> = OpBitcast %float %gen5_atomic_prior_lo_<tag>
+               OpStore %<lo_val> %gen5_atomic_prior_lo_f_<tag>
+        %gen5_atomic_prior_hi_f_<tag> = OpBitcast %float %gen5_atomic_prior_hi_<tag>
+               OpStore %<hi_val> %gen5_atomic_prior_hi_f_<tag>
+)")
+		                   .ReplaceStr("<tag>", tag)
+		                   .ReplaceStr("<lo_val>", lo_val.value)
+		                   .ReplaceStr("<hi_val>", hi_val.value);
+	}
+
+	*dst_source += String8(R"(
+<address_setup>
+        %gen5_atomic_exec_<tag> = OpLoad %uint %exec_lo
+        %gen5_atomic_active_<tag> = OpINotEqual %bool %gen5_atomic_exec_<tag> %uint_0
+        %gen5_atomic_enabled_<tag> = OpLogicalAnd %bool %gen5_atomic_active_<tag> <access_enabled>
+               OpSelectionMerge %gen5_atomic_merge_<tag> None
+               OpBranchConditional %gen5_atomic_enabled_<tag> %gen5_atomic_then_<tag> %gen5_atomic_merge_<tag>
+        %gen5_atomic_then_<tag> = OpLabel
+		%gen5_atomic_word_<tag> = OpShiftRightLogical %uint <byte_offset> %uint_2
+		%gen5_atomic_word_hi_<tag> = OpIAdd %uint %gen5_atomic_word_<tag> %uint_1
+		%gen5_atomic_ptr_lo_<tag> = OpAccessChain %_ptr_StorageBuffer_uint %buf_uint <buffer_index> %int_0 %gen5_atomic_word_<tag>
+		%gen5_atomic_ptr_hi_<tag> = OpAccessChain %_ptr_StorageBuffer_uint %buf_uint <buffer_index> %int_0 %gen5_atomic_word_hi_<tag>
+        %gen5_atomic_lo_f_<tag> = OpLoad %float %<lo_val>
+        %gen5_atomic_lo_<tag> = OpBitcast %uint %gen5_atomic_lo_f_<tag>
+        %gen5_atomic_hi_f_<tag> = OpLoad %float %<hi_val>
+        %gen5_atomic_hi_<tag> = OpBitcast %uint %gen5_atomic_hi_f_<tag>
+        %gen5_atomic_prior_lo_<tag> = <atomic_op> %uint %gen5_atomic_ptr_lo_<tag> %<scope> %uint_0 %gen5_atomic_lo_<tag>
+        %gen5_atomic_prior_hi_<tag> = <atomic_op> %uint %gen5_atomic_ptr_hi_<tag> %<scope> %uint_0 %gen5_atomic_hi_<tag>
+               OpMemoryBarrier %<scope> %<semantics>
+<return_value>               OpBranch %gen5_atomic_merge_<tag>
+        %gen5_atomic_merge_<tag> = OpLabel
+)")
+	                   .ReplaceStr("<address_setup>", address_setup.source)
+	                   .ReplaceStr("<access_enabled>", address_setup.access_enabled)
+	                   .ReplaceStr("<buffer_index>", address_setup.buffer_index)
+	                   .ReplaceStr("<byte_offset>", address_setup.byte_offset)
+	                   .ReplaceStr("<tag>", tag)
+	                   .ReplaceStr("<scope>", scope)
+	                   .ReplaceStr("<semantics>", semantics)
+	                   .ReplaceStr("<lo_val>", lo_val.value)
+	                   .ReplaceStr("<hi_val>", hi_val.value)
+	                   .ReplaceStr("<return_value>", return_value)
+	                   .ReplaceStr("<atomic_op>", param[0]);
+	return true;
+}
+
+// Gen5 64-bit MUBUF swap and arithmetic atomics (opcodes 0x50, 0x52, 0x53,
+// 0x55..0x58): one 64-bit atomic on the qword at the 8-byte-aligned offset,
+// through the 64-bit view of the binding (vdata[0] is the low dword). The view
+// indexes from the binding start, so it assumes an 8-byte-aligned V# base.
+KYTY_RECOMPILER_FUNC(Recompile_BufferAtomic64_Vdata2VaddrSvSoffsIdxen)
+{
+	const auto& inst = code.GetInstructions().At(index);
+	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	const auto* bind_info = spirv->GetBindInfo();
+	if (!Config::IsNextGen() || bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0)
+	{
+		return false;
+	}
+
+	const auto lo_val = operand_variable_to_str(inst.dst, 0);
+	const auto hi_val = operand_variable_to_str(inst.dst, 1);
+	if (lo_val.type != SpirvType::Float || hi_val.type != SpirvType::Float)
+	{
+		return false;
+	}
+
+	BufferAddressSetup address_setup;
+	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 8u, BufferAddressRangeCheck::GuestBounds,
+	                               &address_setup) ||
+	    address_setup.access_enabled.IsEmpty())
+	{
+		return false;
+	}
+
+	const auto tag       = String8::FromPrintf("%u_0", index);
+	const auto scope     = spirv->GetConstantUint(SPIRV_SCOPE_DEVICE);
+	const auto semantics   = spirv->GetConstantUint(SPIRV_DEVICE_MEMORY_ACQ_REL);
+	const auto qword_shift = spirv->GetConstantUint(3u);
+	if (scope == "unknown_uint_constant" || semantics == "unknown_uint_constant" || qword_shift == "unknown_uint_constant")
+	{
+		return false;
+	}
+
+	String8 return_value;
+	if (inst.buffer_return_old_value)
+	{
+		return_value = String8(R"(
+        %gen5_atomic_prior_pair_<tag> = OpBitcast %v2uint %gen5_atomic_prior_<tag>
+        %gen5_atomic_prior_lo_<tag> = OpCompositeExtract %uint %gen5_atomic_prior_pair_<tag> 0
+        %gen5_atomic_prior_hi_<tag> = OpCompositeExtract %uint %gen5_atomic_prior_pair_<tag> 1
+        %gen5_atomic_prior_lo_f_<tag> = OpBitcast %float %gen5_atomic_prior_lo_<tag>
+               OpStore %<lo_val> %gen5_atomic_prior_lo_f_<tag>
+        %gen5_atomic_prior_hi_f_<tag> = OpBitcast %float %gen5_atomic_prior_hi_<tag>
+               OpStore %<hi_val> %gen5_atomic_prior_hi_f_<tag>
+)")
+		                   .ReplaceStr("<tag>", tag)
+		                   .ReplaceStr("<lo_val>", lo_val.value)
+		                   .ReplaceStr("<hi_val>", hi_val.value);
+	}
+
+	*dst_source += String8(R"(
+<address_setup>
+        %gen5_atomic_exec_<tag> = OpLoad %uint %exec_lo
+        %gen5_atomic_active_<tag> = OpINotEqual %bool %gen5_atomic_exec_<tag> %uint_0
+        %gen5_atomic_enabled_<tag> = OpLogicalAnd %bool %gen5_atomic_active_<tag> <access_enabled>
+               OpSelectionMerge %gen5_atomic_merge_<tag> None
+               OpBranchConditional %gen5_atomic_enabled_<tag> %gen5_atomic_then_<tag> %gen5_atomic_merge_<tag>
+        %gen5_atomic_then_<tag> = OpLabel
+		%gen5_atomic_qword_<tag> = OpShiftRightLogical %uint <byte_offset> %<qword_shift>
+		%gen5_atomic_ptr_<tag> = OpAccessChain %_ptr_StorageBuffer_ulong %buf_ulong <buffer_index> %int_0 %gen5_atomic_qword_<tag>
+        %gen5_atomic_lo_f_<tag> = OpLoad %float %<lo_val>
+        %gen5_atomic_lo_<tag> = OpBitcast %uint %gen5_atomic_lo_f_<tag>
+        %gen5_atomic_hi_f_<tag> = OpLoad %float %<hi_val>
+        %gen5_atomic_hi_<tag> = OpBitcast %uint %gen5_atomic_hi_f_<tag>
+        %gen5_atomic_pair_<tag> = OpCompositeConstruct %v2uint %gen5_atomic_lo_<tag> %gen5_atomic_hi_<tag>
+        %gen5_atomic_value_<tag> = OpBitcast %ulong %gen5_atomic_pair_<tag>
+        %gen5_atomic_prior_<tag> = <atomic_op> %ulong %gen5_atomic_ptr_<tag> %<scope> %uint_0 %gen5_atomic_value_<tag>
+               OpMemoryBarrier %<scope> %<semantics>
+<return_value>               OpBranch %gen5_atomic_merge_<tag>
+        %gen5_atomic_merge_<tag> = OpLabel
+)")
+	                   .ReplaceStr("<address_setup>", address_setup.source)
+	                   .ReplaceStr("<access_enabled>", address_setup.access_enabled)
+	                   .ReplaceStr("<buffer_index>", address_setup.buffer_index)
+	                   .ReplaceStr("<byte_offset>", address_setup.byte_offset)
+	                   .ReplaceStr("<tag>", tag)
+	                   .ReplaceStr("<scope>", scope)
+	                   .ReplaceStr("<semantics>", semantics)
+	                   .ReplaceStr("<qword_shift>", qword_shift)
+	                   .ReplaceStr("<lo_val>", lo_val.value)
+	                   .ReplaceStr("<hi_val>", hi_val.value)
 	                   .ReplaceStr("<return_value>", return_value)
 	                   .ReplaceStr("<atomic_op>", param[0]);
 	return true;
@@ -1271,22 +2204,30 @@ static bool emit_gen5_tbuffer_load(Spirv* spirv, const ShaderInstruction& inst, 
 
 // BUFFER_LOAD_FORMAT through a bound V#: the element's dwords, decoded by
 // the V#'s format with its DST_SEL. An out-of-range access decodes a zero
-// element, so DST_SEL still supplies its constant ones.
+// element, so DST_SEL still supplies its constant ones. A TBUFFER load decodes
+// one element of the instruction's format with identity DST_SEL.
 static bool emit_gen5_mubuf_format_load(Spirv* spirv, const ShaderInstruction& inst, int instruction_index, uint32_t components,
-                                        String8* dst_source)
+                                        String8* dst_source, bool d16 = false)
 {
 	EXIT_IF(spirv == nullptr);
 	EXIT_IF(dst_source == nullptr);
 
+	const auto*        tbuffer_format = inst.mtbuf_components != 0u ? ShaderGen5BufferFormat(inst.mtbuf_format) : nullptr;
 	BufferAddressSetup address_setup;
-	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, components * 4u, BufferAddressRangeCheck::None,
-	                               &address_setup, true))
+	if ((inst.mtbuf_components != 0u && tbuffer_format == nullptr) ||
+	    !emit_buffer_address_setup(spirv, inst, instruction_index, 0, tbuffer_format != nullptr ? tbuffer_format->bytes : components * 4u,
+	                               BufferAddressRangeCheck::None, &address_setup, tbuffer_format == nullptr))
 	{
 		return false;
 	}
 	const auto tag = String8::FromPrintf("%u_0", instruction_index);
 	String8    stores;
-	for (uint32_t component = 0; component < components; component++)
+	if (d16 && !emit_gen5_d16_load_pack(spirv, inst, components, "%gen5_mubuf_value_" + tag, "%gen5_mubuf_format_" + tag,
+	                                    "gen5_mubuf_" + tag, &stores))
+	{
+		return false;
+	}
+	for (uint32_t component = 0; !d16 && component < components; component++)
 	{
 		const auto dst = operand_variable_to_str(inst.dst, static_cast<int>(component));
 		if (dst.type != SpirvType::Float)
@@ -1328,14 +2269,20 @@ static bool emit_gen5_mubuf_format_load(Spirv* spirv, const ShaderInstruction& i
 )";
 		element = "%gen5_mubuf_element_<tag>";
 	}
-	*dst_source += (String8(R"(
-<address_setup>
+	const char* format = tbuffer_format != nullptr ? R"(
+        %gen5_mubuf_format_<tag> = OpCopyObject %uint %<format>
+)"
+	                                               : R"(
         %gen5_mubuf_format_u_<tag> = OpShiftRightLogical %uint %buf_addr_desc3_<tag> %uint_12
         %gen5_mubuf_format_<tag> = OpBitwiseAnd %uint %gen5_mubuf_format_u_<tag> %uint_127
-)") + read + R"(
-        %gen5_mubuf_value_<tag> = OpFunctionCall %v4uint %gen5_buffer_format_decode <element> %gen5_mubuf_format_<tag> %buf_addr_desc3_<tag>
+)";
+	*dst_source += (String8("\n<address_setup>") + format + read + R"(
+        %gen5_mubuf_value_<tag> = OpFunctionCall %v4uint %gen5_buffer_format_decode <element> %gen5_mubuf_format_<tag> <dst_sel>
 )" + stores)
 	                   .ReplaceStr("<address_setup>", address_setup.source)
+	                   .ReplaceStr("<format>", spirv->GetConstantUint(inst.mtbuf_format))
+	                   .ReplaceStr("<dst_sel>", tbuffer_format != nullptr ? "%" + spirv->GetConstantUint(kSpirvIdentityDstSel)
+	                                                                      : String8("%buf_addr_desc3_<tag>"))
 	                   .ReplaceStr("<access_enabled>", address_setup.access_enabled)
 	                   .ReplaceStr("<element>", element)
 	                   .ReplaceStr("<zero>", spirv->GetConstantUint(0u))
@@ -1345,8 +2292,41 @@ static bool emit_gen5_mubuf_format_load(Spirv* spirv, const ShaderInstruction& i
 
 // BUFFER_STORE_FORMAT through a bound V#: the data, encoded in the V#'s
 // format, written as one element of that format's size.
+// One D16 store component widened to the 32-bit value the format encoder takes: the
+// 16-bit integer for UINT/SINT formats, the half widened to float for every other.
+// `half` selects the VGPR half that holds it (1 = bits 31:16).
+static String8 emit_gen5_d16_store_component(Spirv* spirv, const String8& vgpr, uint32_t component, uint32_t half, const String8& tag)
+{
+	String8 source;
+	if (component == 0u)
+	{
+		source = String8(R"(%gen5_d16_number_<tag> = OpFunctionCall %uint %gen5_buffer_format_number %gen5_mubuf_store_format_<tag>
+%gen5_d16_uint_<tag> = OpIEqual %bool %gen5_d16_number_<tag> %<uint_number>
+%gen5_d16_sint_<tag> = OpIEqual %bool %gen5_d16_number_<tag> %<sint_number>
+)");
+	}
+	source += R"(%gen5_d16_f<c>_<tag> = OpLoad %float %<vgpr>
+%gen5_d16_b<c>_<tag> = OpBitcast %uint %gen5_d16_f<c>_<tag>
+%gen5_d16_zx<c>_<tag> = OpBitFieldUExtract %uint %gen5_d16_b<c>_<tag> %<half_offset> %<half_bits>
+%gen5_d16_sx<c>_<tag> = OpBitFieldSExtract %uint %gen5_d16_b<c>_<tag> %<half_offset> %<half_bits>
+%gen5_d16_h<c>_<tag> = OpExtInst %v2float %GLSL_std_450 UnpackHalf2x16 %gen5_d16_b<c>_<tag>
+%gen5_d16_hf<c>_<tag> = OpCompositeExtract %float %gen5_d16_h<c>_<tag> <half>
+%gen5_d16_hb<c>_<tag> = OpBitcast %uint %gen5_d16_hf<c>_<tag>
+%gen5_d16_si<c>_<tag> = OpSelect %uint %gen5_d16_sint_<tag> %gen5_d16_sx<c>_<tag> %gen5_d16_hb<c>_<tag>
+%gen5_mubuf_store_u<c>_<tag> = OpSelect %uint %gen5_d16_uint_<tag> %gen5_d16_zx<c>_<tag> %gen5_d16_si<c>_<tag>
+)";
+	return source.ReplaceStr("<uint_number>", spirv->GetConstantUint(static_cast<uint32_t>(ShaderBufferNumber::Uint)))
+	    .ReplaceStr("<sint_number>", spirv->GetConstantUint(static_cast<uint32_t>(ShaderBufferNumber::Sint)))
+	    .ReplaceStr("<half_offset>", spirv->GetConstantUint(half * 16u))
+	    .ReplaceStr("<half_bits>", spirv->GetConstantUint(16u))
+	    .ReplaceStr("<half>", String8::FromPrintf("%u", half))
+	    .ReplaceStr("<vgpr>", vgpr)
+	    .ReplaceStr("<c>", String8::FromPrintf("%u", component))
+	    .ReplaceStr("<tag>", tag);
+}
+
 static bool emit_gen5_mubuf_format_store(Spirv* spirv, const ShaderInstruction& inst, int instruction_index, uint32_t components,
-                                         String8* dst_source)
+                                         String8* dst_source, bool d16 = false)
 {
 	EXIT_IF(spirv == nullptr);
 	EXIT_IF(dst_source == nullptr);
@@ -1361,10 +2341,18 @@ static bool emit_gen5_mubuf_format_store(Spirv* spirv, const ShaderInstruction& 
 			value_ids += " %" + spirv->GetConstantUint(0u);
 			continue;
 		}
-		const auto value = operand_variable_to_str(inst.dst, static_cast<int>(component));
+		const auto value = operand_variable_to_str(inst.dst, static_cast<int>(d16 ? component / 2u : component));
 		if (value.type != SpirvType::Float)
 		{
 			return false;
+		}
+		if (d16)
+		{
+			// BUFFER_STORE_FORMAT_D16_HI_X stores x from the high half (RDNA2 ISA 12.14).
+			const uint32_t half = inst.type == ShaderInstructionType::BufferStoreFormatD16HiX ? 1u : component & 1u;
+			values += emit_gen5_d16_store_component(spirv, value.value, component, half, tag);
+			value_ids += String8::FromPrintf(" %%gen5_mubuf_store_u%u_%s", component, tag.c_str());
+			continue;
 		}
 		values += String8::FromPrintf("%%gen5_mubuf_store_f%u_%s = OpLoad %%float %%%s\n"
 		                              "%%gen5_mubuf_store_u%u_%s = OpBitcast %%uint %%gen5_mubuf_store_f%u_%s\n",
@@ -1374,7 +2362,7 @@ static bool emit_gen5_mubuf_format_store(Spirv* spirv, const ShaderInstruction& 
 
 	BufferAddressSetup address_setup;
 	// A V# without records writes nothing (RDNA2 ISA 8.1.5).
-	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, components * 4u, BufferAddressRangeCheck::RawZeroRecord,
+	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, components * 4u, BufferAddressRangeCheck::GuestBounds,
 	                               &address_setup, true))
 	{
 		return false;
@@ -1423,10 +2411,68 @@ static bool emit_gen5_mubuf_format_store(Spirv* spirv, const ShaderInstruction& 
 	return true;
 }
 
+// BUFFER_LOAD_USHORT: the zero-extended halfword at the raw buffer address;
+// an access outside the record reads zero, as for the byte load.
+KYTY_RECOMPILER_FUNC(Recompile_BufferLoadUshort_Vdata1VaddrSvSoffsIdxen)
+{
+	const auto& inst = code.GetInstructions().At(index);
+	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	if (Config::IsNextGen() && buffer_descriptor_is_runtime(spirv, inst) && spirv->UsesGuestDeviceAddress())
+	{
+		return emit_guest_buffer_load_ushort(spirv, inst, static_cast<int>(index), dst_source);
+	}
+	const auto* bind_info = spirv->GetBindInfo();
+	if (bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0 || !Config::IsNextGen())
+	{
+		return false;
+	}
+	const auto dst           = operand_variable_to_str(inst.dst);
+	const auto zero_float_id = spirv->GetConstantFloat(0.0f);
+	if (dst.type != SpirvType::Float || zero_float_id == "unknown_float_constant")
+	{
+		return false;
+	}
+	BufferAddressSetup address_setup;
+	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 2u, BufferAddressRangeCheck::GuestBounds, &address_setup) ||
+	    address_setup.access_enabled.IsEmpty())
+	{
+		return false;
+	}
+	*dst_source += String8(R"(
+<address_setup>
+               OpSelectionMerge %gen5_raw_ushort_merge_<tag> None
+               OpBranchConditional <access_enabled> %gen5_raw_ushort_then_<tag> %gen5_raw_ushort_oob_<tag>
+        %gen5_raw_ushort_then_<tag> = OpLabel
+%gen5_raw_ushort_<tag> = OpFunctionCall %void %buffer_load_ushort %temp_uint_0 %temp_int_1 %temp_int_2 %temp_int_3 %temp_int_4
+%gen5_raw_ushort_value_<tag> = OpLoad %uint %temp_uint_0
+<extend>
+%gen5_raw_ushort_float_<tag> = OpBitcast %float %gen5_raw_ushort_result_<tag>
+               OpStore %<dst> %gen5_raw_ushort_float_<tag>
+               OpBranch %gen5_raw_ushort_merge_<tag>
+        %gen5_raw_ushort_oob_<tag> = OpLabel
+               OpStore %<dst> %<zero>
+               OpBranch %gen5_raw_ushort_merge_<tag>
+        %gen5_raw_ushort_merge_<tag> = OpLabel
+)")
+	                   .ReplaceStr("<extend>", buffer_load_sign_extend(inst, "gen5_raw_ushort", 16u))
+	                   .ReplaceStr("<address_setup>", address_setup.source)
+	                   .ReplaceStr("<access_enabled>", address_setup.access_enabled)
+	                   .ReplaceStr("<tag>", String8::FromPrintf("%u_0", index))
+	                   .ReplaceStr("<zero>", zero_float_id)
+	                   .ReplaceStr("<dst>", dst.value);
+	return true;
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_BufferLoadUbyte_Vdata1VaddrSvSoffsIdxen)
 {
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	if (Config::IsNextGen() && buffer_descriptor_is_runtime(spirv, inst) && spirv->UsesGuestDeviceAddress())
+	{
+		return emit_guest_buffer_load_ubyte(spirv, inst, static_cast<int>(index), dst_source);
+	}
+	// Only the Gen5 path below sign-extends.
+	if (inst.type == ShaderInstructionType::BufferLoadSbyte && !Config::IsNextGen()) { return false; }
 	const auto* bind_info = spirv->GetBindInfo();
 
 	if (bind_info != nullptr && bind_info->storage_buffers.buffers_num > 0)
@@ -1445,7 +2491,7 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferLoadUbyte_Vdata1VaddrSvSoffsIdxen)
 			}
 			const auto zero_float = String8::FromPrintf("%%%s", zero_float_id.c_str());
 			BufferAddressSetup address_setup;
-			if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 1u, BufferAddressRangeCheck::RawZeroRecord,
+			if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, 1u, BufferAddressRangeCheck::GuestBounds,
 			                               &address_setup) ||
 			    address_setup.access_enabled.IsEmpty())
 			{
@@ -1459,7 +2505,8 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferLoadUbyte_Vdata1VaddrSvSoffsIdxen)
         %gen5_raw_ubyte_then_<tag> = OpLabel
 %gen5_raw_ubyte_<tag> = OpFunctionCall %void %buffer_load_ubyte %temp_uint_0 %temp_int_1 %temp_int_2 %temp_int_3 %temp_int_4
 %gen5_raw_ubyte_value_<tag> = OpLoad %uint %temp_uint_0
-%gen5_raw_ubyte_float_<tag> = OpBitcast %float %gen5_raw_ubyte_value_<tag>
+<extend>
+%gen5_raw_ubyte_float_<tag> = OpBitcast %float %gen5_raw_ubyte_result_<tag>
                OpStore %<dst> %gen5_raw_ubyte_float_<tag>
                OpBranch %gen5_raw_ubyte_merge_<tag>
         %gen5_raw_ubyte_oob_<tag> = OpLabel
@@ -1467,6 +2514,7 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferLoadUbyte_Vdata1VaddrSvSoffsIdxen)
                OpBranch %gen5_raw_ubyte_merge_<tag>
         %gen5_raw_ubyte_merge_<tag> = OpLabel
 )")
+			                   .ReplaceStr("<extend>", buffer_load_sign_extend(inst, "gen5_raw_ubyte", 8u))
 			                   .ReplaceStr("<address_setup>", address_setup.source)
 			                   .ReplaceStr("<access_enabled>", address_setup.access_enabled)
 			                   .ReplaceStr("<tag>", tag)
@@ -1931,6 +2979,43 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferLoadFormatXyz_Vdata3VaddrSvSoffsIdxen)
 
 // buffer_load_format_xyzw v[0:3], v4, s[0:3], 0, idxen — same addressing as
 // BufferLoadFormatX but four-component destination (captured post-menu load).
+// Components of a BUFFER_LOAD_FORMAT_D16 or BUFFER_STORE_FORMAT_D16 instruction.
+static uint32_t buffer_format_d16_components(ShaderInstructionType type)
+{
+	switch (type)
+	{
+		case ShaderInstructionType::BufferLoadFormatD16X:
+		case ShaderInstructionType::BufferLoadFormatD16HiX:
+		case ShaderInstructionType::BufferStoreFormatD16X:
+		case ShaderInstructionType::BufferStoreFormatD16HiX: return 1;
+		case ShaderInstructionType::BufferLoadFormatD16Xy:
+		case ShaderInstructionType::BufferStoreFormatD16Xy: return 2;
+		case ShaderInstructionType::BufferLoadFormatD16Xyz:
+		case ShaderInstructionType::BufferStoreFormatD16Xyz: return 3;
+		default: return 4;
+	}
+}
+
+KYTY_RECOMPILER_FUNC(Recompile_BufferLoadFormatD16_VdataVaddrSvSoffsIdxen)
+{
+	const auto&    inst       = code.GetInstructions().At(index);
+	const uint32_t components = buffer_format_d16_components(inst.type);
+	if (!ShaderInstructionLoweringPreconditions(inst) || !Config::IsNextGen())
+	{
+		return false;
+	}
+	if (buffer_descriptor_is_runtime(spirv, inst) && spirv->UsesGuestDeviceAddress())
+	{
+		return emit_guest_typed_buffer_load(spirv, inst, static_cast<int>(index), components, dst_source, true);
+	}
+	const auto* bind_info = spirv->GetBindInfo();
+	if (bind_info == nullptr || bind_info->storage_buffers.buffers_num <= 0)
+	{
+		return false;
+	}
+	return emit_gen5_mubuf_format_load(spirv, inst, static_cast<int>(index), components, dst_source, true);
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_BufferLoadFormatXyzw_Vdata4VaddrSvSoffsIdxen)
 {
 	const auto& inst      = code.GetInstructions().At(index);
@@ -2004,11 +3089,76 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferLoadFormatXyzw_Vdata4VaddrSvSoffsIdxen)
 	return false;
 }
 
+// BUFFER_STORE_BYTE / BUFFER_STORE_SHORT store VDATA[7:0] / VDATA[15:0] at the
+// raw buffer address (RDNA2 ISA 12.14). Lanes may write neighbouring bytes of one
+// dword, so the store goes through the word helper that merges partial dwords
+// with atomics. A V# without records writes nothing.
+KYTY_RECOMPILER_FUNC(Recompile_BufferStoreByte_Vdata1VaddrSvSoffsIdxen)
+{
+	const auto& inst = code.GetInstructions().At(index);
+	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
+	const auto* bind_info = spirv->GetBindInfo();
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		const uint32_t bytes = inst.type == ShaderInstructionType::BufferStoreShort ? 2u : 1u;
+		return emit_guest_buffer_store(spirv, inst, static_cast<int>(index), 1, bytes, dst_source);
+	}
+	if (!Config::IsNextGen() || bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0)
+	{
+		return false;
+	}
+	const auto value = operand_variable_to_str(inst.dst);
+	if (value.type != SpirvType::Float)
+	{
+		return false;
+	}
+	const uint32_t bytes = inst.type == ShaderInstructionType::BufferStoreShort ? 2u : 1u;
+	BufferAddressSetup address_setup;
+	if (!emit_buffer_address_setup(spirv, inst, static_cast<int>(index), 0, bytes, BufferAddressRangeCheck::GuestBounds,
+	                               &address_setup) ||
+	    address_setup.access_enabled.IsEmpty())
+	{
+		return false;
+	}
+	const auto bytes_id = spirv->GetConstantUint(bytes);
+	if (bytes_id == "unknown_uint_constant")
+	{
+		return false;
+	}
+	*dst_source += String8(R"(
+<address_setup>
+        %gen5_narrow_store_exec_<tag> = OpLoad %uint %exec_lo
+        %gen5_narrow_store_active_<tag> = OpINotEqual %bool %gen5_narrow_store_exec_<tag> %uint_0
+        %gen5_narrow_store_enabled_<tag> = OpLogicalAnd %bool %gen5_narrow_store_active_<tag> <access_enabled>
+               OpSelectionMerge %gen5_narrow_store_merge_<tag> None
+               OpBranchConditional %gen5_narrow_store_enabled_<tag> %gen5_narrow_store_then_<tag> %gen5_narrow_store_merge_<tag>
+        %gen5_narrow_store_then_<tag> = OpLabel
+        %gen5_narrow_store_f_<tag> = OpLoad %float %<value>
+        %gen5_narrow_store_u_<tag> = OpBitcast %uint %gen5_narrow_store_f_<tag>
+        %gen5_narrow_store_words_<tag> = OpCompositeConstruct %v4uint %gen5_narrow_store_u_<tag> %uint_0 %uint_0 %uint_0
+        %gen5_narrow_store_<tag> = OpFunctionCall %void %gen5_buffer_store_words <buffer_index> <byte_offset> %<bytes> %gen5_narrow_store_words_<tag>
+               OpBranch %gen5_narrow_store_merge_<tag>
+        %gen5_narrow_store_merge_<tag> = OpLabel
+)")
+	                   .ReplaceStr("<address_setup>", address_setup.source)
+	                   .ReplaceStr("<access_enabled>", address_setup.access_enabled)
+	                   .ReplaceStr("<buffer_index>", address_setup.buffer_index)
+	                   .ReplaceStr("<byte_offset>", address_setup.byte_offset)
+	                   .ReplaceStr("<bytes>", bytes_id)
+	                   .ReplaceStr("<value>", value.value)
+	                   .ReplaceStr("<tag>", String8::FromPrintf("%u_0", index));
+	return true;
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_BufferStoreDword_Vdata1VaddrSvSoffsIdxen)
 {
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
 	const auto* bind_info = spirv->GetBindInfo();
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_store(spirv, inst, static_cast<int>(index), 1, 4u, dst_source);
+	}
 
 	if (bind_info != nullptr && bind_info->storage_buffers.buffers_num > 0)
 	{
@@ -2103,6 +3253,10 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferStoreDwordx2_Vdata2VaddrSvSoffsIdxen)
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
 	const auto* bind_info = spirv->GetBindInfo();
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_store(spirv, inst, static_cast<int>(index), 2, 4u, dst_source);
+	}
 
 	if (bind_info != nullptr && bind_info->storage_buffers.buffers_num > 0)
 	{
@@ -2169,6 +3323,10 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferStoreDwordx4_Vdata4VaddrSvSoffsIdxen)
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
 	const auto* bind_info = spirv->GetBindInfo();
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_store(spirv, inst, static_cast<int>(index), 4, 4u, dst_source);
+	}
 
 	if (bind_info != nullptr && bind_info->storage_buffers.buffers_num > 0)
 	{
@@ -2239,6 +3397,10 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferStoreDwordx3_Vdata3VaddrSvSoffsIdxen)
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
 	const auto* bind_info = spirv->GetBindInfo();
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_store(spirv, inst, static_cast<int>(index), 3, 4u, dst_source);
+	}
 
 	if (bind_info != nullptr && bind_info->storage_buffers.buffers_num > 0)
 	{
@@ -2314,6 +3476,10 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferStoreFormatX_Vdata1VaddrSvSoffsIdxen)
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
 	const auto* bind_info = spirv->GetBindInfo();
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_store(spirv, inst, static_cast<int>(index), 1, 0u, dst_source);
+	}
 
 	if (bind_info != nullptr && bind_info->storage_buffers.buffers_num > 0)
 	{
@@ -2389,6 +3555,10 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferStoreFormatXy_Vdata2VaddrSvSoffsIdxen)
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
 	const auto* bind_info = spirv->GetBindInfo();
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_store(spirv, inst, static_cast<int>(index), 2, 0u, dst_source);
+	}
 
 	if (bind_info != nullptr && bind_info->storage_buffers.buffers_num > 0)
 	{
@@ -2461,11 +3631,27 @@ KYTY_RECOMPILER_FUNC(Recompile_BufferStoreFormatXy_Vdata2VaddrSvSoffsIdxen)
 	return false;
 }
 
+KYTY_RECOMPILER_FUNC(Recompile_BufferStoreFormatD16_VdataVaddrSvSoffsIdxen)
+{
+	const auto& inst      = code.GetInstructions().At(index);
+	const auto* bind_info = spirv->GetBindInfo();
+	if (!ShaderInstructionLoweringPreconditions(inst) || !Config::IsNextGen() || bind_info == nullptr ||
+	    bind_info->storage_buffers.buffers_num <= 0)
+	{
+		return false;
+	}
+	return emit_gen5_mubuf_format_store(spirv, inst, static_cast<int>(index), buffer_format_d16_components(inst.type), dst_source, true);
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_BufferStoreFormatXyzw_Vdata4VaddrSvSoffsIdxen)
 {
 	const auto& inst      = code.GetInstructions().At(index);
 	if (!ShaderInstructionLoweringPreconditions(inst)) { return false; }
 	const auto* bind_info = spirv->GetBindInfo();
+	if (buffer_store_is_guest_addressed(spirv, inst))
+	{
+		return emit_guest_buffer_store(spirv, inst, static_cast<int>(index), 4, 0u, dst_source);
+	}
 
 	if (bind_info != nullptr && bind_info->storage_buffers.buffers_num > 0)
 	{
@@ -3158,6 +4344,57 @@ KYTY_RECOMPILER_FUNC(Recompile_DsAtomic_XXX_VaddrVdataOffset)
 	return true;
 }
 
+// ds_min_f32 / ds_max_f32: MEM = NMin/NMax(MEM, DATA) (param[0]), the IEEE minNum/maxNum
+// that keeps the non-NaN operand. SPIR-V has no core float atomic min/max, so a
+// compare-exchange loop retries until no other lane changed the dword in between.
+KYTY_RECOMPILER_FUNC(Recompile_DsAtomicFloat_VaddrVdataOffset)
+{
+	const auto& inst       = code.GetInstructions().At(index);
+	const auto* input_info = spirv->GetCsInputInfo();
+	if (input_info == nullptr || input_info->lds_dwords == 0 || !ShaderLdsMemoryInstructionSupported(inst) || param == nullptr ||
+	    param[0] == nullptr)
+	{
+		return false;
+	}
+	const auto address   = operand_variable_to_str(inst.src[0]);
+	const auto data      = operand_variable_to_str(inst.src[1]);
+	const auto index_str = String8::FromPrintf("%u", index);
+	static const char* text = R"(
+%ldsf_ptr_<index> = OpAccessChain %_ptr_Workgroup_uint %lds %lds_index_<index>
+%ldsf_data_<index> = OpLoad %float %<data>
+               OpBranch %ldsf_pre_<index>
+%ldsf_pre_<index> = OpLabel
+%ldsf_first_<index> = OpLoad %uint %ldsf_ptr_<index>
+               OpBranch %ldsf_loop_<index>
+%ldsf_loop_<index> = OpLabel
+%ldsf_old_<index> = OpPhi %uint %ldsf_first_<index> %ldsf_pre_<index> %ldsf_seen_<index> %ldsf_cont_<index>
+               OpLoopMerge %ldsf_exit_<index> %ldsf_cont_<index> None
+               OpBranch %ldsf_body_<index>
+%ldsf_body_<index> = OpLabel
+%ldsf_old_f_<index> = OpBitcast %float %ldsf_old_<index>
+%ldsf_new_f_<index> = OpExtInst %float %GLSL_std_450 <op> %ldsf_old_f_<index> %ldsf_data_<index>
+%ldsf_new_<index> = OpBitcast %uint %ldsf_new_f_<index>
+%ldsf_seen_<index> = OpAtomicCompareExchange %uint %ldsf_ptr_<index> %<scope> %<semantics> %<relaxed> %ldsf_new_<index> %ldsf_old_<index>
+%ldsf_done_<index> = OpIEqual %bool %ldsf_seen_<index> %ldsf_old_<index>
+               OpBranch %ldsf_cont_<index>
+%ldsf_cont_<index> = OpLabel
+               OpBranchConditional %ldsf_done_<index> %ldsf_exit_<index> %ldsf_loop_<index>
+%ldsf_exit_<index> = OpLabel
+)";
+	const auto body = String8(text)
+	                      .ReplaceStr("<index>", index_str)
+	                      .ReplaceStr("<data>", data.value)
+	                      .ReplaceStr("<op>", param[0])
+	                      .ReplaceStr("<scope>", spirv->GetConstantUint(2u))
+	                      .ReplaceStr("<semantics>", spirv->GetConstantUint(0x108u))
+	                      .ReplaceStr("<relaxed>", spirv->GetConstantUint(0u));
+	*dst_source += GateLdsByExec(LdsAddressSnapshot(address.value, index_str) +
+	                                 EmitLdsAddressCheck(spirv, "lds_addr_u_" + index_str, inst.ds_offset, 1, index_str) +
+	                                 GateLdsByBounds(body, index_str),
+	                             index_str);
+	return true;
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_DsReadB32_VdstVaddrOffset)
 {
 	const auto& inst       = code.GetInstructions().At(index);
@@ -3174,6 +4411,154 @@ KYTY_RECOMPILER_FUNC(Recompile_DsReadB32_VdstVaddrOffset)
 	                  EmitLdsAddressCheck(spirv, "lds_addr_u_" + index_str, inst.ds_offset, dwords, index_str) +
 	                  LdsReadSpan(spirv, inst.dst, 0, dwords, index_str);
 	*dst_source += GateLdsByExec(body, index_str);
+	return true;
+}
+
+// Field width in bits of an 8/16-bit DS access (RDNA2 ISA 12.9).
+static uint32_t DsNarrowBits(ShaderInstructionType type)
+{
+	switch (type)
+	{
+		case ShaderInstructionType::DsReadI8:
+		case ShaderInstructionType::DsReadU8:
+		case ShaderInstructionType::DsWriteB8: return 8u;
+		default: return 16u;
+	}
+}
+
+// DS_READ_{I8,U8,I16,U16}: the byte or halfword at ADDR + offset, sign- or zero-extended
+// to 32 bits. An address outside LDS reads zero; a halfword address that is not
+// 2-byte aligned is treated like the dword forms treat a misaligned address.
+KYTY_RECOMPILER_FUNC(Recompile_DsReadNarrow_VdstVaddrOffset)
+{
+	const auto& inst       = code.GetInstructions().At(index);
+	const auto* input_info = spirv->GetCsInputInfo();
+	if (input_info == nullptr || input_info->lds_dwords == 0 || !ShaderLdsMemoryInstructionSupported(inst))
+	{
+		return false;
+	}
+	const uint32_t bits        = DsNarrowBits(inst.type);
+	const bool     sign_extend = inst.type == ShaderInstructionType::DsReadI8 || inst.type == ShaderInstructionType::DsReadI16;
+	const bool     d16_lo      = inst.type == ShaderInstructionType::DsReadU16D16;
+	const bool     d16_hi      = inst.type == ShaderInstructionType::DsReadU16D16Hi;
+	const auto     address     = operand_variable_to_str(inst.src[0]);
+	const auto     dst         = operand_variable_to_str(inst.dst);
+	const auto     index_str   = String8::FromPrintf("%u", index);
+	String8        store_expr;
+	if (d16_lo)
+	{
+		store_expr = String8(R"(%lds_prev_f_<tag> = OpLoad %float %<dst>
+%lds_prev_u_<tag> = OpBitcast %uint %lds_prev_f_<tag>
+%lds_prev_hi_<tag> = OpBitwiseAnd %uint %lds_prev_u_<tag> %<hi_mask>
+%lds_merged_<tag> = OpBitwiseOr %uint %lds_prev_hi_<tag> %lds_result_<tag>
+%lds_data_f_<tag> = OpBitcast %float %lds_merged_<tag>
+               OpStore %<dst> %lds_data_f_<tag>
+)")
+		                 .ReplaceStr("<hi_mask>", spirv->GetConstantUint(0xffff0000u));
+	} else if (d16_hi)
+	{
+		store_expr = String8(R"(%lds_prev_f_<tag> = OpLoad %float %<dst>
+%lds_prev_u_<tag> = OpBitcast %uint %lds_prev_f_<tag>
+%lds_prev_lo_<tag> = OpBitwiseAnd %uint %lds_prev_u_<tag> %<lo_mask>
+%lds_shifted_<tag> = OpShiftLeftLogical %uint %lds_result_<tag> %<c16>
+%lds_merged_<tag> = OpBitwiseOr %uint %lds_prev_lo_<tag> %lds_shifted_<tag>
+%lds_data_f_<tag> = OpBitcast %float %lds_merged_<tag>
+               OpStore %<dst> %lds_data_f_<tag>
+)")
+		                 .ReplaceStr("<lo_mask>", spirv->GetConstantUint(0xffffu))
+		                 .ReplaceStr("<c16>", spirv->GetConstantUint(16u));
+	} else
+	{
+		store_expr = R"(%lds_data_f_<tag> = OpBitcast %float %lds_result_<tag>
+               OpStore %<dst> %lds_data_f_<tag>
+)";
+	}
+	const auto read = (String8(R"(
+               OpSelectionMerge %lds_read_merge_<tag> None
+               OpBranchConditional %lds_valid_<tag> %lds_read_then_<tag> %lds_read_else_<tag>
+%lds_read_then_<tag> = OpLabel
+%lds_ptr_<tag> = OpAccessChain %_ptr_Workgroup_uint %lds %lds_index_<tag>
+%lds_word_u_<tag> = OpLoad %uint %lds_ptr_<tag>
+%lds_byte_<tag> = OpBitwiseAnd %uint %lds_byte_addr_<tag> %uint_3
+%lds_shift_<tag> = OpShiftLeftLogical %uint %lds_byte_<tag> %uint_3
+%lds_field_<tag> = <extract> %uint %lds_word_u_<tag> %lds_shift_<tag> %<bits>
+               OpBranch %lds_read_merge_<tag>
+%lds_read_else_<tag> = OpLabel
+               OpBranch %lds_read_merge_<tag>
+%lds_read_merge_<tag> = OpLabel
+%lds_result_<tag> = OpPhi %uint %lds_field_<tag> %lds_read_then_<tag> %uint_0 %lds_read_else_<tag>
+)") + store_expr)
+	                      .ReplaceStr("<extract>", sign_extend ? "OpBitFieldSExtract" : "OpBitFieldUExtract")
+	                      .ReplaceStr("<bits>", spirv->GetConstantUint(bits))
+	                      .ReplaceStr("<dst>", dst.value)
+	                      .ReplaceStr("<tag>", index_str);
+	const auto body = LdsAddressSnapshot(address.value, index_str) +
+	                  EmitLdsAddressCheck(spirv, "lds_addr_u_" + index_str, inst.ds_offset, 1, index_str, bits / 8u - 1u) + read;
+	*dst_source += GateLdsByExec(body, index_str);
+	return true;
+}
+
+// DS_WRITE_B8 / DS_WRITE_B16 store DATA0[7:0] / DATA0[15:0] at ADDR + offset. Lanes may
+// write neighbouring bytes of one dword, so the field is merged into its dword by a
+// compare-exchange loop: a separate clear and set would leave the OR of two lanes that
+// write the same byte, a value neither lane stored.
+KYTY_RECOMPILER_FUNC(Recompile_DsWriteNarrow_VaddrVdataOffset)
+{
+	const auto& inst       = code.GetInstructions().At(index);
+	const auto* input_info = spirv->GetCsInputInfo();
+	if (input_info == nullptr || input_info->lds_dwords == 0 || !ShaderLdsMemoryInstructionSupported(inst))
+	{
+		return false;
+	}
+	const uint32_t bits      = DsNarrowBits(inst.type);
+	const bool     d16_hi    = inst.type == ShaderInstructionType::DsWriteB16D16Hi;
+	const auto     address   = operand_variable_to_str(inst.src[0]);
+	const auto     data      = operand_variable_to_str(inst.src[1]);
+	const auto     index_str = String8::FromPrintf("%u", index);
+	const String8  data_expr = d16_hi
+	                               ? String8("%lds_data_raw_<tag> = OpBitcast %uint %lds_data_f_<tag>\n"
+	                                         "%lds_data_u_<tag> = OpShiftRightLogical %uint %lds_data_raw_<tag> %<c16>")
+	                                     .ReplaceStr("<c16>", spirv->GetConstantUint(16u))
+	                               : String8("%lds_data_u_<tag> = OpBitcast %uint %lds_data_f_<tag>");
+	const auto     write     = String8(R"(
+%lds_ptr_<tag> = OpAccessChain %_ptr_Workgroup_uint %lds %lds_index_<tag>
+%lds_byte_<tag> = OpBitwiseAnd %uint %lds_byte_addr_<tag> %uint_3
+%lds_shift_<tag> = OpShiftLeftLogical %uint %lds_byte_<tag> %uint_3
+%lds_mask_<tag> = OpShiftLeftLogical %uint %<field_mask> %lds_shift_<tag>
+%lds_keep_<tag> = OpNot %uint %lds_mask_<tag>
+%lds_data_f_<tag> = OpLoad %float %<data>
+<data_expr>
+%lds_data_s_<tag> = OpShiftLeftLogical %uint %lds_data_u_<tag> %lds_shift_<tag>
+%lds_data_m_<tag> = OpBitwiseAnd %uint %lds_data_s_<tag> %lds_mask_<tag>
+               OpBranch %lds_pre_<tag>
+%lds_pre_<tag> = OpLabel
+%lds_first_<tag> = OpLoad %uint %lds_ptr_<tag>
+               OpBranch %lds_loop_<tag>
+%lds_loop_<tag> = OpLabel
+%lds_old_<tag> = OpPhi %uint %lds_first_<tag> %lds_pre_<tag> %lds_seen_<tag> %lds_cont_<tag>
+               OpLoopMerge %lds_exit_<tag> %lds_cont_<tag> None
+               OpBranch %lds_body_<tag>
+%lds_body_<tag> = OpLabel
+%lds_kept_<tag> = OpBitwiseAnd %uint %lds_old_<tag> %lds_keep_<tag>
+%lds_new_<tag> = OpBitwiseOr %uint %lds_kept_<tag> %lds_data_m_<tag>
+%lds_seen_<tag> = OpAtomicCompareExchange %uint %lds_ptr_<tag> %<scope> %<semantics> %<relaxed> %lds_new_<tag> %lds_old_<tag>
+%lds_done_<tag> = OpIEqual %bool %lds_seen_<tag> %lds_old_<tag>
+               OpBranch %lds_cont_<tag>
+%lds_cont_<tag> = OpLabel
+               OpBranchConditional %lds_done_<tag> %lds_exit_<tag> %lds_loop_<tag>
+%lds_exit_<tag> = OpLabel
+)")
+	                             .ReplaceStr("<data_expr>", data_expr)
+	                             .ReplaceStr("<field_mask>", spirv->GetConstantUint(bits == 8u ? 0xffu : 0xffffu))
+	                             .ReplaceStr("<scope>", spirv->GetConstantUint(2u))
+	                             .ReplaceStr("<semantics>", spirv->GetConstantUint(0x108u))
+	                             .ReplaceStr("<relaxed>", spirv->GetConstantUint(0u))
+	                             .ReplaceStr("<data>", data.value)
+	                             .ReplaceStr("<tag>", index_str);
+	const auto checked = LdsAddressSnapshot(address.value, index_str) +
+	                     EmitLdsAddressCheck(spirv, "lds_addr_u_" + index_str, inst.ds_offset, 1, index_str, bits / 8u - 1u) +
+	                     GateLdsByBounds(write, index_str);
+	*dst_source += GateLdsByExec(checked, index_str);
 	return true;
 }
 
@@ -3396,7 +4781,7 @@ static bool emit_gen5_buffer_load_lds(Spirv* spirv, const ShaderInstruction& ins
 		return false;
 	}
 	BufferAddressSetup address_setup;
-	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, 4u, BufferAddressRangeCheck::RawZeroRecord, &address_setup) ||
+	if (!emit_buffer_address_setup(spirv, inst, instruction_index, 0, 4u, BufferAddressRangeCheck::GuestBounds, &address_setup) ||
 	    address_setup.access_enabled.IsEmpty())
 	{
 		return false;
@@ -3649,7 +5034,7 @@ static String8 GuestScalarBufferAddress(Spirv* spirv, const ShaderInstruction& i
 
 // Loads every word with one translation (EmitGuestLoad resolves a page
 // crossing separately); a word at or past the descriptor's byte extent reads 0.
-static bool EmitGuestScalarBufferWords(Spirv* spirv, const String8& tag, uint32_t components, String8* source)
+static bool EmitGuestScalarBufferWords(Spirv* spirv, const String8& tag, uint32_t components, uint32_t index, String8* source)
 {
 	*source += String8(R"(
 %<t>_address = OpIAdd %ulong %<t>_base %<t>_offset64
@@ -3657,7 +5042,7 @@ static bool EmitGuestScalarBufferWords(Spirv* spirv, const String8& tag, uint32_
 %<t>_shift = OpShiftRightLogical %ulong %<t>_address %uint_32
 %<t>_hi = OpUConvert %uint %<t>_shift
 )").ReplaceStr("<t>", tag);
-	if (!spirv->EmitGuestLoad(tag + "_lo", tag + "_hi", static_cast<int>(components), tag + "_load", source)) { return false; }
+	if (!spirv->EmitGuestLoad(tag + "_lo", tag + "_hi", static_cast<int>(components), tag + "_load", source, false, index)) { return false; }
 	for (uint32_t word = 0; word < components; ++word)
 	{
 		*source += String8(R"(
@@ -3673,8 +5058,260 @@ static bool EmitGuestScalarBufferWords(Spirv* spirv, const String8& tag, uint32_
 	return true;
 }
 
-static bool EmitGuestScalarBufferLoad(Spirv* spirv, const ShaderInstruction& inst, uint32_t index, uint32_t components,
-                                      String8* dst_source)
+// The nearest instruction before `index` on its unique-predecessor chain that writes `unit`.
+static bool LastScalarUnitWriter(const ShaderCode& code, uint32_t index, int unit, uint32_t* writer)
+{
+	uint32_t i    = index;
+	uint32_t next = index;
+	for (; ScalarUniquePredecessor(code, next, &i); next = i)
+	{
+		const auto& inst = code.GetInstructions().At(i);
+		if (inst.type == ShaderInstructionType::SSwappcB64 || inst.type == ShaderInstructionType::SSetpcB64 ||
+		    ScalarOperandWritesUnit(inst.dst2, unit))
+		{
+			return false;
+		}
+		if (ScalarOperandWritesUnit(inst.dst, unit))
+		{
+			*writer = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool IsPlainScalarConstant(const ShaderOperand& op)
+{
+	return (op.type == ShaderOperandType::LiteralConstant || op.type == ShaderOperandType::IntegerInlineConstant) && !op.negate &&
+	       !op.absolute && !op.dpp && op.multiplier == 1.0f;
+}
+
+static bool IsPlainSgpr(const ShaderOperand& op, int register_id)
+{
+	return op.type == ShaderOperandType::Sgpr && op.register_id == register_id && op.size <= 1 && !op.negate && !op.absolute &&
+	       !op.dpp && op.swizzle == 6u;
+}
+
+// s_add_u32 / s_addc_u32 s[r], C, s[r] in either source order.
+static bool AddsConstantInPlace(const ShaderInstruction& inst, ShaderInstructionType type, int register_id, uint32_t* constant)
+{
+	if (inst.type != type || inst.src_num != 2 || !IsPlainSgpr(inst.dst, register_id))
+	{
+		return false;
+	}
+	const int c = IsPlainScalarConstant(inst.src[0]) ? 0 : 1;
+	if (!IsPlainScalarConstant(inst.src[c]) || !IsPlainSgpr(inst.src[1 - c], register_id))
+	{
+		return false;
+	}
+	*constant = inst.src[c].constant.u;
+	return true;
+}
+
+bool ShaderProgramRelativeScalarDescriptor(const ShaderCode& code, uint32_t index, ProgramRelativeScalarDescriptor* out)
+{
+	const auto& insts = code.GetInstructions();
+	const auto& load  = insts.At(index);
+	const int   base  = load.src[0].register_id;
+	if (!ShaderInstructionIsScalarBufferLoad(load) || load.src_num != 2 || load.src[0].type != ShaderOperandType::Sgpr || load.src[0].size != 4 || base < 0 || base > 100 ||
+	    (base % 4) != 0 || load.dst.size < 1 || load.dst.size > 16)
+	{
+		return false;
+	}
+	uint32_t records_at = 0;
+	uint32_t hi_at      = 0;
+	uint32_t lo_at      = 0;
+	uint32_t add_at     = 0;
+	uint32_t getpc_at   = 0;
+	uint32_t carry      = 0;
+	uint32_t delta      = 0;
+	if (!LastScalarUnitWriter(code, index, base + 2, &records_at) || !LastScalarUnitWriter(code, index, base + 1, &hi_at) ||
+	    !LastScalarUnitWriter(code, index, base, &lo_at))
+	{
+		return false;
+	}
+	const auto& records = insts.At(records_at);
+	if (records.type != ShaderInstructionType::SMovB32 || records.src_num != 1 || !IsPlainSgpr(records.dst, base + 2) ||
+	    !IsPlainScalarConstant(records.src[0]))
+	{
+		return false;
+	}
+	// The carry is the add's only when the add runs right before the addc on every path.
+	if (!AddsConstantInPlace(insts.At(hi_at), ShaderInstructionType::SAddcU32, base + 1, &carry) || carry != 0u ||
+	    !ScalarUniquePredecessor(code, hi_at, &add_at) || add_at != lo_at ||
+	    !AddsConstantInPlace(insts.At(lo_at), ShaderInstructionType::SAddU32, base, &delta) ||
+	    !ScalarUniquePredecessor(code, lo_at, &getpc_at))
+	{
+		return false;
+	}
+	const auto& getpc = insts.At(getpc_at);
+	if (getpc.type != ShaderInstructionType::SGetpcB64 || getpc.dst.type != ShaderOperandType::Sgpr || getpc.dst.register_id != base ||
+	    getpc.dst.size != 2 || getpc.pc >= code.GetContinuationPc() || getpc.pc > UINT32_MAX - 4u)
+	{
+		return false;
+	}
+	// D.u64 = PC + 4 (RDNA2 ISA, S_GETPC_B64). The program base is 256-byte
+	// aligned (PGM_LO << 8), so clearing the low two bits of the 64-bit base
+	// clears them in the offset alone.
+	const uint64_t offset = (static_cast<uint64_t>(getpc.pc) + 4u + delta) & ~uint64_t {3};
+	// Room for the widest load, 16 dwords, past the offset.
+	if (offset > UINT32_MAX - 64u)
+	{
+		return false;
+	}
+	out->offset  = static_cast<uint32_t>(offset);
+	out->records = records.src[0].constant.u;
+	return true;
+}
+
+uint64_t ShaderProgramWindowRequiredBytes(const ShaderCode& code)
+{
+	uint64_t    required = 0;
+	const auto& insts    = code.GetInstructions();
+	for (uint32_t index = 0; index < insts.Size(); ++index)
+	{
+		ProgramRelativeScalarDescriptor descriptor;
+		if (!ShaderProgramRelativeScalarDescriptor(code, index, &descriptor) || descriptor.records == 0u)
+		{
+			continue;
+		}
+		const uint32_t components = static_cast<uint32_t>(insts.At(index).dst.size);
+		const uint32_t max_off    = (descriptor.records - 1u) & ~3u;
+		const uint64_t end        = static_cast<uint64_t>(descriptor.offset) + max_off + 4ull * components;
+		if (end > required)
+		{
+			required = end;
+		}
+	}
+	return required;
+}
+
+// A program-relative load that lies in the program-base window (see
+// GuestDeviceAddressWindow) reads its device bytes directly; a load outside
+// the window takes the `table` path. An offset at or past `records` yields
+// zero without reading memory, so when the pipeline specializes
+// `%gda_pw_covers` to true (program_window_bytes >= ShaderProgramWindowRequiredBytes)
+// every in-bounds load is guaranteed inside the window and the driver can
+// eliminate the cold `table` fallback. A window hit lies in mapped guest memory
+// inside the 48-bit address space (RDNA2: PC[47:0], V# base[47:0]), so the
+// descriptor's stride field is zero and N records are N bytes. Leaves %<tag>_<w>_word.
+static bool EmitProgramWindowScalarBufferLoad(const Spirv* spirv, const ProgramRelativeScalarDescriptor& descriptor, const String8& tag,
+                                              uint32_t components, const String8& table, String8* source)
+{
+	const auto* bind = spirv->GetBindInfo();
+	if (bind == nullptr || !bind->program_base_used)
+	{
+		return false;
+	}
+	if (descriptor.records == 0u)
+	{
+		for (uint32_t word = 0; word < components; ++word)
+		{
+			*source += String8::FromPrintf("%%%s_%u_word = OpCopyObject %%uint %%uint_0\n", tag.c_str(), word);
+		}
+		return true;
+	}
+	const auto start   = spirv->GetConstantUint(descriptor.offset);
+	const auto extent  = spirv->GetConstantUint(descriptor.offset + 4u * components);
+	const auto records = spirv->GetConstantUint(descriptor.records);
+	if (start == "unknown_uint_constant" || extent == "unknown_uint_constant" || records == "unknown_uint_constant")
+	{
+		return false;
+	}
+	const bool vectors = components >= 4u;
+	String8    text    = String8(R"(
+%<t>_off = OpBitwiseAnd %uint %<t>_offset %<align>
+%<t>_in_rec = OpULessThan %bool %<t>_off %<records>
+OpSelectionMerge %<t>_rec_end None
+OpBranchConditional %<t>_in_rec %<t>_rec_live %<t>_rec_oob
+%<t>_rec_oob = OpLabel
+OpBranch %<t>_rec_end
+%<t>_rec_live = OpLabel
+%<t>_pw_p = OpAccessChain %<ptr> %vsharp %int_0 %<table block> %int_3
+%<t>_pw = OpLoad %uint %<t>_pw_p
+%<t>_room = OpISub %uint %<t>_pw %<extent>
+%<t>_fits = OpUGreaterThanEqual %bool %<t>_pw %<extent>
+%<t>_below = OpULessThanEqual %bool %<t>_off %<t>_room
+%<t>_hit = OpLogicalAnd %bool %<t>_fits %<t>_below
+%<t>_direct = OpLogicalOr %bool %gda_pw_covers %<t>_hit
+OpSelectionMerge %<t>_end None
+OpBranchConditional %<t>_direct %<t>_window %<t>_table
+%<t>_window = OpLabel
+%<t>_pd_lo_p = OpAccessChain %<ptr> %vsharp %int_0 %<program block> %int_2
+%<t>_pd_hi_p = OpAccessChain %<ptr> %vsharp %int_0 %<program block> %int_3
+%<t>_pd_lo = OpLoad %uint %<t>_pd_lo_p
+%<t>_pd_hi = OpLoad %uint %<t>_pd_hi_p
+%<t>_pd_lo64 = OpUConvert %ulong %<t>_pd_lo
+%<t>_pd_hi64 = OpUConvert %ulong %<t>_pd_hi
+%<t>_pd_his = OpShiftLeftLogical %ulong %<t>_pd_hi64 %uint_32
+%<t>_pdev = OpBitwiseOr %ulong %<t>_pd_his %<t>_pd_lo64
+%<t>_rel = OpIAdd %uint %<t>_off %<start>
+%<t>_rel64 = OpUConvert %ulong %<t>_rel
+%<t>_dev = OpIAdd %ulong %<t>_pdev %<t>_rel64
+)");
+	for (uint32_t word = 0; word < components; ++word)
+	{
+		const auto w = String8::FromPrintf("%u", word);
+		if (vectors && word % 4u == 0u)
+		{
+			text += String8::FromPrintf("%%<t>_v%u_a = OpIAdd %%ulong %%<t>_dev %%gda_u64_%u\n"
+			                            "%%<t>_v%u_p = OpConvertUToPtr %%_ptr_PhysicalStorageBuffer_v4uint %%<t>_v%u_a\n"
+			                            "%%<t>_v%u = OpLoad %%v4uint %%<t>_v%u_p Aligned 4\n",
+			                            word / 4u, word * 4u, word / 4u, word / 4u, word / 4u, word / 4u);
+		}
+		if (vectors)
+		{
+			text += String8::FromPrintf("%%<t>_%u_direct = OpCompositeExtract %%uint %%<t>_v%u %u\n", word, word / 4u, word % 4u);
+		} else
+		{
+			text += String8::FromPrintf("%%<t>_%u_a = OpIAdd %%ulong %%<t>_dev %%gda_u64_%u\n"
+			                            "%%<t>_%u_p = OpConvertUToPtr %%_ptr_PhysicalStorageBuffer_uint %%<t>_%u_a\n"
+			                            "%%<t>_%u_direct = OpLoad %%uint %%<t>_%u_p Aligned 4\n",
+			                            word, word * 4u, word, word, word, word);
+		}
+		// A word at or past the N-byte extent reads 0, as on the table path.
+		if (descriptor.records <= 4u * word)
+		{
+			text += String8("%<t>_<w>_window_value = OpCopyObject %uint %uint_0\n").ReplaceStr("<w>", w);
+			continue;
+		}
+		const auto limit = spirv->GetConstantUint(descriptor.records - 4u * word);
+		if (limit == "unknown_uint_constant")
+		{
+			return false;
+		}
+		text += String8(R"(%<t>_<w>_inside_window = OpULessThan %bool %<t>_off %<limit>
+%<t>_<w>_window_value = OpSelect %uint %<t>_<w>_inside_window %<t>_<w>_direct %uint_0
+)")
+		            .ReplaceStr("<w>", w)
+		            .ReplaceStr("<limit>", limit);
+	}
+	text += "OpBranch %<t>_end\n%<t>_table = OpLabel\n";
+	text += table;
+	text += "OpBranch %<t>_table_end\n%<t>_table_end = OpLabel\nOpBranch %<t>_end\n%<t>_end = OpLabel\n";
+	for (uint32_t word = 0; word < components; ++word)
+	{
+		text += String8::FromPrintf("%%<t>_%u_live = OpPhi %%uint %%<t>_%u_window_value %%<t>_window %%<t>_%u_value %%<t>_table_end\n", word,
+		                            word, word);
+	}
+	text += "OpBranch %<t>_rec_end\n%<t>_rec_end = OpLabel\n";
+	for (uint32_t word = 0; word < components; ++word)
+	{
+		text += String8::FromPrintf("%%<t>_%u_word = OpPhi %%uint %%<t>_%u_live %%<t>_end %%uint_0 %%<t>_rec_oob\n", word, word);
+	}
+	*source += text.ReplaceStr("<t>", tag)
+	               .ReplaceStr("<align>", spirv->GetConstantUint(0xfffffffcu))
+	               .ReplaceStr("<ptr>", bind->vsharp_uniform_buffer ? "_ptr_Uniform_uint" : "_ptr_PushConstant_uint")
+	               .ReplaceStr("<table block>", spirv->GetConstantInt(static_cast<int>(bind->device_address_offset_dw / 4u)))
+	               .ReplaceStr("<program block>", spirv->GetConstantInt(static_cast<int>(bind->program_base_offset_dw / 4u)))
+	               .ReplaceStr("<extent>", extent)
+	               .ReplaceStr("<start>", start)
+	               .ReplaceStr("<records>", records);
+	return true;
+}
+
+static bool EmitGuestScalarBufferLoad(const ShaderCode& code, Spirv* spirv, const ShaderInstruction& inst, uint32_t index,
+                                      uint32_t components, String8* dst_source)
 {
 	const uint32_t alignment = components == 1u ? 1u : (components == 2u ? 2u : 4u);
 	const bool     sgpr_dst  = inst.dst.type == ShaderOperandType::Sgpr && inst.dst.size == components && inst.dst.register_id >= 0 &&
@@ -3694,13 +5331,23 @@ static bool EmitGuestScalarBufferLoad(Spirv* spirv, const ShaderInstruction& ins
 	if (!operand_load_uint(spirv, inst.src[1], tag + "_soffset", tag, &source)) { return false; }
 	source += String8::FromPrintf("\n%%%s_offset = OpIAdd %%uint %%%s_soffset %%%s\n", tag.c_str(), tag.c_str(),
 	                              spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset)).c_str());
-	source += GuestScalarBufferAddress(spirv, inst, tag, tag + "_offset");
-	if (!EmitGuestScalarBufferWords(spirv, tag, components, &source)) { return false; }
+	String8 table = GuestScalarBufferAddress(spirv, inst, tag, tag + "_offset");
+	if (!EmitGuestScalarBufferWords(spirv, tag, components, index, &table)) { return false; }
+	const char*                     word_suffix = "_value";
+	ProgramRelativeScalarDescriptor descriptor;
+	if (ShaderProgramRelativeScalarDescriptor(code, index, &descriptor) &&
+	    EmitProgramWindowScalarBufferLoad(spirv, descriptor, tag, components, table, &source))
+	{
+		word_suffix = "_word";
+	} else
+	{
+		source += table;
+	}
 	// Load every word before committing results: SDST may overlap SBASE/SOFFSET.
 	for (uint32_t word = 0; word < components; ++word)
 	{
 		const auto dst = operand_variable_to_str(inst.dst, static_cast<int>(word));
-		source += String8::FromPrintf("OpStore %%%s %%%s_%u_value\n", dst.value.c_str(), tag.c_str(), word);
+		source += String8::FromPrintf("OpStore %%%s %%%s_%u%s\n", dst.value.c_str(), tag.c_str(), word, word_suffix);
 	}
 	*dst_source += source;
 	return true;
@@ -3708,6 +5355,7 @@ static bool EmitGuestScalarBufferLoad(Spirv* spirv, const ShaderInstruction& ins
 
 // S_BUFFER_LOAD through a by-address row (ShaderStorageResources::by_address):
 // SOFFSET + OFFSET (RDNA2 ISA, SMEM) from the device address in words 0-1.
+// WriteStorageAddressRow writes the backed byte count directly into word 2.
 static bool EmitAddressScalarBufferLoad(Spirv* spirv, const ShaderInstruction& inst, uint32_t index, uint32_t components,
                                         String8* dst_source)
 {
@@ -3769,11 +5417,18 @@ static bool ScalarBufferUsesGuestAddress(const Spirv* spirv, const ShaderInstruc
 {
 	const auto* bind           = spirv->GetBindInfo();
 	const auto* vertex         = spirv->GetVsInputInfo();
-	const int   user_data_base = vertex != nullptr && vertex->gs_prolog ? 8 : 0;
+	const bool  vertex_front   = vertex != nullptr && vertex->gs_prolog;
+	const int   user_data_base = vertex_front ? 8 : 0;
 	const bool  stage          = spirv->GetPsInputInfo() != nullptr || spirv->UsesGeometryCompute() ||
 	                    spirv->GetCode().GetType() == ShaderType::Compute;
-	return Config::IsNextGen() && stage && bind != nullptr &&
-	       ShaderScalarBufferUsesRuntimeDescriptor(*bind, inst, user_data_base);
+	if (!Config::IsNextGen() || bind == nullptr || !ShaderScalarBufferUsesRuntimeDescriptor(*bind, inst, user_data_base))
+	{
+		return false;
+	}
+	// A vertex front's SGPRs below its user data hold system values at entry: a
+	// V# there, or one that replaced a bound descriptor, was built by the shader.
+	return stage || (vertex_front && (inst.src[0].register_id + 4 <= user_data_base ||
+	                                  ShaderBufferConsumerRedefinesDescriptor(*bind, inst)));
 }
 
 static bool RecompileZeroSBufferLoad(const ShaderInstruction& inst, uint32_t components, const ShaderBindResources* bind_info,
@@ -3812,7 +5467,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
 	const auto* bind_info = spirv->GetBindInfo();
 	if (ScalarBufferUsesGuestAddress(spirv, inst))
 	{
-		return EmitGuestScalarBufferLoad(spirv, inst, index, 1u, dst_source);
+		return EmitGuestScalarBufferLoad(code, spirv, inst, index, 1u, dst_source);
 	}
 	if (buffer_reads_by_address(spirv, inst, 0))
 	{
@@ -3827,6 +5482,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
 	{
 		auto    dst_value   = operand_variable_to_str(inst.dst);
 		auto    src0_value0 = operand_variable_to_str(inst.src[0], 0);
+		auto    src0_value1 = operand_variable_to_str(inst.src[0], 1);
 		String8 index_str   = String8::FromPrintf("%u", index);
 		String8 load1;
 
@@ -3838,12 +5494,16 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
 			return false;
 		}
 
+		const String8 sub_mask = spirv->GetConstantUint(Config::IsNextGen() ? 0x0000ffffu : 0x00000fffu);
 		static const char* text_plain = R"(
         <load1>
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword %<p0> %temp_int_1 %temp_int_2
 )";
@@ -3853,7 +5513,10 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1imm_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1imm_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword %<p0> %temp_int_1 %temp_int_2
 )";
@@ -3862,6 +5525,8 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDword_SdstSvSoffset)
 		                   .ReplaceStr("<load1>", load1)
 		                   .ReplaceStr("<index>", index_str)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value)
+		                   .ReplaceStr("<src0_value1>", src0_value1.value)
+		                   .ReplaceStr("<sub_mask>", sub_mask)
 		                   .ReplaceStr("<p0>", dst_value.value)
 		                   .ReplaceStr("<imm>", spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset)));
 
@@ -3877,7 +5542,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
 	const auto* bind_info = spirv->GetBindInfo();
 	if (ScalarBufferUsesGuestAddress(spirv, inst))
 	{
-		return EmitGuestScalarBufferLoad(spirv, inst, index, 2u, dst_source);
+		return EmitGuestScalarBufferLoad(code, spirv, inst, index, 2u, dst_source);
 	}
 	if (buffer_reads_by_address(spirv, inst, 0))
 	{
@@ -3893,6 +5558,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
 		auto    dst_value0  = operand_variable_to_str(inst.dst, 0);
 		auto    dst_value1  = operand_variable_to_str(inst.dst, 1);
 		auto    src0_value0 = operand_variable_to_str(inst.src[0], 0);
+		auto    src0_value1 = operand_variable_to_str(inst.src[0], 1);
 		String8 index_str   = String8::FromPrintf("%u", index);
 		String8 load1;
 
@@ -3904,12 +5570,16 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
 			return false;
 		}
 
+		const String8 sub_mask = spirv->GetConstantUint(Config::IsNextGen() ? 0x0000ffffu : 0x00000fffu);
 		static const char* text_plain = R"(
         <load1>
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword_2 %<p0> %<p1> %temp_int_1 %temp_int_2
 )";
@@ -3919,7 +5589,10 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1imm_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1imm_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword_2 %<p0> %<p1> %temp_int_1 %temp_int_2
 )";
@@ -3928,6 +5601,8 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx2_Sdst2SvSoffset)
 		                   .ReplaceStr("<load1>", load1)
 		                   .ReplaceStr("<index>", index_str)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value)
+		                   .ReplaceStr("<src0_value1>", src0_value1.value)
+		                   .ReplaceStr("<sub_mask>", sub_mask)
 		                   .ReplaceStr("<p0>", dst_value0.value)
 		                   .ReplaceStr("<p1>", dst_value1.value)
 		                   .ReplaceStr("<imm>", spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset)));
@@ -3944,7 +5619,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
 	const auto* bind_info = spirv->GetBindInfo();
 	if (ScalarBufferUsesGuestAddress(spirv, inst))
 	{
-		return EmitGuestScalarBufferLoad(spirv, inst, index, 4u, dst_source);
+		return EmitGuestScalarBufferLoad(code, spirv, inst, index, 4u, dst_source);
 	}
 	if (buffer_reads_by_address(spirv, inst, 0))
 	{
@@ -3964,6 +5639,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
 		auto dst_value2  = operand_variable_to_str(inst.dst, 2);
 		auto dst_value3  = operand_variable_to_str(inst.dst, 3);
 		auto src0_value0 = operand_variable_to_str(inst.src[0], 0);
+		auto src0_value1 = operand_variable_to_str(inst.src[0], 1);
 		// String8 offset      = spirv->GetConstant(inst.src[1]);
 
 		if (dst_value0.type != SpirvType::Uint) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: dst_value0.type != SpirvType::Uint condition ignored (continuing)\n"); }
@@ -3983,12 +5659,16 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
 
 		// Optional SMEM immediate: final byte offset = SGPR soffset + signed imm
 		// (captured s_buffer_load_dwordx4 s[…], s[…], s24 offset:0x10).
+		const String8 sub_mask = spirv->GetConstantUint(Config::IsNextGen() ? 0x0000ffffu : 0x00000fffu);
 		static const char* text_plain = R"(
         <load1>
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword_4 %<p0> %<p1> %<p2> %<p3> %temp_int_1 %temp_int_2
 )";
@@ -3998,7 +5678,10 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
         %t100_<index> = OpLoad %uint %<src0_value0>
         %t101_<index> = OpBitcast %int %t100_<index>
                OpStore %temp_int_2 %t101_<index>
-        %t102_<index> = OpBitcast %int %t1imm_<index>
+        %t1sub_raw_<index> = OpLoad %uint %<src0_value1>
+        %t1sub_<index> = OpBitwiseAnd %uint %t1sub_raw_<index> %<sub_mask>
+        %t1off_<index> = OpIAdd %uint %t1imm_<index> %t1sub_<index>
+        %t102_<index> = OpBitcast %int %t1off_<index>
                OpStore %temp_int_1 %t102_<index>
         %t110_<index> = OpFunctionCall %void %sbuffer_load_dword_4 %<p0> %<p1> %<p2> %<p3> %temp_int_1 %temp_int_2
 )";
@@ -4006,6 +5689,8 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx4_Sdst4SvSoffset)
 		*dst_source += String8(text)
 		                   .ReplaceStr("<load1>", load1)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value)
+		                   .ReplaceStr("<src0_value1>", src0_value1.value)
+		                   .ReplaceStr("<sub_mask>", sub_mask)
 		                   .ReplaceStr("<p0>", dst_value0.value)
 		                   .ReplaceStr("<p1>", dst_value1.value)
 		                   .ReplaceStr("<p2>", dst_value2.value)
@@ -4082,25 +5767,40 @@ String8 Spirv::WrapVertexScalarBufferProbe(const ShaderInstruction& inst, uint32
 	return before + original + after;
 }
 
-static String8 SBufferOffsetDefinition(Spirv* spirv, const ShaderOperand& offset, uint32_t index, int32_t immediate)
+static String8 SBufferOffsetDefinition(Spirv* spirv, const ShaderOperand& descriptor, const ShaderOperand& offset,
+                                       uint32_t index, int32_t immediate)
 {
+	const auto    src0_value1 = operand_variable_to_str(descriptor, 1);
+	const String8 sub_mask    = spirv->GetConstantUint(Config::IsNextGen() ? 0x0000ffffu : 0x00000fffu);
+	String8       definition;
+	String8       base_uint;
 	if (operand_is_constant(offset))
 	{
-		return String8::FromPrintf("        %%t102_%u = OpBitcast %%int %%%s", index, spirv->GetConstant(offset).c_str());
-	}
-
-	const auto raw = String8::FromPrintf("%%t102_raw_%u", index);
-	String8    definition = String8::FromPrintf("        %s = OpLoad %%uint %%%s\n", raw.c_str(), operand_variable_to_str(offset).value.c_str());
-	if (immediate != 0)
+		const auto c_uint = String8::FromPrintf("%%t102_c_%u", index);
+		definition += String8::FromPrintf("        %s = OpBitcast %%uint %%%s\n", c_uint.c_str(), spirv->GetConstant(offset).c_str());
+		base_uint = c_uint;
+	} else
 	{
-		const auto adjusted = String8::FromPrintf("%%t102_imm_%u", index);
-		definition += String8::FromPrintf("        %s = OpIAdd %%uint %s %%%s\n", adjusted.c_str(), raw.c_str(),
-		                                  spirv->GetConstantUint(static_cast<uint32_t>(immediate)).c_str());
-		definition += String8::FromPrintf("        %%t102_%u = OpBitcast %%int %s", index, adjusted.c_str());
-		return definition;
+		const auto raw = String8::FromPrintf("%%t102_raw_%u", index);
+		definition += String8::FromPrintf("        %s = OpLoad %%uint %%%s\n", raw.c_str(), operand_variable_to_str(offset).value.c_str());
+		if (immediate != 0)
+		{
+			const auto adjusted = String8::FromPrintf("%%t102_imm_%u", index);
+			definition += String8::FromPrintf("        %s = OpIAdd %%uint %s %%%s\n", adjusted.c_str(), raw.c_str(),
+			                                  spirv->GetConstantUint(static_cast<uint32_t>(immediate)).c_str());
+			base_uint = adjusted;
+		} else
+		{
+			base_uint = raw;
+		}
 	}
-
-	definition += String8::FromPrintf("        %%t102_%u = OpBitcast %%int %s", index, raw.c_str());
+	const auto sub_raw = String8::FromPrintf("%%t102_sub_raw_%u", index);
+	const auto sub     = String8::FromPrintf("%%t102_sub_%u", index);
+	const auto total   = String8::FromPrintf("%%t102_off_%u", index);
+	definition += String8::FromPrintf("        %s = OpLoad %%uint %%%s\n", sub_raw.c_str(), src0_value1.value.c_str());
+	definition += String8::FromPrintf("        %s = OpBitwiseAnd %%uint %s %%%s\n", sub.c_str(), sub_raw.c_str(), sub_mask.c_str());
+	definition += String8::FromPrintf("        %s = OpIAdd %%uint %s %s\n", total.c_str(), base_uint.c_str(), sub.c_str());
+	definition += String8::FromPrintf("        %%t102_%u = OpBitcast %%int %s", index, total.c_str());
 	return definition;
 }
 
@@ -4110,7 +5810,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx8_Sdst8SvSoffset)
 	const auto* bind_info = spirv->GetBindInfo();
 	if (ScalarBufferUsesGuestAddress(spirv, inst))
 	{
-		return EmitGuestScalarBufferLoad(spirv, inst, index, 8u, dst_source);
+		return EmitGuestScalarBufferLoad(code, spirv, inst, index, 8u, dst_source);
 	}
 	if (buffer_reads_by_address(spirv, inst, 0))
 	{
@@ -4154,7 +5854,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx8_Sdst8SvSoffset)
 			text = text.ReplaceStr(String8::FromPrintf("<p%d>", i), dst_value[i].value);
 		}
 
-		*dst_source += text.ReplaceStr("<offset_def>", SBufferOffsetDefinition(spirv, inst.src[1], index, inst.smem_imm_offset))
+		*dst_source += text.ReplaceStr("<offset_def>", SBufferOffsetDefinition(spirv, inst.src[0], inst.src[1], index, inst.smem_imm_offset))
 		                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
 		                   .ReplaceStr("<offset>", offset)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value);
@@ -4171,7 +5871,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx16_Sdst16SvSoffset)
 	const auto* bind_info = spirv->GetBindInfo();
 	if (ScalarBufferUsesGuestAddress(spirv, inst))
 	{
-		return EmitGuestScalarBufferLoad(spirv, inst, index, 16u, dst_source);
+		return EmitGuestScalarBufferLoad(code, spirv, inst, index, 16u, dst_source);
 	}
 	if (buffer_reads_by_address(spirv, inst, 0))
 	{
@@ -4215,7 +5915,7 @@ KYTY_RECOMPILER_FUNC(Recompile_SBufferLoadDwordx16_Sdst16SvSoffset)
 			text = text.ReplaceStr(String8::FromPrintf("<p%d>", i), dst_value[i].value);
 		}
 
-		*dst_source += text.ReplaceStr("<offset_def>", SBufferOffsetDefinition(spirv, inst.src[1], index, inst.smem_imm_offset))
+		*dst_source += text.ReplaceStr("<offset_def>", SBufferOffsetDefinition(spirv, inst.src[0], inst.src[1], index, inst.smem_imm_offset))
 		                   .ReplaceStr("<index>", String8::FromPrintf("%u", index))
 		                   .ReplaceStr("<offset>", offset)
 		                   .ReplaceStr("<src0_value0>", src0_value0.value);
@@ -4256,7 +5956,7 @@ static bool recompile_sload_from_extended(uint32_t index, const ShaderInstructio
 	// offset; other loads index the EUD by their SMEM offset.
 	const auto* bind_info     = spirv->GetBindInfo();
 	int         mapped_offset = 0;
-	const bool  pc_mapped     = spirv->GetDynamicSLoadOffset(inst.pc, &mapped_offset);
+	const bool  pc_mapped     = spirv->GetDynamicSLoadOffset(inst.pc, inst.dst.register_id, &mapped_offset);
 	if (bind_info == nullptr || (!bind_info->extended.used && !pc_mapped))
 	{
 		return false;
@@ -4394,7 +6094,120 @@ static bool recompile_sload_from_fetch_attrib(uint32_t index, const ShaderInstru
 	return true;
 }
 
-String8 Spirv::MaterializeAssembledDescriptors(const ShaderInstruction& inst) const
+// Whether entry is the first heap texture with its loop (by_load false) or its
+// load (by_load true), which declares and writes that record index.
+static bool ShaderHeapFirstRecordEntry(const ShaderBindResources& bind, uint32_t entry, bool by_load)
+{
+	const auto& heap = bind.heap_textures.At(entry);
+	for (uint32_t prior = 0; prior < entry; ++prior)
+	{
+		const auto& other = bind.heap_textures.At(prior);
+		if (other.slot_pc != UINT32_MAX && (by_load ? other.load_pc == heap.load_pc : other.slot_pc == heap.slot_pc))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+String8 Spirv::HeapRecordVariables() const
+{
+	String8 source;
+	for (uint32_t entry = 0; m_bind != nullptr && entry < m_bind->heap_textures.Size(); ++entry)
+	{
+		const auto& heap = m_bind->heap_textures.At(entry);
+		if (heap.slot_pc == UINT32_MAX)
+		{
+			continue;
+		}
+		if (ShaderHeapFirstRecordEntry(*m_bind, entry, false))
+		{
+			source += String8::FromPrintf("%%heap_slot_%u = OpVariable %%_ptr_Function_uint Function\n", heap.slot_pc);
+		}
+		if (ShaderHeapFirstRecordEntry(*m_bind, entry, true))
+		{
+			source += String8::FromPrintf("%%heap_record_%u = OpVariable %%_ptr_Function_uint Function\n", heap.load_pc);
+		}
+	}
+	return source;
+}
+
+// The loop's S_MUL_I32 keeps the record index it scales, a heap load keeps the
+// one it read with (a later iteration may rescale it before the image read),
+// and the image read selects the metadata of that record's texture. Every
+// record inside the light V# binds one, so the loaded words survive only for a
+// record past it, which the guest loop does not reach.
+String8 Spirv::MaterializeHeapTextures(const ShaderInstruction& inst) const
+{
+	String8                  source;
+	const ShaderHeapTexture* first = nullptr;
+	for (uint32_t entry = 0; entry < m_bind->heap_textures.Size(); ++entry)
+	{
+		const auto& heap = m_bind->heap_textures.At(entry);
+		if (heap.slot_pc == inst.pc && ShaderHeapFirstRecordEntry(*m_bind, entry, false))
+		{
+			const auto index = operand_variable_to_str(heap.slot_index);
+			source += String8::FromPrintf("%%heap_slot_value_%u = OpLoad %%uint %%%s\nOpStore %%heap_slot_%u %%heap_slot_value_%u\n", inst.pc,
+			                              index.value.c_str(), inst.pc, inst.pc);
+		}
+		if (heap.slot_pc != UINT32_MAX && heap.load_pc == inst.pc && ShaderHeapFirstRecordEntry(*m_bind, entry, true))
+		{
+			source += String8::FromPrintf("%%heap_record_value_%u = OpLoad %%uint %%heap_slot_%u\nOpStore %%heap_record_%u %%heap_record_value_%u\n",
+			                              inst.pc, heap.slot_pc, inst.pc, inst.pc);
+		}
+		first = first == nullptr && heap.consumer_pc == inst.pc ? &heap : first;
+	}
+	if (first == nullptr)
+	{
+		return source;
+	}
+	const bool select = first->slot_pc != UINT32_MAX;
+	if (select)
+	{
+		source += String8::FromPrintf("%%heap_k_%u = OpLoad %%uint %%heap_record_%u\n", inst.pc, first->load_pc);
+	}
+	for (const auto& heap: m_bind->heap_textures)
+	{
+		if (select && heap.consumer_pc == inst.pc)
+		{
+			source += String8::FromPrintf("%%heap_hit_%u_%u = OpIEqual %%bool %%heap_k_%u %%%s\n", inst.pc, heap.record, inst.pc,
+			                              GetConstantUint(heap.record).c_str());
+		}
+	}
+	for (int word = 0; word < 8; ++word)
+	{
+		const auto variable = operand_variable_to_str(inst.src[1], word);
+		auto       value    = String8::FromPrintf("heap_raw_%u_%d", inst.pc, word);
+		if (select)
+		{
+			source += String8::FromPrintf("%%%s = OpLoad %%uint %%%s\n", value.c_str(), variable.value.c_str());
+		}
+		for (const auto& heap: m_bind->heap_textures)
+		{
+			if (heap.consumer_pc != inst.pc)
+			{
+				continue;
+			}
+			const int  row = m_bind->storage_buffers.buffers_num + heap.texture_index * 2 + word / 4;
+			const auto id  = String8::FromPrintf("heap_tsharp_%u_%u_%d", inst.pc, heap.record, word);
+			source += EmitMetadataLoad(row, word % 4, id);
+			const auto selected = String8::FromPrintf("heap_sel_%u_%u_%d", inst.pc, heap.record, word);
+			source += select ? String8::FromPrintf("%%%s = OpSelect %%uint %%heap_hit_%u_%u %%%s %%%s\n", selected.c_str(), inst.pc, heap.record,
+			                                       id.c_str(), value.c_str())
+			                 : String8();
+			value = select ? selected : id;
+		}
+		source += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), value.c_str());
+	}
+	return source;
+}
+
+static bool OperandWritesSgpr(const ShaderOperand& operand, int reg)
+{
+	return operand.type == ShaderOperandType::Sgpr && reg >= operand.register_id && reg < operand.register_id + operand.size;
+}
+
+String8 Spirv::MaterializeAssembledDescriptors(const ShaderInstruction& inst, String8* restore) const
 {
 	String8 source;
 	if (m_bind == nullptr)
@@ -4409,12 +6222,21 @@ String8 Spirv::MaterializeAssembledDescriptors(const ShaderInstruction& inst) co
 		}
 		for (int field = 0; field < 4; ++field)
 		{
+			const int     reg = record.register_id + field;
 			ShaderOperand word;
 			word.type        = ShaderOperandType::Sgpr;
-			word.register_id = record.register_id + field;
+			word.register_id = reg;
 			word.size        = 1;
 			const auto variable = operand_variable_to_str(word);
 			const auto id       = String8::FromPrintf("assembled_vsharp_%u_%d", inst.pc, field);
+			// Preserve the guest V# words across the consumer so a later spill or
+			// guest-address read sees the original descriptor instead of our slot.
+			if (restore != nullptr && !OperandWritesSgpr(inst.dst, reg) && !OperandWritesSgpr(inst.dst2, reg))
+			{
+				const auto saved = String8::FromPrintf("assembled_vsharp_saved_%u_%d", inst.pc, field);
+				source += String8::FromPrintf("%%%s = OpLoad %%uint %%%s\n", saved.c_str(), variable.value.c_str());
+				*restore += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), saved.c_str());
+			}
 			source += EmitMetadataLoad(record.resource_index, field, id);
 			source += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), id.c_str());
 		}
@@ -4431,11 +6253,19 @@ String8 Spirv::MaterializeAssembledDescriptors(const ShaderInstruction& inst) co
 		{
 			const auto variable = operand_variable_to_str(inst.src[2], field);
 			const auto id       = String8::FromPrintf("constant_ssharp_%u_%d", inst.pc, field);
+			if (restore != nullptr && inst.src[2].type == ShaderOperandType::Sgpr &&
+			    !OperandWritesSgpr(inst.dst, inst.src[2].register_id + field) &&
+			    !OperandWritesSgpr(inst.dst2, inst.src[2].register_id + field))
+			{
+				const auto saved = String8::FromPrintf("constant_ssharp_saved_%u_%d", inst.pc, field);
+				source += String8::FromPrintf("%%%s = OpLoad %%uint %%%s\n", saved.c_str(), variable.value.c_str());
+				*restore += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), saved.c_str());
+			}
 			source += EmitMetadataLoad(row, field, id);
 			source += String8::FromPrintf("OpStore %%%s %%%s\n", variable.value.c_str(), id.c_str());
 		}
 	}
-	return source;
+	return source + MaterializeHeapTextures(inst);
 }
 
 // fetch_buffer_reg SLoads feed DetectFetch buffer-descriptor tracking; destinations
@@ -4460,32 +6290,71 @@ static bool recompile_sload_guest(uint32_t index, const ShaderInstruction& inst,
 	int         mapped_offset = 0;
 	// The 64-bit base is an SGPR pair or VCC (a pointer an earlier load placed there).
 	const bool pair_base = inst.src[0].type == ShaderOperandType::Sgpr || inst.src[0].type == ShaderOperandType::VccLo;
+	bool       has_guest_load_record = false;
+	if (bind != nullptr)
+	{
+		for (const auto& record: bind->dynamic_sloads.records)
+		{
+			if (record.instruction_pc == inst.pc && record.guest_load)
+			{
+				has_guest_load_record = true;
+				break;
+			}
+		}
+	}
 	if (!spirv->UsesGuestDeviceAddress() || bind == nullptr || !pair_base ||
 	    (bind->extended.used && inst.src[0].type == ShaderOperandType::Sgpr &&
-	     inst.src[0].register_id == bind->extended.start_register && !ShaderEudDescriptorLoadIsUnmapped(*bind, inst)) ||
-	    spirv->GetDynamicSLoadOffset(inst.pc, &mapped_offset))
+	     inst.src[0].register_id == bind->extended.start_register && !ShaderEudDescriptorLoadIsUnmapped(*bind, inst) &&
+	     !has_guest_load_record) ||
+	    spirv->GetDynamicSLoadOffset(inst.pc, inst.dst.register_id, &mapped_offset))
 	{
 		return false;
 	}
 	const auto i      = String8::FromPrintf("sg_%u", index);
-	const auto base0  = operand_variable_to_str(inst.src[0], 0);
-	const auto base1  = operand_variable_to_str(inst.src[0], 1);
-	String8    offset = String8::FromPrintf("%%%s_off = OpCopyObject %%uint %%%s\n", i.c_str(), spirv->GetConstantUint(0u).c_str());
-	if (operand_is_constant(inst.src[1]))
+	uint32_t   bound_words_mask = 0u;
+	if (dword_count > 0 && dword_count <= 16)
 	{
-		offset = String8::FromPrintf("%%%s_off = OpCopyObject %%uint %%%s\n", i.c_str(), spirv->GetConstantUint(inst.src[1].constant.u).c_str());
-	} else if (inst.src[1].type == ShaderOperandType::Sgpr || inst.src[1].type == ShaderOperandType::VccLo ||
-	           inst.src[1].type == ShaderOperandType::VccHi || inst.src[1].type == ShaderOperandType::M0)
-	{
-		offset = String8::FromPrintf("%%%s_off = OpLoad %%uint %%%s\n", i.c_str(), operand_variable_to_str(inst.src[1]).value.c_str());
-	} else
-	{
-		return false;
+		for (const auto& record: bind->dynamic_sloads.records)
+		{
+			if (record.instruction_pc != inst.pc || !record.guest_load)
+			{
+				continue;
+			}
+			const int rel = record.destination_register - inst.dst.register_id;
+			for (int word = 0; word < record.dword_count; ++word)
+			{
+				const int pos = rel + word;
+				if (pos >= 0 && pos < dword_count)
+				{
+					bound_words_mask |= (1u << static_cast<uint32_t>(pos));
+				}
+			}
+		}
 	}
-	String8 source = offset;
-	source += String8::FromPrintf("%%%s_imm = OpIAdd %%uint %%%s_off %%%s\n", i.c_str(), i.c_str(),
-	                              spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset)).c_str());
-	source += String8(R"(
+	const bool all_words_bound =
+	    dword_count > 0 && dword_count <= 16 && bound_words_mask == ((1u << static_cast<uint32_t>(dword_count)) - 1u);
+
+	String8 source;
+	if (!all_words_bound)
+	{
+		const auto base0  = operand_variable_to_str(inst.src[0], 0);
+		const auto base1  = operand_variable_to_str(inst.src[0], 1);
+		String8    offset = String8::FromPrintf("%%%s_off = OpCopyObject %%uint %%%s\n", i.c_str(), spirv->GetConstantUint(0u).c_str());
+		if (operand_is_constant(inst.src[1]))
+		{
+			offset = String8::FromPrintf("%%%s_off = OpCopyObject %%uint %%%s\n", i.c_str(), spirv->GetConstantUint(inst.src[1].constant.u).c_str());
+		} else if (inst.src[1].type == ShaderOperandType::Sgpr || inst.src[1].type == ShaderOperandType::VccLo ||
+		           inst.src[1].type == ShaderOperandType::VccHi || inst.src[1].type == ShaderOperandType::M0)
+		{
+			offset = String8::FromPrintf("%%%s_off = OpLoad %%uint %%%s\n", i.c_str(), operand_variable_to_str(inst.src[1]).value.c_str());
+		} else
+		{
+			return false;
+		}
+		source = offset;
+		source += String8::FromPrintf("%%%s_imm = OpIAdd %%uint %%%s_off %%%s\n", i.c_str(), i.c_str(),
+		                              spirv->GetConstantUint(static_cast<uint32_t>(inst.smem_imm_offset)).c_str());
+		source += String8(R"(
 %<i>_blo = OpLoad %uint %<b0>
 %<i>_braw = OpLoad %uint %<b1>
 %<i>_bhi = OpBitwiseAnd %uint %<i>_braw %<mask48>
@@ -4495,19 +6364,24 @@ static bool recompile_sload_guest(uint32_t index, const ShaderInstruction& inst,
 %<i>_hi = OpIAdd %uint %<i>_bhi %<i>_carry
 %<i>_lo = OpBitwiseAnd %uint %<i>_sum %<align>
 )")
-	              .ReplaceStr("<i>", i)
-	              .ReplaceStr("<b0>", base0.value)
-	              .ReplaceStr("<b1>", base1.value)
-	              .ReplaceStr("<mask48>", spirv->GetConstantUint(0xffffu))
-	              .ReplaceStr("<align>", spirv->GetConstantUint(0xfffffffcu));
-	if (!spirv->EmitGuestLoad(i + "_lo", i + "_hi", dword_count, i, &source))
-	{
-		return false;
-	}
-	for (int word = 0; word < dword_count; word++)
-	{
-		const auto dst = dword_count == 1 ? operand_variable_to_str(inst.dst) : operand_variable_to_str(inst.dst, word);
-		source += String8::FromPrintf("               OpStore %%%s %%%s_d%d\n", dst.value.c_str(), i.c_str(), word);
+		              .ReplaceStr("<i>", i)
+		              .ReplaceStr("<b0>", base0.value)
+		              .ReplaceStr("<b1>", base1.value)
+		              .ReplaceStr("<mask48>", spirv->GetConstantUint(0xffffu))
+		              .ReplaceStr("<align>", spirv->GetConstantUint(0xfffffffcu));
+		if (!spirv->EmitGuestLoad(i + "_lo", i + "_hi", dword_count, i, &source, false, index))
+		{
+			return false;
+		}
+		for (int word = 0; word < dword_count; word++)
+		{
+			if ((bound_words_mask & (1u << static_cast<uint32_t>(word))) != 0u)
+			{
+				continue;
+			}
+			const auto dst = dword_count == 1 ? operand_variable_to_str(inst.dst) : operand_variable_to_str(inst.dst, word);
+			source += String8::FromPrintf("               OpStore %%%s %%%s_d%d\n", dst.value.c_str(), i.c_str(), word);
+		}
 	}
 	// A descriptor bound from this load is consumed through its binding, whose base dword is
 	// the descriptor slot; the raw guest base would index the descriptor array out of range.
@@ -4522,7 +6396,9 @@ static bool recompile_sload_guest(uint32_t index, const ShaderInstruction& inst,
 			int row   = 0;
 			int field = 0;
 			spirv->GetDynamicSLoadRecordField(record, word, &row, &field);
-			const auto dst = operand_variable_to_str(inst.dst, record.destination_register - inst.dst.register_id + word);
+			const auto dst = dword_count == 1
+			                     ? operand_variable_to_str(inst.dst)
+			                     : operand_variable_to_str(inst.dst, record.destination_register - inst.dst.register_id + word);
 			const auto id  = String8::FromPrintf("%s_bound_%d_%d", i.c_str(), record.destination_register, word);
 			source += spirv->EmitMetadataLoad(row, field, id);
 			source += String8::FromPrintf("               OpStore %%%s %%%s\n", dst.value.c_str(), id.c_str());
@@ -4623,17 +6499,17 @@ static bool TBufferFloatLoadSupported(const ShaderInstruction& inst, uint8_t com
 {
 	if (!ShaderInstructionLoweringPreconditions(inst) || inst.src_num != 3 || inst.dst.size != components ||
 	    inst.mtbuf_components != components || inst.mtbuf_format_is_gen5 != Config::IsNextGen()) { return false; }
-	// These emitters perform unconverted 32-bit float loads. Other memory
-	// formats/component combinations need their own conversion/default rules.
+	// These emitters perform unconverted 32-bit float loads; other Gen5 formats
+	// decode through emit_tbuffer_format_load.
+	if (inst.mtbuf_format_is_gen5)
+	{
+		return SpirvGen5TBufferLoadIsRawFloat(inst);
+	}
 	switch (components)
 	{
-		case 1: return inst.mtbuf_format_is_gen5 ? (inst.mtbuf_format == 22u || inst.mtbuf_format == 64u || inst.mtbuf_format == 74u ||
-		                                          inst.mtbuf_format == 77u)
-		                                       : inst.mtbuf_format == 0x74u;
-		case 2: return inst.mtbuf_format_is_gen5 ? (inst.mtbuf_format == 64u || inst.mtbuf_format == 74u || inst.mtbuf_format == 77u)
-		                                         : inst.mtbuf_format == 0x7bu;
-		case 3: return inst.mtbuf_format_is_gen5 && (inst.mtbuf_format == 74u || inst.mtbuf_format == 77u);
-		case 4: return inst.mtbuf_format == (inst.mtbuf_format_is_gen5 ? 77u : 0x7eu);
+		case 1: return inst.mtbuf_format == 0x74u;
+		case 2: return inst.mtbuf_format == 0x7bu;
+		case 4: return inst.mtbuf_format == 0x7eu;
 		default: return false;
 	}
 }
@@ -4641,10 +6517,11 @@ static bool TBufferFloatLoadSupported(const ShaderInstruction& inst, uint8_t com
 // Gen5 typed load through a V# that no binding describes. The supported
 // formats are unconverted 32-bit floats, so the element dwords are read as
 // stored; the instruction's format sizes the element for the range check.
-// Vertex stages keep the stream resolver, which owns the fetched stream V#s.
+// Vertex stages with an embedded fetch shader keep the stream resolver, which owns the fetched stream V#s.
 static bool tbuffer_load_uses_guest_address(const Spirv* spirv, const ShaderInstruction& inst)
 {
-	return Config::IsNextGen() && spirv->GetVsInputInfo() == nullptr && buffer_descriptor_is_runtime(spirv, inst) &&
+	const auto* vs_info = spirv->GetVsInputInfo();
+	return Config::IsNextGen() && (vs_info == nullptr || !vs_info->fetch_embedded) && buffer_descriptor_is_runtime(spirv, inst) &&
 	       spirv->UsesGuestDeviceAddress();
 }
 
@@ -4655,10 +6532,32 @@ static bool emit_guest_tbuffer_load(Spirv* spirv, const ShaderInstruction& inst,
 	return emit_guest_buffer_load(spirv, inst, instruction_index, components, element_bytes, dst_source);
 }
 
+// A Gen5 TBUFFER load of a format the raw float emitters do not serve: one
+// element of the instruction's format, decoded with identity DST_SEL.
+static bool emit_tbuffer_format_load(Spirv* spirv, const ShaderInstruction& inst, int instruction_index, uint32_t components,
+                                     String8* dst_source)
+{
+	if (!SpirvGen5TBufferLoadDecodes(inst) || !ShaderInstructionLoweringPreconditions(inst) || inst.src_num != 3 ||
+	    inst.dst.size != static_cast<int>(components) || inst.mtbuf_components != components)
+	{
+		return false;
+	}
+	if (tbuffer_load_uses_guest_address(spirv, inst))
+	{
+		return emit_guest_typed_buffer_load(spirv, inst, instruction_index, components, dst_source);
+	}
+	const auto* bind_info = spirv->GetBindInfo();
+	if (bind_info == nullptr || bind_info->storage_buffers.buffers_num == 0)
+	{
+		return false;
+	}
+	return emit_gen5_mubuf_format_load(spirv, inst, instruction_index, components, dst_source);
+}
+
 KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatX_Vdata1VaddrSvSoffsIdxenFloat1)
 {
 	const auto& inst      = code.GetInstructions().At(index);
-	if (!TBufferFloatLoadSupported(inst, 1)) { return false; }
+	if (!TBufferFloatLoadSupported(inst, 1)) { return emit_tbuffer_format_load(spirv, inst, static_cast<int>(index), 1u, dst_source); }
 	if (tbuffer_load_uses_guest_address(spirv, inst))
 	{
 		return emit_guest_tbuffer_load(spirv, inst, static_cast<int>(index), 1u, dst_source);
@@ -4721,7 +6620,7 @@ KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatX_Vdata1VaddrSvSoffsIdxenFloat1)
 KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatXyzw_Vdata4VaddrSvSoffsIdxenFloat4)
 {
 	const auto& inst      = code.GetInstructions().At(index);
-	if (!TBufferFloatLoadSupported(inst, 4)) { return false; }
+	if (!TBufferFloatLoadSupported(inst, 4)) { return emit_tbuffer_format_load(spirv, inst, static_cast<int>(index), 4u, dst_source); }
 	if (tbuffer_load_uses_guest_address(spirv, inst))
 	{
 		return emit_guest_tbuffer_load(spirv, inst, static_cast<int>(index), 4u, dst_source);
@@ -4790,7 +6689,7 @@ KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatXyzw_Vdata4VaddrSvSoffsIdxenFloa
 KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatXy_Vdata2VaddrSvSoffsIdxenFloat2)
 {
 	const auto& inst      = code.GetInstructions().At(index);
-	if (!TBufferFloatLoadSupported(inst, 2)) { return false; }
+	if (!TBufferFloatLoadSupported(inst, 2)) { return emit_tbuffer_format_load(spirv, inst, static_cast<int>(index), 2u, dst_source); }
 	if (tbuffer_load_uses_guest_address(spirv, inst))
 	{
 		return emit_guest_tbuffer_load(spirv, inst, static_cast<int>(index), 2u, dst_source);
@@ -4844,7 +6743,7 @@ OpStore %temp_int_5 %int_64
 KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatXyz_Vdata3VaddrSvSoffsIdxenFloat3)
 {
 	const auto& inst      = code.GetInstructions().At(index);
-	if (!TBufferFloatLoadSupported(inst, 3)) { return false; }
+	if (!TBufferFloatLoadSupported(inst, 3)) { return emit_tbuffer_format_load(spirv, inst, static_cast<int>(index), 3u, dst_source); }
 	if (tbuffer_load_uses_guest_address(spirv, inst))
 	{
 		return emit_guest_tbuffer_load(spirv, inst, static_cast<int>(index), 3u, dst_source);
@@ -4860,7 +6759,7 @@ KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatXyz_Vdata3VaddrSvSoffsIdxenFloat
 KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatXyzw_Vdata4Vaddr2SvSoffsOffenIdxenFloat4)
 {
 	const auto& inst      = code.GetInstructions().At(index);
-	if (!TBufferFloatLoadSupported(inst, 4)) { return false; }
+	if (!TBufferFloatLoadSupported(inst, 4)) { return emit_tbuffer_format_load(spirv, inst, static_cast<int>(index), 4u, dst_source); }
 	if (tbuffer_load_uses_guest_address(spirv, inst))
 	{
 		return emit_guest_tbuffer_load(spirv, inst, static_cast<int>(index), 4u, dst_source);
@@ -4930,6 +6829,31 @@ KYTY_RECOMPILER_FUNC(Recompile_TBufferLoadFormatXyzw_Vdata4Vaddr2SvSoffsOffenIdx
 	}
 
 	return false;
+}
+
+// EXEC masks the VGPRs a vector-memory or LDS read returns (RDNA2 ISA, "Vector memory instructions ... are also
+// subject to the EXEC mask"). The load emitters write every lane, so each inactive lane gets its previous value back.
+String8 GuardVectorLoadDestinations(const String8& source, const ShaderInstruction& inst, uint32_t index)
+{
+	if (source.IsEmpty() || inst.dst.type != ShaderOperandType::Vgpr || inst.dst.register_id < 0 ||
+	    !(LaneFlow::IsVectorLoad(inst.type) || LaneFlow::StartsWith(inst.type, "DsRead")))
+	{
+		return source;
+	}
+	String8 before = String8::FromPrintf("        %%load_exec_value_%u = OpLoad %%uint %%exec_lo\n"
+	                                     "        %%load_exec_active_%u = OpINotEqual %%bool %%load_exec_value_%u %%uint_0\n",
+	                                     index, index, index);
+	String8 after;
+	for (int i = 0; i < std::max(inst.dst.size, 1); i++)
+	{
+		const int reg = inst.dst.register_id + i;
+		before += String8::FromPrintf("        %%load_exec_old_%u_%d = OpLoad %%float %%v%d\n", index, i, reg);
+		after += String8::FromPrintf("        %%load_exec_new_%u_%d = OpLoad %%float %%v%d\n"
+		                             "        %%load_exec_keep_%u_%d = OpSelect %%float %%load_exec_active_%u %%load_exec_new_%u_%d %%load_exec_old_%u_%d\n"
+		                             "               OpStore %%v%d %%load_exec_keep_%u_%d\n",
+		                             index, i, reg, index, i, index, index, i, index, i, reg, index, i);
+	}
+	return before + source + after;
 }
 
 /* XXX: F, Eq, Ge, Gt, Le, Lg, Lt, Neq, Nge, Ngt, Nlg, Nlt, O, Tru, U */

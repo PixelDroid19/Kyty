@@ -52,6 +52,8 @@ TEST(EmulatorComputeWaveSdwa, MergesOnlyPartialDestinationSelectsPerLane)
 	// dst_sel=WORD_0, dst_u=PRESERVE. Each row flips the destination fields or adds clamp/omod.
 	static constexpr uint32_t kCvtSdwaW0 = 0x7e1a10f9u;
 	static constexpr uint32_t kMacSdwaW0 = 0x3e1a1af9u; // v_mac_f32_sdwa v13, v13, v13 (VOP2 0x1f)
+	// v_add_co_ci_u32_sdwa v7, vcc, 0, v8, vcc (VOP2 0x28), observed with dst_sel=WORD_0, dst_u=PRESERVE.
+	static constexpr uint32_t kAddCoCiSdwaW0 = 0x500e10f9u;
 	struct Row
 	{
 		uint32_t word0;
@@ -72,6 +74,8 @@ TEST(EmulatorComputeWaveSdwa, MergesOnlyPartialDestinationSelectsPerLane)
 	    {kCvtSdwaW0, 0x0006340du, false}, // clamp
 	    {kCvtSdwaW0, 0x0006540du, false}, // omod
 	    {kMacSdwaW0, 0x0606140du, false}, // reads its destination
+	    {kAddCoCiSdwaW0, 0x06861480u, true},  // carry in and out through VCC
+	    {kAddCoCiSdwaW0, 0x06863480u, false}, // carry form with clamp
 	};
 	for (const auto& row: rows)
 	{
@@ -79,9 +83,8 @@ TEST(EmulatorComputeWaveSdwa, MergesOnlyPartialDestinationSelectsPerLane)
 	}
 }
 // Every admitted select assembles and validates: the merge's field masks and shifts are declared constants.
-[[noreturn]] static void RunPartialDestinationMerge(uint32_t ctrl)
+[[noreturn]] static void RunPartialDestinationMerge(uint32_t word0, uint32_t ctrl)
 {
-	static constexpr uint32_t kCvtSdwaW0 = 0x7e1a10f9u; // v_cvt_i32_f32_sdwa v13, v13
 	InitializeConfig();
 	class ValidationConfig final: public Config::ConfigSource
 	{
@@ -92,7 +95,7 @@ TEST(EmulatorComputeWaveSdwa, MergesOnlyPartialDestinationSelectsPerLane)
 		Core::String GetString(const Core::String&) const override { return {}; }
 	} validation;
 	Config::Load(validation);
-	const uint32_t words[] = {kCvtSdwaW0, ctrl, kEnd};
+	const uint32_t words[] = {word0, ctrl, kEnd};
 	ShaderCode     code;
 	code.SetType(ShaderType::Pixel);
 	if (!ShaderTryParseBounded(words, sizeof(words), &code) || !ShaderSdwaPartialDestinationSupported(code.GetInstructions().At(0)))
@@ -109,9 +112,12 @@ TEST(EmulatorComputeWaveSdwa, MergesOnlyPartialDestinationSelectsPerLane)
 TEST(EmulatorComputeWaveSdwa, PartialDestinationMergeValidatesForEverySelect)
 {
 	// BYTE_0-3 and WORD_0-1 with PRESERVE, BYTE_2 with PAD and BYTE_3 with SEXT.
+	static constexpr uint32_t kCvtSdwaW0 = 0x7e1a10f9u; // v_cvt_i32_f32_sdwa v13, v13
 	for (const uint32_t ctrl: {0x0006100du, 0x0006110du, 0x0006120du, 0x0006130du, 0x0006140du, 0x0006150du, 0x0006020du, 0x00060b0du})
 	{
-		ASSERT_EXIT(RunPartialDestinationMerge(ctrl), ::testing::ExitedWithCode(0), "");
+		ASSERT_EXIT(RunPartialDestinationMerge(kCvtSdwaW0, ctrl), ::testing::ExitedWithCode(0), "");
 	}
+	// v_add_co_ci_u32_sdwa v7, vcc, 0, v8, vcc with WORD_0 PRESERVE: VCC stays whole.
+	ASSERT_EXIT(RunPartialDestinationMerge(0x500e10f9u, 0x06861480u), ::testing::ExitedWithCode(0), "");
 }
 UT_END();

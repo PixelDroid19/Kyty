@@ -1,7 +1,10 @@
 #include "ShaderStorageAnalysis.h"
+#include "ShaderNativeWaveInternal.h"
 
 #include <algorithm>
 #include <array>
+#include <functional>
+#include <queue>
 #include <unordered_map>
 #include <vector>
 
@@ -299,7 +302,9 @@ struct FlowState
 	bool queued = false;
 };
 
-void Merge(uint32_t index, const Origins& outgoing, std::vector<FlowState>* states, std::vector<uint32_t>* work)
+using WorkQueue = std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>>;
+
+void Merge(uint32_t index, const Origins& outgoing, std::vector<FlowState>* states, WorkQueue* work)
 {
 	auto& state = (*states)[index];
 	bool changed = !state.reachable;
@@ -314,7 +319,7 @@ void Merge(uint32_t index, const Origins& outgoing, std::vector<FlowState>* stat
 	if (changed && !state.queued)
 	{
 		state.queued = true;
-		work->push_back(index);
+		work->push(index);
 	}
 }
 
@@ -329,14 +334,17 @@ bool Analyze(const ShaderCode& code, const ShaderBindResources& bind, int shift,
 	states->resize(instructions.Size());
 	Origins entry;
 	if (!InitialOrigins(bind, shift, &entry)) { return false; }
-	std::vector<uint32_t> work;
+	const bool wave32 = code.UsesWave32Masks();
+	// Process lowest instruction index first so forward diamonds converge
+	// before their join is visited instead of re-traversing exponentially.
+	WorkQueue work;
 	Merge(0, entry, states, &work);
 	while (!work.empty())
 	{
-		const uint32_t index = work.back();
-		work.pop_back();
+		const uint32_t index = work.top();
+		work.pop();
 		(*states)[index].queued = false;
-		const auto& instruction = instructions.At(index);
+		const auto instruction  = wave32 ? ShaderWave32LaneMasks(instructions.At(index)) : instructions.At(index);
 		Origins outgoing;
 		if (!Transfer(instruction, bind, (*states)[index].words, &outgoing)) { return false; }
 		if (ShaderInstructionHasStaticBranchTarget(instruction.type))
@@ -420,8 +428,10 @@ bool ValidBind(const ShaderBindResources& bind, int user_data_register_base)
 
 bool IsUnmodified(const ShaderCode& code, int first)
 {
-	for (const auto& instruction: code.GetInstructions())
+	const bool wave32 = code.UsesWave32Masks();
+	for (const auto& raw: code.GetInstructions())
 	{
+		const auto instruction = wave32 ? ShaderWave32LaneMasks(raw) : raw;
 		if (ShaderOperandOverlapsSgprRange(instruction.dst, first, 8) ||
 		    ShaderOperandOverlapsSgprRange(instruction.dst2, first, 8)) { return false; }
 	}
@@ -449,48 +459,93 @@ int ShaderFindImageStorageTextureDescriptor(const ShaderCode& code, uint32_t ind
 	return DescriptorAt(states[index].words, first, bind, ShaderTextureUsage::ReadWrite);
 }
 
+std::vector<int32_t> ShaderAnalyzeImageStorageOrigins(const ShaderCode& code, const ShaderBindResources& bind, int user_data_register_base)
+{
+	const auto&          instructions = code.GetInstructions();
+	std::vector<int32_t> origins(instructions.Size(), -1);
+	Origins              entry;
+	if (!ValidBind(bind, user_data_register_base) || !InitialOrigins(bind, user_data_register_base, &entry)) { return origins; }
+	// One flow analysis serves every instruction; it runs only when a descriptor operand is written.
+	std::vector<FlowState> states;
+	bool                   analyzed   = false;
+	bool                   analyzable = false;
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto& instruction = instructions.At(index);
+		if ((!ShaderInstructionReadsImageResource(instruction.type) && instruction.type != ShaderInstructionType::ImageStore) ||
+		    instruction.src_num < 2 || instruction.src[1].type != ShaderOperandType::Sgpr || instruction.src[1].size != 8 ||
+		    !ValidRange(instruction.src[1].register_id, 8)) { continue; }
+		const int first  = instruction.src[1].register_id;
+		const int direct = OriginDescriptorAt(entry, first, bind);
+		if (direct >= 0 && IsUnmodified(code, first))
+		{
+			origins[index] = direct;
+			continue;
+		}
+		if (!analyzed)
+		{
+			analyzable = Analyze(code, bind, user_data_register_base, &states);
+			analyzed   = true;
+		}
+		if (analyzable && states[index].reachable) { origins[index] = OriginDescriptorAt(states[index].words, first, bind); }
+	}
+	return origins;
+}
+
+int ShaderImageStorageDescriptorWithUsage(int origin, const ShaderBindResources& bind)
+{
+	return origin >= 0 ? DescriptorWithUsage(origin, bind, ShaderTextureUsage::ReadWrite) : -1;
+}
+
 // Every binding field the copy flow and the direct image lookups read; equal
 // layouts give equal ShaderAnalyzeImageCopyReads results for one code.
-std::vector<int32_t> ShaderImageCopyLayout(const ShaderBindResources& bind, int user_data_register_base)
+void ShaderImageCopyLayoutInto(const ShaderBindResources& bind, int user_data_register_base, std::vector<int32_t>* layout)
 {
-	std::vector<int32_t> layout;
-	layout.reserve(8u + 4u * static_cast<size_t>(std::max(bind.textures2D.textures_num, 0)) +
-	               3u * static_cast<size_t>(std::max(bind.samplers.samplers_num, 0)) +
-	               2u * static_cast<size_t>(std::max(bind.gds_pointers.pointers_num, 0)) +
-	               2u * static_cast<size_t>(std::max(bind.direct_sgprs.sgprs_num, 0)) + 7u * bind.dynamic_sloads.records.Size());
-	layout.insert(layout.end(), {user_data_register_base,      bind.textures2D.textures_num,
-	                             bind.samplers.samplers_num,   bind.gds_pointers.pointers_num,
-	                             bind.direct_sgprs.sgprs_num,  bind.extended.used ? 1 : 0,
-	                             bind.extended.start_register, static_cast<int32_t>(bind.extended.eud_size_dw)});
+	EXIT_IF(layout == nullptr);
+	layout->clear();
+	layout->reserve(8u + 4u * static_cast<size_t>(std::max(bind.textures2D.textures_num, 0)) +
+	                3u * static_cast<size_t>(std::max(bind.samplers.samplers_num, 0)) +
+	                2u * static_cast<size_t>(std::max(bind.gds_pointers.pointers_num, 0)) +
+	                2u * static_cast<size_t>(std::max(bind.direct_sgprs.sgprs_num, 0)) + 7u * bind.dynamic_sloads.records.Size());
+	layout->insert(layout->end(), {user_data_register_base,      bind.textures2D.textures_num,
+	                               bind.samplers.samplers_num,   bind.gds_pointers.pointers_num,
+	                               bind.direct_sgprs.sgprs_num,  bind.extended.used ? 1 : 0,
+	                               bind.extended.start_register, static_cast<int32_t>(bind.extended.eud_size_dw)});
 	if (!ValidBind(bind, user_data_register_base))
 	{
-		return layout;
+		return;
 	}
 	for (int descriptor = 0; descriptor < bind.textures2D.textures_num; ++descriptor)
 	{
 		const auto& texture = bind.textures2D.desc[descriptor];
-		layout.insert(layout.end(), {texture.start_register, static_cast<int32_t>(texture.usage), texture.extended ? 1 : 0,
-		                             texture.dynamic_sload ? 1 : 0});
+		layout->insert(layout->end(), {texture.start_register, static_cast<int32_t>(texture.usage), texture.extended ? 1 : 0,
+		                               texture.dynamic_sload ? 1 : 0});
 	}
 	for (int sampler = 0; sampler < bind.samplers.samplers_num; ++sampler)
 	{
-		layout.insert(layout.end(), {bind.samplers.start_register[sampler], bind.samplers.extended[sampler] ? 1 : 0,
-		                             bind.samplers.dynamic_sload[sampler] ? 1 : 0});
+		layout->insert(layout->end(), {bind.samplers.start_register[sampler], bind.samplers.extended[sampler] ? 1 : 0,
+		                               bind.samplers.dynamic_sload[sampler] ? 1 : 0});
 	}
 	for (int pointer = 0; pointer < bind.gds_pointers.pointers_num; ++pointer)
 	{
-		layout.insert(layout.end(), {bind.gds_pointers.start_register[pointer], bind.gds_pointers.extended[pointer] ? 1 : 0});
+		layout->insert(layout->end(), {bind.gds_pointers.start_register[pointer], bind.gds_pointers.extended[pointer] ? 1 : 0});
 	}
 	for (int scalar = 0; scalar < bind.direct_sgprs.sgprs_num; ++scalar)
 	{
-		layout.insert(layout.end(), {bind.direct_sgprs.start_register[scalar], bind.direct_sgprs.absolute_register[scalar] ? 1 : 0});
+		layout->insert(layout->end(), {bind.direct_sgprs.start_register[scalar], bind.direct_sgprs.absolute_register[scalar] ? 1 : 0});
 	}
 	for (const auto& record: bind.dynamic_sloads.records)
 	{
-		layout.insert(layout.end(), {static_cast<int32_t>(record.kind), record.resource_index, record.destination_register,
-		                             static_cast<int32_t>(record.instruction_pc), record.dword_count, record.resource_field_offset,
-		                             static_cast<int32_t>(record.last_consumer_pc)});
+		layout->insert(layout->end(), {static_cast<int32_t>(record.kind), record.resource_index, record.destination_register,
+		                               static_cast<int32_t>(record.instruction_pc), record.dword_count, record.resource_field_offset,
+		                               static_cast<int32_t>(record.last_consumer_pc)});
 	}
+}
+
+std::vector<int32_t> ShaderImageCopyLayout(const ShaderBindResources& bind, int user_data_register_base)
+{
+	std::vector<int32_t> layout;
+	ShaderImageCopyLayoutInto(bind, user_data_register_base, &layout);
 	return layout;
 }
 
@@ -539,8 +594,20 @@ void ShaderCollectCopiedImageDescriptors(const ShaderCode& code, ShaderBindResou
 {
 	EXIT_IF(bind == nullptr);
 	bind->copied_image_descriptors.Clear();
-	const auto reads = memo != nullptr ? memo->ImageCopyReads(code, *bind, user_data_register_base)
-	                                   : ShaderAnalyzeImageCopyReads(code, *bind, user_data_register_base);
+	if (memo != nullptr && !memo->InstructionIndices(code).has_image_reads)
+	{
+		return;
+	}
+	std::shared_ptr<const std::vector<ShaderImageCopyRead>> memo_reads;
+	std::vector<ShaderImageCopyRead>                        direct_reads;
+	if (memo != nullptr)
+	{
+		memo_reads = memo->ImageCopyReads(code, *bind, user_data_register_base);
+	} else
+	{
+		direct_reads = ShaderAnalyzeImageCopyReads(code, *bind, user_data_register_base);
+	}
+	const auto& reads = memo_reads != nullptr ? *memo_reads : direct_reads;
 	for (const auto& read: reads)
 	{
 		// Usage selection compares descriptor words, which change between draws.

@@ -44,6 +44,8 @@ struct ShaderComputeWavePreflightRequest
 	bool                 tg_size_en = false;
 	// COMPUTE_PGM_RSRC1.VGPRS: allocated VGPRs in granules, minus one.
 	uint32_t vgpr_granules = 0;
+	// COMPUTE_PGM_RSRC1.SGPRS: SGPRs the guest compiler reports in granules of 8, minus one.
+	uint32_t sgpr_granules = 0;
 };
 
 struct ShaderComputeWaveDispatchPlan

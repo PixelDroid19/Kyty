@@ -10,6 +10,7 @@
 #include "Kyty/Core/VirtualMemory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "Emulator/Agent/AgentLifecycle.h"
@@ -67,6 +68,7 @@
 #ifdef KYTY_EMU_ENABLED
 
 namespace Kyty::Libs::Graphics {
+
 
 using BindingStageClock = DebugStatsClock;
 
@@ -296,7 +298,7 @@ static void RecordDrawMaterialTraceTexture(DrawMaterialTraceSession* session, in
 	record.sampler_index     = sampler_index;
 	record.sampler_operation = samplers->operations[sampler_index];
 	record.sampler           = samplers->samplers[sampler_index];
-	record.allow_unorm       = textures != nullptr && BindSamplerAllowsUnnormalized(*textures, record.sampler_slot);
+	record.allow_unorm       = textures != nullptr && BindSamplerAllowsUnnormalized(*textures, record.sampler_index);
 }
 
 static void EmitDrawMaterialTraceStorage(FILE* out, uint32_t ordinal, const char* stage, const ShaderStorageResources& storage);
@@ -2638,6 +2640,72 @@ static const GpuMemoryStorageSeedSource* CopyPendingStorageIntoVertices(CommandB
 	return nullptr;
 }
 
+// A non-in-place storage buffer was seeded from guest bytes; copy any overlapping
+// writable storage results of this queue that are newer than `target` into it in
+// write-time order so the consumer sees the latest GPU writes without a host write-back.
+static void CopyPendingStorageIntoStorageBuffer(CommandBuffer* buffer, const VulkanBuffer* target, uint64_t object_addr,
+                                                const std::vector<GpuMemoryStorageSeedSource>& sources)
+{
+	if (buffer == nullptr || target == nullptr || target->buffer == nullptr || target->guest_in_place || sources.empty())
+	{
+		return;
+	}
+	uint64_t self_write_time = 0u;
+	for (const auto& source: sources)
+	{
+		if (source.buffer == target)
+		{
+			self_write_time = std::max(self_write_time, source.device_write_time);
+		}
+	}
+	bool any = false;
+	for (const auto& source: sources)
+	{
+		if (source.buffer != nullptr && source.buffer != target && source.buffer->buffer != nullptr &&
+		    (self_write_time == 0u || source.device_write_time > self_write_time))
+		{
+			any = true;
+			break;
+		}
+	}
+	if (!any)
+	{
+		return;
+	}
+
+	auto*           cmd = buffer->RecordOutsideRenderPass();
+	VkMemoryBarrier before {};
+	before.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	VkMemoryBarrier after {};
+	after.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	const VkPipelineStageFlags consumer_stages =
+	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (buffer->SupportsGraphics() ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : 0u);
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+	bool copied_any = false;
+	for (const auto& source: sources)
+	{
+		if (source.buffer == nullptr || source.buffer == target || source.buffer->buffer == nullptr ||
+		    (self_write_time != 0u && source.device_write_time <= self_write_time))
+		{
+			continue;
+		}
+		if (copied_any)
+		{
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0,
+			                     nullptr);
+		}
+		VkBufferCopy region {source.buffer->guest_offset + source.offset, target->guest_offset + (source.vaddr - object_addr),
+		                     source.size};
+		vkCmdCopyBuffer(cmd, source.buffer->buffer, target->buffer, 1, &region);
+		copied_any = true;
+	}
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, consumer_stages, 0, 1, &after, 0, nullptr, 0, nullptr);
+}
+
 static VkBuffer ZeroVertexBuffer(GraphicContext* ctx)
 {
 	// Large enough for the widest attribute format; a stride of zero keeps every fetch at its start.
@@ -3114,16 +3182,17 @@ public:
 		}
 	}
 
-	VulkanBuffer* Get(VkBuffer pages, uint64_t offset, uint64_t size)
+	VulkanBuffer* Get(VkBuffer pages, uint64_t offset, uint64_t size, uint32_t sub_offset)
 	{
 		auto& view = m_views[{pages, offset, size}];
 		if (view == nullptr)
 		{
-			view                   = std::make_unique<VulkanBuffer>();
-			view->buffer           = pages;
-			view->usage            = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-			view->descriptor_range = size;
-			view->guest_offset     = offset;
+			view                        = std::make_unique<VulkanBuffer>();
+			view->buffer                = pages;
+			view->usage                 = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+			view->descriptor_range      = size;
+			view->guest_offset          = offset;
+			view->descriptor_sub_offset = sub_offset;
 			VulkanAssignMemoryUniqueId(&view->memory);
 		}
 		return view.get();
@@ -3170,17 +3239,23 @@ static GuestPagesViews& StorageGuestPagesViews()
 // A view of [addr, addr + size) when a draw can read the guest pages in place
 // through a storage slot: the conditions of a by-address read, and a buffer
 // offset the device can bind.
-static bool StorageGuestPagesView(uint64_t addr, uint64_t size, VulkanBuffer** view)
+static bool StorageGuestPagesView(uint64_t addr, uint64_t size, bool allow_sub_offset, VulkanBuffer** view)
 {
 	auto*    ctx    = g_render_ctx->GetGraphicCtx();
 	VkBuffer pages  = nullptr;
 	uint64_t offset = 0;
 	if (size > MaxStorageBufferRange() || !GuestDeviceAddressResolveDrawInput(ctx, addr, size, &pages, &offset) ||
-	    offset % ctx->min_storage_buffer_offset_alignment != 0u || !GpuMemoryRangeHoldsGuestBytes(addr, size))
+	    !GpuMemoryRangeHoldsGuestBytes(addr, size))
 	{
 		return false;
 	}
-	*view = StorageGuestPagesViews().Get(pages, offset, size);
+	const uint64_t align = std::max<uint64_t>(ctx->min_storage_buffer_offset_alignment, 1u);
+	const uint64_t sub   = offset % align;
+	if ((offset & 3u) != 0u || (!allow_sub_offset && sub != 0u) || sub > 0x00000fffu || size + sub > MaxStorageBufferRange())
+	{
+		return false;
+	}
+	*view = StorageGuestPagesViews().Get(pages, offset, size, static_cast<uint32_t>(sub));
 	return true;
 }
 
@@ -3214,6 +3289,18 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 	bool gen5 = Config::IsNextGen();
 	StorageGuestPagesViews().BeginDraw();
 
+	constexpr size_t kMaxStorageBuffers = sizeof(storage_buffers.buffers) / sizeof(storage_buffers.buffers[0]);
+	uint64_t         slot_addr[kMaxStorageBuffers]     = {};
+	uint64_t         slot_size[kMaxStorageBuffers]     = {};
+	bool             slot_writable[kMaxStorageBuffers] = {};
+	for (int i = 0; i < storage_buffers.buffers_num; i++)
+	{
+		const auto& desc = storage_buffers.buffers[i];
+		slot_addr[i]     = gen5 ? desc.Base48() : desc.Base44();
+		slot_size[i]     = ShaderBufferByteSize(desc.Stride(), desc.NumRecords());
+		slot_writable[i] = !ShaderStorageUsageIsReadOnly(storage_buffers.usages[i]) && slot_addr[i] != 0u && slot_size[i] != 0u;
+	}
+
 	for (int i = 0; i < storage_buffers.buffers_num; i++)
 	{
 		EXIT_IF(storage_buffers.accesses[i] == ShaderStorageAccess::UnusedMetadata);
@@ -3230,7 +3317,9 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 			// BUFFER_STORE_FORMAT encodes 32-bit elements only, so a written typed V# keeps the 32-bit rule.
 			const bool format_loads = storage_buffers.accesses[i] == ShaderStorageAccess::Typed && storage_buffers.format_loads_only[i] &&
 			                          ShaderGen5FormatLoadDescriptorSupported(r);
-			if (!format_loads && !ShaderGen5StorageDescriptorSupported(r, storage_buffers.accesses[i]))
+			const bool raw_zero_stride_by_address =
+			    storage_buffers.by_address[i] && storage_buffers.accesses[i] == ShaderStorageAccess::Raw && r.Stride() == 0u;
+			if (!format_loads && !raw_zero_stride_by_address && !ShaderGen5StorageDescriptorSupported(r, storage_buffers.accesses[i]))
 			{
 				Emulator::Agent::Lifecycle::StorageFrontierContext context {};
 				context.binding         = DescribeStorageBinding(storage_buffers, i);
@@ -3426,7 +3515,7 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 				buf          = buffer->UploadTransientZeroCarrier(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 			} else if (!by_address && read_only && materialized_size == requested_size &&
 			           (snapshot_slots & (uint64_t {1} << static_cast<uint32_t>(i))) == 0u &&
-			           StorageGuestPagesView(addr, materialized_size, &buf))
+			           StorageGuestPagesView(addr, materialized_size, storage_buffers.start_register[i] >= 0, &buf))
 			{
 				trace.path = "guest_pages_in_place";
 			} else
@@ -3440,7 +3529,6 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 				trace.path = "persistent_range";
 				reads_copy = true;
 				copy_bytes = materialized_size;
-				StorageBufferGpuObject buf_info(stride, num_records, read_only);
 				trace.transient_attempted = true;
 				trace.transient_bytes_arg = materialized_size;
 				const VkBufferUsageFlags usage =
@@ -3449,12 +3537,46 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 				buf = trace.transient_buffer;
 				if (buf == nullptr)
 				{
+					std::vector<GpuMemoryStorageSeedSource> pending_sources;
+					SubmissionId                            reader;
+					if (buffer->GetSubmissionId(&reader))
+					{
+						GpuMemoryCollectStorageForGuestSeed(addr, materialized_size, reader, &pending_sources);
+					}
+					bool overlaps_writable = false;
+					for (const auto& src: pending_sources)
+					{
+						if (src.buffer != nullptr && src.buffer->guest_in_place)
+						{
+							overlaps_writable = true;
+							break;
+						}
+					}
+					if (!overlaps_writable && addr != 0u && materialized_size != 0u)
+					{
+						for (int j = 0; j < storage_buffers.buffers_num; j++)
+						{
+							if (j == i || !slot_writable[j])
+							{
+								continue;
+							}
+							if (addr < slot_addr[j] + slot_size[j] && slot_addr[j] < addr + materialized_size)
+							{
+								overlaps_writable = true;
+								break;
+							}
+						}
+					}
+					const bool             allow_sub_offset = !by_address && storage_buffers.start_register[i] >= 0;
+					StorageBufferGpuObject buf_info(stride, num_records, read_only, allow_sub_offset,
+					                                allow_sub_offset && overlaps_writable);
 					trace.gpu_create_attempted = true;
 					trace.gpu_create_size_arg  = materialized_size;
 					trace.gpu_created_buffer   = static_cast<StorageVulkanBuffer*>(
 					    GpuMemoryCreateObject(submit_id, g_render_ctx->GetGraphicCtx(), buffer, addr, materialized_size,
 					                         buf_info));
 					buf = trace.gpu_created_buffer;
+					CopyPendingStorageIntoStorageBuffer(buffer, buf, addr, pending_sources);
 				}
 			}
 		}
@@ -3488,12 +3610,23 @@ static void PrepareStorageBuffers(uint64_t submit_id, CommandBuffer* buffer, VkS
 
 		if (!by_address && storage_buffers.start_register[i] >= 0)
 		{
+			const uint32_t sub = buf->descriptor_sub_offset;
 			if (gen5)
 			{
 				r.UpdateAddress48(i);
+				if (sub != 0u)
+				{
+					EXIT_IF(sub > 0x0000ffffu);
+					r.fields[1] = (r.fields[1] & 0xffff0000u) | (sub & 0x0000ffffu);
+				}
 			} else
 			{
 				r.UpdateAddress44(i);
+				if (sub != 0u)
+				{
+					EXIT_IF(sub > 0x00000fffu);
+					r.fields[1] = (r.fields[1] & 0xfffff000u) | (sub & 0x00000fffu);
+				}
 			}
 		}
 
@@ -3602,10 +3735,20 @@ static bool DepthPlaneStorageViewMatches(const VulkanImage* depth, uint32_t fmt,
 	       VulkanResolveGuestImageFormat(GuestImageUsage::Storage, 0u, 0u, static_cast<uint16_t>(fmt)) == plane_format;
 }
 
+// Counts storage-image write stamps. A bind that found no newer storage prefix for an array
+// gets the same answer while this has not moved.
+static std::atomic<uint64_t> g_storage_write_generation {0};
+
 // A dispatch can write the leading layers of a sampled array through a
 // storage image with fewer layers. Storage images are not written back, so the
 // guest upload of the array holds stale bytes for those layers; copy them from
 // the newest such image written after the upload. Each guest slice holds its
+void MarkStorageTextureWritten(VulkanImage* image)
+{
+	image->storage_write_stamp = VulkanImageNextStamp();
+	g_storage_write_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
 // whole mip chain, so the prefix layers carry every level.
 static bool CopyNewerStoragePrefixLayers(CommandBuffer* buffer, VulkanImage* tex, uint64_t addr, uint32_t fmt, uint32_t width,
                                          uint32_t height, uint32_t pitch, uint32_t levels, uint32_t tile, uint32_t layers)
@@ -3757,49 +3900,115 @@ private:
 	std::array<Entry, Capacity> m_entries {};
 };
 
-// Unmapped PRT pages are not host-readable; only a fully physical range is read directly.
-static bool RangeIsPhysical(uint64_t vaddr, uint64_t size)
+// Unmapped PRT pages are not host-readable; walk contiguous Physical or Flexible mappings.
+static bool RangeIsMappedReadable(uint64_t vaddr, uint64_t size, uint32_t* out_kind = nullptr)
 {
-	Kernel::Memory::KernelMappedRange mapped {};
-	return Kernel::Memory::KernelQueryMappedRange(vaddr, size, &mapped) && mapped.kind == Kernel::Memory::KernelMappedRangeKind::Physical;
+	if (vaddr == 0u || size == 0u || vaddr > UINT64_MAX - (size - 1u))
+	{
+		if (out_kind != nullptr) { *out_kind = 98u; }
+		return false;
+	}
+	uint64_t       cur = vaddr;
+	const uint64_t end = vaddr + size;
+	while (cur < end)
+	{
+		Kernel::Memory::KernelMappedRange mapped {};
+		if (!Kernel::Memory::KernelQueryMappedRange(cur, 1u, &mapped) ||
+		    (mapped.kind != Kernel::Memory::KernelMappedRangeKind::Physical &&
+		     mapped.kind != Kernel::Memory::KernelMappedRangeKind::Flexible))
+		{
+			if (out_kind != nullptr) { *out_kind = 99u; }
+			return false;
+		}
+		const uint64_t seg_end = mapped.base + mapped.size;
+		if (seg_end <= cur)
+		{
+			if (out_kind != nullptr) { *out_kind = 97u; }
+			return false;
+		}
+		if (out_kind != nullptr) { *out_kind = static_cast<uint32_t>(mapped.kind); }
+		cur = seg_end < end ? seg_end : end;
+	}
+	return true;
 }
 
-// A sampled depth surface with HTILE reads its tiles' clear value where a tile is cleared. Its guest
-// bytes are the sampled values only when every word of its HTILE is one known clear word (zero: [0, 0];
-// 0xfffffff0: [1, 1]) and every sampled element of the single layer already holds that value.
-static bool HtileClearMatchesGuestDepth(uint64_t htile_addr, uint64_t depth_addr, uint32_t fmt, uint32_t width, uint32_t height,
-                                        uint32_t pitch)
+// On RDNA2, a sampled depth surface with COMPRESSION_EN whose HTILE is uniformly
+// cleared (0x00000000 -> 0.0, 0xfffffff0 -> 1.0) returns that clear value for every
+// texel without reading the unexpanded depth buffer.
+static bool InspectGuestDepthHtileClear(uint64_t htile_addr, uint32_t fmt, uint32_t width, uint32_t height,
+                                        float* out_clear_depth, DepthMetaPatternSnapshot* out_pattern = nullptr,
+                                        uint32_t* out_hmap = nullptr)
 {
-	const uint32_t bytes     = State::Gen5DepthSampleBytesPerElement(fmt);
-	const uint64_t layer     = State::Gen5DepthSampleLayerBytes(fmt, pitch, height);
-	TileSizeAlign  htile     = {};
-	TileSizeAlign  depth     = {};
-	TileSizeAlign  stencil   = {};
-	const uint32_t z_format  = fmt == 22u ? 3u : 1u;
-	if (htile_addr == 0u || bytes == 0u || layer == 0u ||
+	const uint32_t bytes    = State::Gen5DepthSampleBytesPerElement(fmt);
+	TileSizeAlign  htile    = {};
+	TileSizeAlign  depth    = {};
+	TileSizeAlign  stencil  = {};
+	const uint32_t z_format = fmt == 22u ? 3u : 1u;
+	if (htile_addr == 0u || bytes == 0u || out_clear_depth == nullptr ||
 	    !TileGetDepthSize(width, height, 0, z_format, 0, true, true, true, &stencil, &htile, &depth) || htile.size == 0u ||
-	    !RangeIsPhysical(htile_addr, htile.size) || !RangeIsPhysical(depth_addr, layer))
+	    !RangeIsMappedReadable(htile_addr, htile.size, out_hmap))
 	{
 		return false;
 	}
 	DepthMetaPatternSnapshot pattern {};
-	if (!DepthMetaInspectPattern(reinterpret_cast<const void*>(htile_addr), htile.size, &pattern) ||
-	    (pattern.kind != DepthMetaPatternKind::UniformZero && pattern.kind != DepthMetaPatternKind::RecognizedClear))
+	if (!DepthMetaInspectPattern(reinterpret_cast<const void*>(htile_addr), htile.size, &pattern))
 	{
 		return false;
 	}
-	// Only the detiled width x height elements are sampled; the rest of the 64 KiB block is padding.
-	const bool           one      = pattern.kind == DepthMetaPatternKind::RecognizedClear;
-	const uint32_t       expected = !one ? 0u : (bytes == 4u ? 0x3f800000u : 0xffffu);
-	std::vector<uint8_t> linear(static_cast<size_t>(width) * height * bytes);
-	TileConvertDepth64KBToLinear(linear.data(), reinterpret_cast<const void*>(depth_addr), width, height, pitch, bytes);
-	for (size_t offset = 0; offset < linear.size(); offset += bytes)
+	if (out_pattern != nullptr)
 	{
-		uint32_t element = 0;
-		std::memcpy(&element, linear.data() + offset, bytes);
-		if (element != expected) { return false; }
+		*out_pattern = pattern;
 	}
-	return true;
+	if (pattern.kind == DepthMetaPatternKind::UniformZero)
+	{
+		*out_clear_depth = 0.0f;
+		return true;
+	}
+	if (pattern.kind == DepthMetaPatternKind::RecognizedClear)
+	{
+		*out_clear_depth = 1.0f;
+		return true;
+	}
+	return false;
+}
+
+static void ClearSampledDepthImage(CommandBuffer* buffer, VulkanImage* image, float clear_depth)
+{
+	if (buffer == nullptr || image == nullptr || image->image == nullptr)
+	{
+		return;
+	}
+	auto                          vk_buffer = buffer->RecordOutsideRenderPass();
+	const VkImageSubresourceRange range {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, image->mip_levels, 0u, image->array_layers};
+	VkImageMemoryBarrier          to_dst {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	to_dst.srcAccessMask       = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	to_dst.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+	to_dst.oldLayout           = static_cast<VkImageLayout>(image->layout);
+	to_dst.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_dst.image               = image->image;
+	to_dst.subresourceRange    = range;
+	vkCmdPipelineBarrier(vk_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+	                     &to_dst);
+
+	const VkClearDepthStencilValue clear {clear_depth, 0u};
+	vkCmdClearDepthStencilImage(vk_buffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1u, &range);
+
+	VkImageMemoryBarrier to_read {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	to_read.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+	to_read.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT;
+	to_read.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	to_read.newLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_read.image               = image->image;
+	to_read.subresourceRange    = range;
+	vkCmdPipelineBarrier(vk_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+	                     &to_read);
+
+	image->layout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	image->content_stamp = VulkanImageNextStamp();
 }
 
 // What PrepareTextures did besides filling its outputs: the images it read, in order, and whether it
@@ -3810,6 +4019,53 @@ struct TextureStageEffects
 	VulkanImage* reads[ShaderTextureResources::RES_MAX] {};
 	int          reads_num = 0;
 	bool         side_work = false;
+	bool         checks_storage_prefix = false;
+
+	// A depth slice array is assembled from the depth images over its layers. Repeating the
+	// call records nothing while its last read still holds, so a reuse repeats it instead of
+	// counting it as side work.
+	struct DepthSliceArrayRead
+	{
+		DepthStencilVulkanImage* first             = nullptr;
+		uint64_t                 addr              = 0;
+		uint64_t                 slice_size        = 0;
+		uint32_t                 width             = 0;
+		uint32_t                 height            = 0;
+		uint32_t                 layers            = 0;
+		uint32_t                 fmt               = 0;
+		uint32_t                 pitch             = 0;
+		bool                     plain_guest_depth = false;
+		VulkanImage*             array             = nullptr;
+	};
+	static constexpr int SLICE_ARRAYS_MAX = 4;
+	DepthSliceArrayRead  slice_arrays[SLICE_ARRAYS_MAX] {};
+	int                  slice_arrays_num = 0;
+
+	void RecordSliceArray(const DepthSliceArrayRead& read)
+	{
+		if (slice_arrays_num == SLICE_ARRAYS_MAX)
+		{
+			side_work = true;
+			return;
+		}
+		slice_arrays[slice_arrays_num++] = read;
+	}
+
+	// Merging the CPU writes into a storage image records nothing while its guest bytes are
+	// unchanged since the last merge, so a reuse repeats the merge.
+	static constexpr int     CPU_WRITE_MERGES_MAX = 4;
+	StorageTextureVulkanImage* cpu_write_merges[CPU_WRITE_MERGES_MAX] {};
+	int                        cpu_write_merges_num = 0;
+
+	void RecordCpuWriteMerge(StorageTextureVulkanImage* image)
+	{
+		if (cpu_write_merges_num == CPU_WRITE_MERGES_MAX)
+		{
+			side_work = true;
+			return;
+		}
+		cpu_write_merges[cpu_write_merges_num++] = image;
+	}
 
 	void RecordRead(VulkanImage* image)
 	{
@@ -4305,9 +4561,10 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 					// The guest-memory depth sample contract: metadata (HTILE) or MSAA would change what the layer bytes mean.
 					const bool plain_guest_depth = tile == 24u && levels == 1u && !r.MsaaDepth() && r.MetaAddr() == 0u;
 					const auto array_extent = depth_exact ? owner->extent : VkExtent2D {width, height};
-					effects->side_work = true;
 					tex = GraphicsRenderDepthSliceArray(buffer, owner, addr, size.size, array_extent.width, array_extent.height, view_layers,
 					                                    fmt, pitch, plain_guest_depth);
+					effects->RecordSliceArray({owner, addr, size.size, array_extent.width, array_extent.height, view_layers,
+					                           static_cast<uint32_t>(fmt), pitch, plain_guest_depth, tex});
 					materialize = "depth-slice-array";
 				}
 				// Vulkan has no storage depth image: a dispatch addresses the depth plane through the image's colour
@@ -4580,8 +4837,8 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 							alias_index = static_cast<size_t>(filtered[alias_index]);
 						}
 						tex = stex.At(static_cast<int>(alias_index));
-						effects->side_work = true;
 						StorageTextureMergeCpuWrites(buffer, stex.At(static_cast<int>(alias_index)));
+						effects->RecordCpuWriteMerge(stex.At(static_cast<int>(alias_index)));
 					}
 					// Guest memory is untyped: an image a dispatch wrote as R8_UINT
 					// holds the bytes a later R8_UNORM sample of the same range reads.
@@ -4658,7 +4915,9 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 		{
 			const bool depth_request = gen5 && check_depth_texture && State::Gen5DepthSampleBytesPerElement(fmt) != 0u &&
 			                           textures.desc[i].sample_operation == State::ImageSampleOperation::DepthReference;
-			bool                      materialize_depth = false;
+			bool                      materialize_depth   = false;
+			bool                      htile_uniform_clear = false;
+			float                     htile_clear_depth   = 0.0f;
 			GpuMemoryDepthD16Source  depth_source      = GpuMemoryDepthD16Source::Unsupported;
 			uint64_t                 depth_span_size   = size.size;
 			if (depth_request)
@@ -4748,27 +5007,41 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				                   ? GpuMemoryClassifyDepthD16Source(overlaps, needs_provenance ? &provenance : nullptr, stale_render_textures,
 				                                                     stale_storage_textures)
 				                   : GpuMemoryDepthD16Source::Unsupported;
-				// The storage-backed detile is a 16-bit equation.
-				const bool source_ok = depth_source == GpuMemoryDepthD16Source::Guest ||
+				DepthMetaPatternSnapshot htile_pattern {};
+				uint32_t                 htile_map  = 0u;
+				const uint64_t           htile_addr = static_cast<uint64_t>(r.MetaAddr()) << 8u;
+				const bool               htile_meta = r.MetaCompress() && r.MetaAddr() != 0u;
+				htile_uniform_clear =
+				    htile_meta && r.Depth() == 0u &&
+				    InspectGuestDepthHtileClear(htile_addr, fmt, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+				                                &htile_clear_depth, &htile_pattern, &htile_map);
+				const bool has_metadata = htile_meta && !htile_uniform_clear;
+				// A uniform HTILE fast-clear defines every texel directly without reading
+				// guest depth bytes or overlapping cached views; otherwise use guest/storage.
+				const bool source_ok = htile_uniform_clear || depth_source == GpuMemoryDepthD16Source::Guest ||
 				                       (depth_source == GpuMemoryDepthD16Source::StorageBuffer && fmt == 7u && depth == 1u);
 				const bool shape_ok =
 				    State::CanMaterializeGen5DepthSample(
 				        fmt, tile, static_cast<uint32_t>(r.Type()), static_cast<uint32_t>(r.Depth()),
 				        static_cast<uint32_t>(r.BaseArray5()), static_cast<uint32_t>(r.BaseLevel()),
 				        static_cast<uint32_t>(r.LastLevel()), static_cast<uint32_t>(r.MaxMip()),
-				        static_cast<uint32_t>(r.BCSwizzle()), swizzle, r.MsaaDepth(),
-				        r.MetaAddr() != 0u && (r.Depth() != 0u ||
-				                               !HtileClearMatchesGuestDepth(static_cast<uint64_t>(r.MetaAddr()) << 8u, addr, fmt,
-				                                                            static_cast<uint32_t>(width), static_cast<uint32_t>(height),
-				                                                            static_cast<uint32_t>(pitch))),
-				        addr, width,
-				        height, pitch, size.size, textures.desc[i].sample_operation);
+				        static_cast<uint32_t>(r.BCSwizzle()), swizzle, r.MsaaDepth(), has_metadata,
+				        addr, width, height, pitch, size.size, textures.desc[i].sample_operation);
 				materialize_depth = physical_ok && source_ok && shape_ok;
 				// The overlapping objects decide whether guest bytes can be trusted; keep them for the refusal below,
 				// which is the only reader of the text.
-				int written = materialize_depth ? 0 : std::snprintf(depth_refusal, sizeof(depth_refusal), " physical=%d mapped_kind=%u source=%u shape=%d overlaps=%u:",
-				                            physical_ok ? 1 : 0, static_cast<uint32_t>(mapped.kind), static_cast<uint32_t>(depth_source),
-				                            shape_ok ? 1 : 0, overlaps_ok ? overlaps.total_count : 0u);
+				int written = materialize_depth
+				                  ? 0
+				                  : std::snprintf(depth_refusal, sizeof(depth_refusal),
+				                                  " physical=%d mapped_kind=%u source=%u shape=%d rtype=%u swz=0x%x bc=%u bl=%u ll=%u mm=%u "
+				                                  "msaa=%d meta=%d mc=%d haddr=0x%012" PRIx64 " hmap=%u hkind=%u hword=0x%08x overlaps=%u:",
+				                                  physical_ok ? 1 : 0, static_cast<uint32_t>(mapped.kind), static_cast<uint32_t>(depth_source),
+				                                  shape_ok ? 1 : 0, static_cast<uint32_t>(r.Type()), swizzle,
+				                                  static_cast<uint32_t>(r.BCSwizzle()), static_cast<uint32_t>(r.BaseLevel()),
+				                                  static_cast<uint32_t>(r.LastLevel()), static_cast<uint32_t>(r.MaxMip()),
+				                                  r.MsaaDepth() ? 1 : 0, has_metadata ? 1 : 0, r.MetaCompress() ? 1 : 0, htile_addr,
+				                                  htile_map, static_cast<uint32_t>(htile_pattern.kind), htile_pattern.first_word,
+				                                  overlaps_ok ? overlaps.total_count : 0u);
 				for (uint32_t entry = 0; overlaps_ok && entry < overlaps.entry_count && written > 0 &&
 				                         static_cast<size_t>(written) < sizeof(depth_refusal);
 				     entry++)
@@ -4808,12 +5081,19 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 				{
 					TextureObject vulkan_texture_info(dfmt, nfmt, fmt, width, height, pitch, base_level, levels, tile, neo,
 					                                  view_swizzle, use_srgb,
-					                                  depth_source == GpuMemoryDepthD16Source::StorageBuffer, host_resource_type,
-					                                  depth, base_array, true);
+					                                  depth_source == GpuMemoryDepthD16Source::StorageBuffer || htile_uniform_clear,
+					                                  host_resource_type, depth, base_array, true);
 					tex = static_cast<TextureVulkanImage*>(GpuMemoryCreateObject(
 					    submit_id, g_render_ctx->GetGraphicCtx(), buffer, addr, depth_span_size, vulkan_texture_info));
 					depth_texture = tex != nullptr;
-					materialize   = depth_source == GpuMemoryDepthD16Source::StorageBuffer ? "depth-storage" : "depth-guest";
+					materialize   = depth_source == GpuMemoryDepthD16Source::StorageBuffer
+					                    ? "depth-storage"
+					                    : (htile_uniform_clear ? "depth-htile-clear" : "depth-guest");
+					if (depth_texture && htile_uniform_clear && depth_storage == nullptr)
+					{
+						effects->side_work = true;
+						ClearSampledDepthImage(buffer, tex, htile_clear_depth);
+					}
 					if (depth_texture && depth_storage != nullptr)
 					{
 						effects->side_work = true;
@@ -4910,7 +5190,7 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 						materialize        = "st-block-copy";
 					}
 				}
-				effects->side_work |= gen5 && arrayed_2d && base_array == 0u;
+				effects->checks_storage_prefix |= gen5 && arrayed_2d && base_array == 0u;
 				if (gen5 && arrayed_2d && base_array == 0u &&
 				    CopyNewerStoragePrefixLayers(buffer, tex, addr, fmt, width, height, pitch, levels, tile, depth))
 				{
@@ -5076,17 +5356,35 @@ static void PrepareTextures(uint64_t submit_id, CommandBuffer* buffer, const Sha
 			if (tex != nullptr && textures.desc[i].usage != ShaderTextureUsage::ReadOnly)
 			{
 				effects->side_work = true;
-				tex->storage_write_stamp = VulkanImageNextStamp();
+				MarkStorageTextureWritten(tex);
 			}
+			const bool atomic_64bit_view = textures.desc[i].atomic_64bit && tex != nullptr && tex->format == VK_FORMAT_R32G32_UINT &&
+			                               g_render_ctx->GetGraphicCtx()->shader_image_int64_atomics_supported;
 			const bool storage_array = arrayed_2d && tex != nullptr && tex->type == VulkanImageType::StorageTexture;
-			if (storage_array)
+			if (atomic_64bit_view)
+			{
+				VulkanImageViewDescriptor atomic_desc {};
+				atomic_desc.image            = tex->image;
+				atomic_desc.view_type        = three_dimensional ? VK_IMAGE_VIEW_TYPE_3D
+				                                                 : (arrayed_2d ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+				atomic_desc.format           = VK_FORMAT_R64_UINT;
+				atomic_desc.aspect_mask      = VK_IMAGE_ASPECT_COLOR_BIT;
+				atomic_desc.base_mip_level   = base_level;
+				atomic_desc.level_count      = 1u;
+				atomic_desc.base_array_layer = arrayed_2d ? base_array : 0u;
+				atomic_desc.layer_count      = arrayed_2d ? std::max<uint32_t>(1u, static_cast<uint32_t>(depth)) : 1u;
+				atomic_desc.usage            = VK_IMAGE_USAGE_STORAGE_BIT;
+				images_storage_view[index_storage] =
+				    VulkanGetOrCreateCachedImageView(g_render_ctx->GetGraphicCtx()->device, tex, atomic_desc);
+			} else if (storage_array)
 			{
 				images_storage_view[index_storage] = StorageTextureResolveArrayStorageView(
 				    g_render_ctx->GetGraphicCtx()->device, static_cast<StorageTextureVulkanImage*>(tex), depth, base_array, base_level);
 			}
-			if (storage_array ? images_storage_view[index_storage] < 0
-			                  : !VulkanResolveStorageImageView(tex, three_dimensional, arrayed_2d, &images_storage_view[index_storage],
-			                                                   base_level))
+			if ((atomic_64bit_view || storage_array)
+			        ? images_storage_view[index_storage] < 0
+			        : !VulkanResolveStorageImageView(tex, three_dimensional, arrayed_2d, &images_storage_view[index_storage],
+			                                         base_level))
 			{
 				EXIT("storage image has no compatible Vulkan view: backing{kind=%u provenance=%s vk_format=%u %ux%u samples=%u "
 				     "scaled=%d mips=%u layers=%u usage=0x%08x} compute=%d "
@@ -5415,7 +5713,7 @@ static void PrepareSamplers(const ShaderSamplerResources& samplers, const Shader
 	for (int i = 0; i < samplers.samplers_num; i++)
 	{
 		auto       r                 = samplers.samplers[i];
-		const bool allow_unnormalized = BindSamplerAllowsUnnormalized(textures, samplers.slots[i]);
+		const bool allow_unnormalized = BindSamplerAllowsUnnormalized(textures, i);
 
 		// EXIT_NOT_IMPLEMENTED(r.ClampX() != 0);
 		// EXIT_NOT_IMPLEMENTED(r.ClampY() != 0);
@@ -5460,7 +5758,7 @@ static void PrepareSamplers(const ShaderSamplerResources& samplers, const Shader
 		const bool comparison_eligible = ShaderSamplerDepthComparisonEligible(textures, samplers, i);
 		const auto sampler_operation = State::ResolveSamplerBindingOperation(samplers.operations[i], comparison_eligible);
 		sampler_ids[i] = g_render_ctx->GetSamplerCache()->GetSamplerId(r, sampler_operation, allow_unnormalized,
-		                                                               BindSamplerUsesRCoordinate(textures, samplers.slots[i]),
+		                                                               BindSamplerUsesRCoordinate(textures, i),
 		                                                               SamplerBorderIsInteger(textures, i));
 
 		r.UpdateIndex(i);
@@ -5631,7 +5929,10 @@ static void RequireScaledImageReads(ScaledImageReadAccess access, const ShaderSa
 // submission gets that bind's images, views and SGPR words, when the earlier bind recorded no side
 // work, every object it resolved was a cached reuse, and since then no object entered or left a
 // heap, no guest byte range changed and the materialization cache dropped nothing.
-// The reuse repeats the cached-object uses and the image reads of the earlier bind.
+// The reuse repeats the cached-object uses and the image reads of the earlier bind, and the depth
+// slice array reads and storage CPU-write merges it made, which record nothing while they still hold.
+// A bind that looked for a newer storage prefix of an array is reused only while no storage image
+// was written since.
 class TextureStageReuse
 {
 public:
@@ -5679,6 +5980,12 @@ private:
 		bool                      has_pass_color = false;
 		bool                      scaled_sampling_refused = false;
 		DescriptorCache::Stage    stage = DescriptorCache::Stage::Vertex;
+		bool                      checks_storage_prefix = false;
+		uint64_t                  storage_write_generation = 0;
+		TextureStageEffects::DepthSliceArrayRead slice_arrays[TextureStageEffects::SLICE_ARRAYS_MAX] {};
+		int                       slice_arrays_num = 0;
+		StorageTextureVulkanImage* cpu_write_merges[TextureStageEffects::CPU_WRITE_MERGES_MAX] {};
+		int                       cpu_write_merges_num = 0;
 		const CommandBuffer*      buffer = nullptr;
 		uint64_t                  submit_id = 0;
 		SubmissionId              submission {};
@@ -5735,9 +6042,30 @@ bool TextureStageReuse::Replay(uint64_t submit_id, CommandBuffer* buffer, const 
 	auto&          e           = m_entries[fingerprint % ENTRIES];
 	SubmissionId   submission {};
 	if (!e.valid || e.fingerprint != fingerprint || e.buffer != buffer || e.submit_id != submit_id ||
-	    !buffer->GetSubmissionId(&submission) || !(submission == e.submission) || !SameInputs(e, bind))
+	    !buffer->GetSubmissionId(&submission) || !(submission == e.submission) || !SameInputs(e, bind) ||
+	    (e.checks_storage_prefix && e.storage_write_generation != g_storage_write_generation.load(std::memory_order_relaxed)))
 	{
 		return false;
+	}
+	// The recorded depth images are only valid while the object graph is unchanged.
+	if ((e.slice_arrays_num > 0 || e.cpu_write_merges_num > 0) && e.capture.graph_generation != GpuMemoryObjectGraphGeneration())
+	{
+		e.valid = false;
+		return false;
+	}
+	for (int i = 0; i < e.cpu_write_merges_num; i++)
+	{
+		StorageTextureMergeCpuWrites(buffer, e.cpu_write_merges[i]);
+	}
+	for (int i = 0; i < e.slice_arrays_num; i++)
+	{
+		const auto& r = e.slice_arrays[i];
+		if (GraphicsRenderDepthSliceArray(buffer, r.first, r.addr, r.slice_size, r.width, r.height, r.layers, r.fmt, r.pitch,
+		                                  r.plain_guest_depth) != r.array)
+		{
+			e.valid = false;
+			return false;
+		}
 	}
 	if (!GpuMemoryRepeatCachedUses(submit_id, buffer, e.capture))
 	{
@@ -5804,6 +6132,12 @@ void TextureStageReuse::Store(uint64_t submit_id, CommandBuffer* buffer, const B
 	}
 	e.scaled_sampling_refused = bind.scaled_sampling_refused;
 	e.stage                   = bind.stage;
+	e.checks_storage_prefix   = effects.checks_storage_prefix;
+	e.storage_write_generation = g_storage_write_generation.load(std::memory_order_relaxed);
+	std::copy(effects.slice_arrays, effects.slice_arrays + effects.slice_arrays_num, e.slice_arrays);
+	e.slice_arrays_num = effects.slice_arrays_num;
+	std::copy(effects.cpu_write_merges, effects.cpu_write_merges + effects.cpu_write_merges_num, e.cpu_write_merges);
+	e.cpu_write_merges_num = effects.cpu_write_merges_num;
 	e.buffer                  = buffer;
 	e.submit_id               = submit_id;
 	e.submission              = submission;
@@ -5839,6 +6173,9 @@ void BindDescriptors(uint64_t submit_id, CommandBuffer* buffer, VkPipelineBindPo
 	{
 		TraceRenderTargetLifetimeArm(*material_trace, trace_session.ordinal);
 	}
+
+	VulkanImage* bindless_storage_images[DescriptorCache::TEXTURES_STORAGE_MAX] = {};
+	int          bindless_storage_images_num                                    = 0;
 
 	if (bind.push_constant_size > 0)
 	{
@@ -5965,15 +6302,32 @@ void BindDescriptors(uint64_t submit_id, CommandBuffer* buffer, VkPipelineBindPo
 		{
 			PrepareDirectSgprs(bind.direct_sgprs, &sgprs_ptr);
 		}
+		// Loads from the program's inline tables translate through the window
+		// resolved here against the same table the device block publishes.
+		uint64_t program_window_device = 0;
+		uint32_t program_window_bytes  = 0;
 		if (bind.device_address_used)
 		{
 			EXIT_IF(device_address_table == nullptr || device_address_table->address == 0);
 			EXIT_IF(static_cast<uint32_t>(sgprs_ptr - sgprs) != bind.device_address_offset_dw);
+			if (bind.program_base_used)
+			{
+				GuestDeviceAddressWindow(*device_address_table, bind.program_base, &program_window_device, &program_window_bytes);
+			}
 			sgprs_ptr[0] = static_cast<uint32_t>(device_address_table->address);
 			sgprs_ptr[1] = static_cast<uint32_t>(device_address_table->address >> 32u);
 			sgprs_ptr[2] = device_address_table->entry_count;
-			sgprs_ptr[3] = 0;
+			sgprs_ptr[3] = program_window_bytes;
 			sgprs_ptr += 4;
+			if (bind.device_store_used)
+			{
+				EXIT_IF(device_address_table->store_report == 0);
+				sgprs_ptr[0] = static_cast<uint32_t>(device_address_table->store_report);
+				sgprs_ptr[1] = static_cast<uint32_t>(device_address_table->store_report >> 32u);
+				sgprs_ptr[2] = 0;
+				sgprs_ptr[3] = 0;
+				sgprs_ptr += 4;
+			}
 		}
 		if (bind.thread_limits_used)
 		{
@@ -5993,7 +6347,7 @@ void BindDescriptors(uint64_t submit_id, CommandBuffer* buffer, VkPipelineBindPo
 		if (bind.program_base_used)
 		{
 			EXIT_IF(static_cast<uint32_t>(sgprs_ptr - sgprs) != bind.program_base_offset_dw);
-			EXIT_IF(!ShaderWriteProgramBaseMetadata(bind, sgprs, DescriptorCache::METADATA_DWORDS_MAX));
+			EXIT_IF(!ShaderWriteProgramBaseMetadata(bind, program_window_device, sgprs, DescriptorCache::METADATA_DWORDS_MAX));
 			sgprs_ptr += 4;
 		}
 
@@ -6174,7 +6528,17 @@ void BindDescriptors(uint64_t submit_id, CommandBuffer* buffer, VkPipelineBindPo
 		{
 			commands->PushConstants(layout, vk_stage, bind.push_constant_offset, bind.push_constant_size, sgprs);
 		}
+		if (bind.bindless_heap.used && bind.textures2D.textures2d_storage_num > 0)
+		{
+			bindless_storage_images_num = std::min(bind.textures2D.textures2d_storage_num, DescriptorCache::TEXTURES_STORAGE_MAX);
+			std::copy(textures2d_storage, textures2d_storage + bindless_storage_images_num, bindless_storage_images);
+		}
 		if (record_draw_timing) { DebugStatsRecordDrawDescriptorFinalize(BindingStageElapsedNs(finalize_start)); }
+	}
+	if (bind.bindless_heap.used)
+	{
+		g_render_ctx->GetBindlessHeapCache()->PrepareAndBind(submit_id, buffer, pipeline_bind_point, layout, bind, stencil_attached_depth,
+		                                                     pass_color, bindless_storage_images, bindless_storage_images_num);
 	}
 	EmitDrawMaterialTrace(submit_id, trace_session, &bind);
 }

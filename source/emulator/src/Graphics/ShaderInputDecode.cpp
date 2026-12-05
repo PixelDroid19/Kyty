@@ -36,12 +36,22 @@ ShaderVertexPosition1Usage ShaderDecodeVertexPosition1Usage(uint32_t position_fo
 		return ShaderVertexPosition1Usage::RenderTargetLayer;
 	}
 
-	// Admit only the first clip plane: exactly ClipDist0 plus CCDIST0. Equality
-	// also rejects enabled cull/other clip vectors, point size, layer/viewport,
-	// kill, misc side bus, GS cut, line width, VRS, and unmodeled controls.
-	const uint32_t clip0 = 1u << Pm4::PA_CL_VS_OUT_CNTL_CLIP_DIST_ENA_0_SHIFT;
-	const uint32_t cc0   = 1u << Pm4::PA_CL_VS_OUT_CNTL_VS_OUT_CCDIST0_VEC_ENA_SHIFT;
-	return output_control == (clip0 | cc0) ? ShaderVertexPosition1Usage::ClipDistance0 : ShaderVertexPosition1Usage::Unknown;
+	// Admit the first clip plane (ClipDist0 + CCDIST0) or the full 4-plane
+	// CCDIST0 vector (ClipDist0..3 + CCDIST0). Equality rejects unmodeled
+	// cull/clip combinations, point size, layer/viewport, kill, misc side bus,
+	// GS cut, line width, VRS, and other unmodeled controls.
+	const uint32_t clip0      = 1u << Pm4::PA_CL_VS_OUT_CNTL_CLIP_DIST_ENA_0_SHIFT;
+	const uint32_t clip0_to_3 = 0xfu << Pm4::PA_CL_VS_OUT_CNTL_CLIP_DIST_ENA_0_SHIFT;
+	const uint32_t cc0        = 1u << Pm4::PA_CL_VS_OUT_CNTL_VS_OUT_CCDIST0_VEC_ENA_SHIFT;
+	if (output_control == (clip0 | cc0))
+	{
+		return ShaderVertexPosition1Usage::ClipDistance0;
+	}
+	if (output_control == (clip0_to_3 | cc0))
+	{
+		return ShaderVertexPosition1Usage::ClipDistances4;
+	}
+	return ShaderVertexPosition1Usage::Unknown;
 }
 
 const ShaderBinaryInfo* GetBinaryInfo(const uint32_t* code)

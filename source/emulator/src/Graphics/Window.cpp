@@ -2328,8 +2328,10 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
                                    bool depth_clip_control_supported,
                                    ShaderComputeWaveVulkanState* compute_wave_state, bool guest_device_address,
                                    bool compute_derivative_group_linear, bool maximal_reconvergence_supported,
-                                   bool image_view_min_lod_supported, bool device_fault_supported,
-                                   VulkanBlendFeatures* enabled_blend_features, VulkanSamplerFeatures* enabled_sampler_features)
+                                   bool image_view_min_lod_supported, bool shader_image_int64_atomics_supported,
+                                   bool device_fault_supported,
+                                   VulkanBlendFeatures* enabled_blend_features, VulkanSamplerFeatures* enabled_sampler_features,
+                                   bool* bindless_features_enabled)
 {
 	EXIT_IF(physical_device == nullptr);
 	EXIT_IF(r == nullptr);
@@ -2338,6 +2340,8 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
 	*enabled_blend_features = {};
 	EXIT_IF(enabled_sampler_features == nullptr);
 	*enabled_sampler_features = {};
+	EXIT_IF(bindless_features_enabled == nullptr);
+	*bindless_features_enabled = false;
 
 	Vector<VkDeviceQueueCreateInfo> queue_create_info(queues.family_count);
 	Vector<Vector<float>>           queue_priority(queues.family_count);
@@ -2386,6 +2390,7 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
 	device_features.shaderClipDistance = supported_features.shaderClipDistance;
 	device_features.shaderCullDistance = supported_features.shaderCullDistance;
 	device_features.shaderTessellationAndGeometryPointSize = supported_features.shaderTessellationAndGeometryPointSize;
+	device_features.shaderSampledImageArrayDynamicIndexing = supported_features.shaderSampledImageArrayDynamicIndexing;
 	const auto blend_features = VulkanPlanBlendFeatures(supported_features, true, true);
 	device_features.independentBlend = blend_features.independent_blend;
 	device_features.dualSrcBlend = blend_features.dual_source_blend;
@@ -2428,7 +2433,35 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
 	device_features_12.shaderOutputLayer = supported_12.shaderOutputLayer;
 	// Translated programs declare Float16 and Int16 for packed 16-bit arithmetic.
 	device_features_12.shaderFloat16 = supported_12.shaderFloat16;
+	// The 64-bit MUBUF atomics lower to 64-bit storage-buffer atomics.
+	device_features_12.shaderBufferInt64Atomics = supported_12.shaderBufferInt64Atomics;
 	device_features.shaderInt16      = supported_features.shaderInt16;
+	// Descriptor indexing for GPU-indexed descriptor heaps.
+	const bool bindless_supported =
+	    supported_features.shaderSampledImageArrayDynamicIndexing == VK_TRUE &&
+	    supported_12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE &&
+	    supported_12.descriptorBindingPartiallyBound == VK_TRUE &&
+	    supported_12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+	    supported_12.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE &&
+	    supported_12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE &&
+	    supported_12.runtimeDescriptorArray == VK_TRUE;
+	if (bindless_supported)
+	{
+		device_features_12.shaderSampledImageArrayNonUniformIndexing     = VK_TRUE;
+		device_features_12.descriptorBindingPartiallyBound               = VK_TRUE;
+		device_features_12.descriptorBindingSampledImageUpdateAfterBind  = VK_TRUE;
+		device_features_12.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+		device_features_12.descriptorBindingUpdateUnusedWhilePending     = VK_TRUE;
+		device_features_12.runtimeDescriptorArray                        = VK_TRUE;
+		if (supported_features.shaderStorageImageArrayDynamicIndexing == VK_TRUE &&
+		    supported_12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
+		    supported_12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE)
+		{
+			device_features.shaderStorageImageArrayDynamicIndexing           = VK_TRUE;
+			device_features_12.shaderStorageImageArrayNonUniformIndexing     = VK_TRUE;
+			device_features_12.descriptorBindingStorageImageUpdateAfterBind  = VK_TRUE;
+		}
+	}
 	// Core since Vulkan 1.2 and mandatory there.
 	EXIT_IF(supported_12.timelineSemaphore == VK_FALSE);
 	device_features_12.timelineSemaphore = VK_TRUE;
@@ -2459,6 +2492,14 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
 	{
 		image_view_min_lod.pNext = device_feature_chain;
 		device_feature_chain     = &image_view_min_lod;
+	}
+	VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64 {};
+	image_atomic_int64.sType                   = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+	image_atomic_int64.shaderImageInt64Atomics = VK_TRUE;
+	if (shader_image_int64_atomics_supported)
+	{
+		image_atomic_int64.pNext = device_feature_chain;
+		device_feature_chain     = &image_atomic_int64;
 	}
 	VkPhysicalDeviceFaultFeaturesEXT device_fault {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
 	device_fault.deviceFault = VK_TRUE;
@@ -2522,8 +2563,9 @@ static VkDevice VulkanCreateDevice(VkPhysicalDevice physical_device, VkSurfaceKH
 	{
 		return VK_NULL_HANDLE;
 	}
-	*enabled_blend_features = blend_features;
-	*enabled_sampler_features = sampler_features;
+	*enabled_blend_features    = blend_features;
+	*enabled_sampler_features  = sampler_features;
+	*bindless_features_enabled = bindless_supported;
 
 	return device;
 }
@@ -3299,6 +3341,13 @@ static void VulkanCreate(WindowContext* ctx)
 			image_view_min_lod.pNext = query_chain;
 			query_chain              = &image_view_min_lod;
 		}
+		VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64 {};
+		image_atomic_int64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+		if (has_ext(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME))
+		{
+			image_atomic_int64.pNext = query_chain;
+			query_chain              = &image_atomic_int64;
+		}
 		if (has_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
 		{
 			device_fault.pNext = query_chain;
@@ -3329,6 +3378,12 @@ static void VulkanCreate(WindowContext* ctx)
 		if (ctx->graphic_ctx.image_view_min_lod_supported)
 		{
 			device_extensions.Add(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+		}
+		ctx->graphic_ctx.shader_image_int64_atomics_supported =
+		    has_ext(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) && image_atomic_int64.shaderImageInt64Atomics == VK_TRUE;
+		if (ctx->graphic_ctx.shader_image_int64_atomics_supported)
+		{
+			device_extensions.Add(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
 		}
 		ctx->graphic_ctx.device_fault_supported = has_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && device_fault.deviceFault == VK_TRUE;
 		if (ctx->graphic_ctx.device_fault_supported)
@@ -3584,6 +3639,7 @@ static void VulkanCreate(WindowContext* ctx)
 	memcpy(ctx->device_name, device_properties.deviceName, sizeof(ctx->device_name));
 	memcpy(ctx->processor_name, Core::GetSystemInfo().ProcessorName.C_Str(), sizeof(ctx->processor_name));
 
+	bool bindless_features_enabled = false;
 	ctx->graphic_ctx.device =
 	    VulkanCreateDevice(ctx->graphic_ctx.physical_device, ctx->surface, &r, queues, device_extensions,
 	                       ctx->graphic_ctx.color_write_enable_supported, ctx->graphic_ctx.depth_clip_enable_supported,
@@ -3591,14 +3647,73 @@ static void VulkanCreate(WindowContext* ctx)
 	                       &ctx->graphic_ctx.compute_wave_vulkan_state, ctx->graphic_ctx.guest_device_address_supported,
 	                       ctx->graphic_ctx.compute_derivative_group_linear_supported,
 	                       ctx->graphic_ctx.shader_maximal_reconvergence_supported,
-	                       ctx->graphic_ctx.image_view_min_lod_supported, ctx->graphic_ctx.device_fault_supported,
-	                       &ctx->graphic_ctx.blend_capabilities.enabled, &ctx->graphic_ctx.enabled_sampler_features);
+	                       ctx->graphic_ctx.image_view_min_lod_supported, ctx->graphic_ctx.shader_image_int64_atomics_supported,
+	                       ctx->graphic_ctx.device_fault_supported,
+	                       &ctx->graphic_ctx.blend_capabilities.enabled, &ctx->graphic_ctx.enabled_sampler_features,
+	                       &bindless_features_enabled);
 	if (ctx->graphic_ctx.device == nullptr)
 	{
 		EXIT("Could not create device");
 	}
 	ctx->graphic_ctx.compute_derivative_group_linear_enabled = ctx->graphic_ctx.compute_derivative_group_linear_supported;
 	ctx->graphic_ctx.shader_maximal_reconvergence_enabled    = ctx->graphic_ctx.shader_maximal_reconvergence_supported;
+	{
+		VkPhysicalDeviceVulkan12Properties props_12 {};
+		props_12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+		VkPhysicalDeviceProperties2 props_2 {};
+		props_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+		props_2.pNext = &props_12;
+		vkGetPhysicalDeviceProperties2(ctx->graphic_ctx.physical_device, &props_2);
+		constexpr uint32_t kBindlessImageClasses      = 6u;
+		constexpr uint32_t kBindlessPoolSets          = 4u;
+		constexpr uint32_t kBindlessReserveDescriptors = 4096u;
+		constexpr uint32_t kBindlessMaxSampledCap     = 131072u;
+		constexpr uint32_t kBindlessMaxSamplersCap    = 1024u;
+		const uint32_t     uab_sampled = std::min(
+            {props_12.maxPerStageDescriptorUpdateAfterBindSampledImages,
+             props_12.maxDescriptorSetUpdateAfterBindSampledImages,
+             props_12.maxPerStageUpdateAfterBindResources});
+		const uint32_t pool_sampled = props_12.maxUpdateAfterBindDescriptorsInAllPools;
+		const uint32_t per_set_slots =
+		    uab_sampled > kBindlessReserveDescriptors ? (uab_sampled - kBindlessReserveDescriptors) / kBindlessImageClasses : 0u;
+		const uint32_t all_pool_slots =
+		    pool_sampled > kBindlessReserveDescriptors
+		        ? (pool_sampled - kBindlessReserveDescriptors) / (kBindlessImageClasses * kBindlessPoolSets)
+		        : 0u;
+		const uint32_t sampled_cap = std::min({kBindlessMaxSampledCap, per_set_slots, all_pool_slots});
+		const uint32_t uab_storage = std::min(
+		    {props_12.maxPerStageDescriptorUpdateAfterBindStorageImages,
+		     props_12.maxDescriptorSetUpdateAfterBindStorageImages,
+		     props_12.maxPerStageUpdateAfterBindResources});
+		const uint32_t per_set_storage =
+		    uab_storage > kBindlessReserveDescriptors ? (uab_storage - kBindlessReserveDescriptors) / kBindlessImageClasses : 0u;
+		VkPhysicalDeviceVulkan12Features feats_12 {};
+		feats_12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+		VkPhysicalDeviceFeatures2 feats_2 {};
+		feats_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		feats_2.pNext = &feats_12;
+		vkGetPhysicalDeviceFeatures2(ctx->graphic_ctx.physical_device, &feats_2);
+		const bool bindless_storage_enabled =
+		    bindless_features_enabled && feats_2.features.shaderStorageImageArrayDynamicIndexing == VK_TRUE &&
+		    feats_12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
+		    feats_12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE;
+		const uint32_t storage_cap =
+		    bindless_storage_enabled ? std::min({sampled_cap, per_set_storage, all_pool_slots / 2u}) : 0u;
+		const uint32_t uab_samplers =
+		    std::min(props_12.maxPerStageDescriptorUpdateAfterBindSamplers, props_12.maxDescriptorSetUpdateAfterBindSamplers);
+		const uint32_t sampler_cap =
+		    std::min(kBindlessMaxSamplersCap, uab_samplers > 64u ? (uab_samplers - 64u) / kBindlessPoolSets : 0u);
+		ctx->graphic_ctx.bindless_descriptors_supported = bindless_features_enabled &&
+		                                                  device_properties.limits.maxBoundDescriptorSets >= 4u &&
+		                                                  sampled_cap >= 1024u && sampler_cap >= 128u;
+		ctx->graphic_ctx.bindless_max_sampled_images = ctx->graphic_ctx.bindless_descriptors_supported ? sampled_cap : 0u;
+		ctx->graphic_ctx.bindless_max_storage_images = ctx->graphic_ctx.bindless_descriptors_supported ? storage_cap : 0u;
+		ctx->graphic_ctx.bindless_max_samplers       = ctx->graphic_ctx.bindless_descriptors_supported ? sampler_cap : 0u;
+		KYTY_LOG_INFO("Bindless descriptor heaps %s (sampled=%u storage=%u samplers=%u)\n",
+		              ctx->graphic_ctx.bindless_descriptors_supported ? "enabled" : "unavailable",
+		              ctx->graphic_ctx.bindless_max_sampled_images, ctx->graphic_ctx.bindless_max_storage_images,
+		              ctx->graphic_ctx.bindless_max_samplers);
+	}
 
 	VulkanCreateQueues(&ctx->graphic_ctx, queues);
 	if (clock_mark_extension != nullptr)

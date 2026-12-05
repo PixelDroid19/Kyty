@@ -3,11 +3,11 @@
 #include "Kyty/Core/DbgAssert.h"
 #include "Kyty/Core/String.h"
 #include "Kyty/Core/Threads.h"
-#include "Kyty/Core/Timer.h"
 #include "Kyty/Core/Vector.h"
 
 #include "Emulator/Kernel/Errors.h"
 #include "Emulator/Kernel/Pthread.h"
+#include "Emulator/Kernel/TimePort.h"
 #include "Emulator/Log.h"
 
 #include <atomic>
@@ -285,8 +285,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 	}
 
 	uint32_t    elapsed = 0;
-	Core::Timer t;
-	t.Start();
+	const uint64_t wait_start = TimePort::GetGuestHostCounter();
 	const auto count_available = [this, need_count] { return m_count >= need_count; };
 	if (m_status == Status::Deleted)
 	{
@@ -311,7 +310,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 		{
 			PthreadInterruptibleWaitFor(&m_cond_var, &m_mutex, micros - elapsed);
 		}
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		elapsed = static_cast<uint32_t>(TimePort::GuestNanosSince(wait_start) / 1000u);
 		if (m_status == Status::Deleted)
 		{
 			if (ptr_micros != nullptr)
@@ -350,7 +349,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 			m_cond_var.SignalAll();
 		}
 
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		elapsed = static_cast<uint32_t>(TimePort::GuestNanosSince(wait_start) / 1000u);
 
 		if (m_status == Status::Canceled)
 		{

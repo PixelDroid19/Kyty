@@ -74,8 +74,14 @@ constexpr std::array GEN5_IMAGE_FORMATS = {
     Gen5ImageFormat {75, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_UINT, GuestImageNumericType::UnsignedInteger},
     Gen5ImageFormat {77, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, GuestImageNumericType::FloatingPoint},
     Gen5ImageFormat {130, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_UNDEFINED, GuestImageNumericType::FloatingPoint},
+    // Three 9-bit mantissas low to high, then the shared 5-bit exponent.
+    Gen5ImageFormat {132, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_FORMAT_UNDEFINED,
+                      GuestImageNumericType::FloatingPoint},
     // Hardware X/Y/Z occupy low-to-high bits (AMD PAL ChNumFormat contract).
     Gen5ImageFormat {133, VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_UNDEFINED,
+                      GuestImageNumericType::FloatingPoint},
+    // RDNA2 IMG_FORMAT 134 (1_5_5_5_UNORM): X/Y/Z/W occupy low-to-high bits (5/5/5/1).
+    Gen5ImageFormat {134, VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16,
                       GuestImageNumericType::FloatingPoint},
     Gen5ImageFormat {169, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_UNDEFINED, GuestImageNumericType::FloatingPoint},
     Gen5ImageFormat {170, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_UNDEFINED, GuestImageNumericType::FloatingPoint},
@@ -270,8 +276,11 @@ uint32_t VulkanColorTexelBytes(VkFormat format)
 		case VK_FORMAT_R16_UINT:
 		case VK_FORMAT_R16_SFLOAT:
 		case VK_FORMAT_R8G8_UNORM:
-		case VK_FORMAT_B5G6R5_UNORM_PACK16: return 2u;
+		case VK_FORMAT_R8G8_UINT:
+		case VK_FORMAT_B5G6R5_UNORM_PACK16:
+		case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return 2u;
 		case VK_FORMAT_R32_UINT:
+		case VK_FORMAT_R32_SINT:
 		case VK_FORMAT_R32_SFLOAT:
 		case VK_FORMAT_R16G16_SFLOAT:
 		case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
@@ -282,7 +291,9 @@ uint32_t VulkanColorTexelBytes(VkFormat format)
 		case VK_FORMAT_R8G8B8A8_UINT:
 		case VK_FORMAT_B8G8R8A8_UNORM:
 		case VK_FORMAT_B8G8R8A8_SRGB: return 4u;
+		case VK_FORMAT_R64_UINT:
 		case VK_FORMAT_R32G32_UINT:
+		case VK_FORMAT_R32G32_SINT:
 		case VK_FORMAT_R32G32_SFLOAT:
 		case VK_FORMAT_R16G16B16A16_UNORM:
 		case VK_FORMAT_R16G16B16A16_SNORM:
@@ -290,6 +301,7 @@ uint32_t VulkanColorTexelBytes(VkFormat format)
 		case VK_FORMAT_R16G16B16A16_SINT:
 		case VK_FORMAT_R16G16B16A16_SFLOAT: return 8u;
 		case VK_FORMAT_R32G32B32A32_UINT:
+		case VK_FORMAT_R32G32B32A32_SINT:
 		case VK_FORMAT_R32G32B32A32_SFLOAT: return 16u;
 		default: return 0u;
 	}

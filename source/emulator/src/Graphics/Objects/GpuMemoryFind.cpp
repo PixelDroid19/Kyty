@@ -382,9 +382,31 @@ bool GpuMemory::RangeHoldsGuestBytes(uint64_t vaddr, uint64_t size)
 		return true;
 	}
 	Core::LockGuard lock(m_mutex);
-	if (ValidateAllocatedRangeLocked(vaddr, size) != GpuMemoryRangeValidationStatus::Valid || m_host_result_pages.Any(vaddr, size))
+	if (ValidateAllocatedRangeLocked(vaddr, size) != GpuMemoryRangeValidationStatus::Valid)
 	{
 		return false;
+	}
+	if (m_host_result_pages.Any(vaddr, size))
+	{
+		const int heap_id = GetHeapId(vaddr, size);
+		if (heap_id < 0)
+		{
+			return false;
+		}
+		for (const auto& found: FindBlocks(heap_id, &vaddr, &size, 1))
+		{
+			const auto& object = m_heaps[heap_id].objects[found.object_id];
+			if (object.free || !object.host_result_counted)
+			{
+				continue;
+			}
+			if (object.info.object.type == GpuMemoryObjectType::StorageBuffer && object.info.object.obj != nullptr &&
+			    static_cast<const StorageVulkanBuffer*>(object.info.object.obj)->guest_in_place)
+			{
+				continue;
+			}
+			return false;
+		}
 	}
 	const uint64_t stable = m_guest_bytes_generation.load(std::memory_order_relaxed);
 	const auto     after  = std::upper_bound(m_heap_index.begin(), m_heap_index.end(), vaddr,
@@ -400,6 +422,64 @@ bool GpuMemory::RangeHoldsGuestBytes(uint64_t vaddr, uint64_t size)
 	if (begin < end && !m_host_result_pages.Any(begin, end - begin))
 	{
 		window = {this, stable, begin, end};
+	}
+	return true;
+}
+
+bool GpuMemory::ConfirmGuestStoreRange(uint64_t vaddr, uint64_t size, char* detail, size_t detail_size)
+{
+	if (detail != nullptr && detail_size > 0u)
+	{
+		detail[0] = '\0';
+	}
+	if (size == 0 || vaddr > UINT64_MAX - (size - 1u))
+	{
+		return false;
+	}
+	Core::LockGuard lock(m_mutex);
+	if (ValidateAllocatedRangeLocked(vaddr, size) != GpuMemoryRangeValidationStatus::Valid)
+	{
+		if (detail != nullptr && detail_size > 0u)
+		{
+			std::snprintf(detail, detail_size, "unallocated");
+		}
+		return false;
+	}
+	if (!m_host_result_pages.Any(vaddr, size))
+	{
+		return true;
+	}
+	const int heap_id = GetHeapId(vaddr, size);
+	if (heap_id < 0)
+	{
+		return false;
+	}
+	for (const auto& found: FindBlocks(heap_id, &vaddr, &size, 1))
+	{
+		const auto& object = m_heaps[heap_id].objects[found.object_id];
+		if (object.free || !object.host_result_counted)
+		{
+			continue;
+		}
+		// Only an in-use writable object with a write-back function can later copy
+		// device contents over guest memory; read-only and GPU-owned objects never
+		// write back, and the dirty-page notification that follows invalidates them.
+		if (object.info.read_only || !object.info.in_use || object.info.write_back_func == nullptr)
+		{
+			continue;
+		}
+		if (object.info.object.type == GpuMemoryObjectType::StorageBuffer && object.info.object.obj != nullptr &&
+		    static_cast<const StorageVulkanBuffer*>(object.info.object.obj)->guest_in_place)
+		{
+			continue;
+		}
+		if (detail != nullptr && detail_size > 0u)
+		{
+			std::snprintf(detail, detail_size, "type=%u ro=%u in_use=%u obj=[0x%012" PRIx64 ",+0x%" PRIx64 ")",
+			              static_cast<unsigned>(object.info.object.type), object.info.read_only ? 1u : 0u,
+			              object.info.in_use ? 1u : 0u, object.block.vaddr[0], object.block.size[0]);
+		}
+		return false;
 	}
 	return true;
 }

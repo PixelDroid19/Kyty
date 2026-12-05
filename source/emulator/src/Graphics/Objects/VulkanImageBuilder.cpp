@@ -124,11 +124,13 @@ int VulkanGetOrCreateCachedImageView(VkDevice device, VulkanImage* image, const 
 	{
 		return -1;
 	}
-	// Another format reads the same texels only on a mutable image, through a
-	// view limited to sampling.
-	if (descriptor.format != image->format &&
-	    (!image->mutable_format || descriptor.usage != VK_IMAGE_USAGE_SAMPLED_BIT ||
-	     !VulkanColorFormatsShareTexels(image->format, descriptor.format)))
+	// Another format reads the same texels only on a mutable image: through a
+	// view limited to sampling, or through the R64_UINT storage view the image
+	// listed for 64-bit atomics.
+	const bool sampled_alias = descriptor.usage == VK_IMAGE_USAGE_SAMPLED_BIT && VulkanColorFormatsShareTexels(image->format, descriptor.format);
+	const bool atomic_alias  = descriptor.usage == VK_IMAGE_USAGE_STORAGE_BIT && descriptor.format == VK_FORMAT_R64_UINT &&
+	                          image->r64_atomic_view && (image->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u;
+	if (descriptor.format != image->format && (!image->mutable_format || (!sampled_alias && !atomic_alias)))
 	{
 		return -1;
 	}
@@ -266,7 +268,17 @@ bool VulkanResolveStorageImageView(const VulkanImage* image, bool three_dimensio
 	}
 	if (three_dimensional)
 	{
-		*view_index = VulkanImage::VIEW_3D;
+		if (image->type == VulkanImageType::StorageTexture && image->mip_levels > 1u)
+		{
+			if (base_mip_level >= image->mip_levels || base_mip_level >= VulkanImage::VIEW_STORAGE_MIP_COUNT)
+			{
+				return false;
+			}
+			*view_index = VulkanImage::VIEW_STORAGE_MIP_BASE + static_cast<int>(base_mip_level);
+		} else
+		{
+			*view_index = VulkanImage::VIEW_3D;
+		}
 	} else if (arrayed_2d)
 	{
 		*view_index = image->type == VulkanImageType::RenderTexture ? VulkanImage::VIEW_ARRAY : VulkanImage::VIEW_STORAGE_ARRAY;

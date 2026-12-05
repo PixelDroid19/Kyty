@@ -478,7 +478,8 @@ bool ShaderInstructionLoweringPreconditions(const ShaderInstruction& instruction
 			case ShaderOperandType::ExecZ:
 			case ShaderOperandType::Scc: return operand.register_id == 0 && (operand.size == 1 || operand.size == 2);
 			case ShaderOperandType::Unknown: return operand.size == 0 && ComputeWaveOperandIsPlain(operand);
-			case ShaderOperandType::Null: return operand.size >= 0 && operand.size <= 2;
+			case ShaderOperandType::Null:
+			case ShaderOperandType::MemoryAperture: return operand.size >= 0 && operand.size <= 2;
 			case ShaderOperandType::LiteralConstant:
 			case ShaderOperandType::IntegerInlineConstant:
 			case ShaderOperandType::FloatInlineConstant: return operand.size >= 0 && operand.size <= 2;
@@ -562,8 +563,12 @@ bool ShaderInstructionLoweringPreconditions(const ShaderInstruction& instruction
 	{
 		const bool carry = instruction.format == ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1;
 		// Legacy VOP2/VOP3 add/sub have a real native carry/borrow emitter.
-		// This is a VALU mask destination, so odd SGPR pairs remain legal.
-		const bool destination_valid = carry ? IsMaskDestination(instruction.dst2) : IsUnusedDestination(instruction.dst2);
+		// This is a VALU mask destination, so odd SGPR pairs remain legal; a
+		// wave32 carry may land in VCC_HI alone, which the emitter writes as one word.
+		const bool single_vcc_hi =
+		    instruction.dst2.type == ShaderOperandType::VccHi && instruction.dst2.size == 1 && ComputeWaveOperandIsPlain(instruction.dst2);
+		const bool destination_valid =
+		    carry ? IsMaskDestination(instruction.dst2) || single_vcc_hi : IsUnusedDestination(instruction.dst2);
 		const auto expected_format = carry ? ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1
 		                                   : (integer_sources == 2 ? ShaderInstructionFormat::SVdstSVsrc0SVsrc1
 		                                                           : ShaderInstructionFormat::VdstVsrc0Vsrc1Vsrc2);
@@ -879,7 +884,7 @@ int ShaderFloatClassWidth(ShaderInstructionType type)
 	}
 }
 
-bool ShaderFloatClassComparisonSupported(const ShaderInstruction& instruction)
+bool ShaderFloatClassComparisonSupported(const ShaderInstruction& instruction, bool guest_wave32)
 {
 	if (!ShaderInstructionLoweringPreconditions(instruction)) { return false; }
 	const int width = ShaderFloatClassWidth(instruction.type);
@@ -892,14 +897,20 @@ bool ShaderFloatClassComparisonSupported(const ShaderInstruction& instruction)
 	const bool         sdwa_defined     = !instruction.vop_sdwa || (width == 32 && (instruction.vop_sdwa_ctrl & unsupported_sdwa) == 0u);
 	// v_cmpx's decoded VCC destination is a placeholder; EXEC is the target.
 	const bool exec_compare = ShaderInstructionTypeStartsWith(instruction.type, "VCmpx");
-	const bool dst_defined  = exec_compare || (IsScalarPairVariable(dst) && dst.type != ShaderOperandType::ExecLo);
+	// SDWA can name VCC_HI alone: a wave32 mask in one dword.
+	const bool single_vcc_hi = dst.type == ShaderOperandType::VccHi && dst.size == 1 && ComputeWaveOperandIsPlain(dst);
+	// A wave32 mask is one dword, so any SGPR holds it; wave64 needs an aligned pair.
+	const bool wave32_sgpr = guest_wave32 && dst.type == ShaderOperandType::Sgpr && dst.size == 2 && ComputeWaveOperandIsPlain(dst) &&
+	                         ComputeWaveRegisterRangeIsValid(dst.register_id, 1, kMaxSgpr);
+	const bool dst_defined = exec_compare || single_vcc_hi || wave32_sgpr || (IsScalarPairVariable(dst) && dst.type != ShaderOperandType::ExecLo);
 	// abs and neg on the classified float only move its sign bit.
 	ShaderOperand value = instruction.src[0];
 	value.absolute      = false;
 	value.negate        = false;
 	// An F16 inline float is a half encoding, which the integer load does not produce.
+	// SDWA may name VCC as an SGPR source (S1 with register 106).
 	const auto mask_source = [&](const ShaderOperand& operand)
-	{ return IsTask3MaskSource(operand) && (width != 16 || operand.type != ShaderOperandType::FloatInlineConstant); };
+	{ return (IsTask3MaskSource(operand) || IsUniformScalarWord(operand)) && (width != 16 || operand.type != ShaderOperandType::FloatInlineConstant); };
 	const bool value_defined = width == 64 ? IsDoubleSource(value) : mask_source(value);
 	return instruction.format == ShaderInstructionFormat::SmaskVsrc0Vsrc1 && instruction.src_num == 2 && instruction.vop3_op_sel == 0u &&
 	       instruction.vop3_omod == 0u && sdwa_defined && IsUnusedDestination(instruction.dst2) && dst_defined && value_defined &&
@@ -909,7 +920,8 @@ bool ShaderFloatClassComparisonSupported(const ShaderInstruction& instruction)
 bool ShaderComputeWaveGenericCompareSupported(const ShaderInstruction& instruction)
 {
 	if (!ShaderInstructionLoweringPreconditions(instruction)) { return false; }
-	if (ShaderFloatClassWidth(instruction.type) != 0) { return ShaderFloatClassComparisonSupported(instruction); }
+	// Banked compares run split wave64 code, whose masks are SGPR pairs.
+	if (ShaderFloatClassWidth(instruction.type) != 0) { return ShaderFloatClassComparisonSupported(instruction, false); }
 	const auto name = ShaderInstructionTypeName(instruction.type);
 	// SDWA compares carry the same undefined fields as the vector forms: source
 	// selects 7 and reserved bits 22 and 30 are refused, not lowered as defined values.
@@ -1004,6 +1016,7 @@ bool ShaderComputeWaveGenericScalarSupported(const ShaderInstruction& instructio
 			case ShaderOperandType::LiteralConstant:
 			case ShaderOperandType::IntegerInlineConstant:
 			case ShaderOperandType::FloatInlineConstant:
+			case ShaderOperandType::MemoryAperture:
 			case ShaderOperandType::Scc: return !destination;
 			default: return false;
 		}
@@ -1087,7 +1100,9 @@ bool ShaderComputeWaveGenericVectorSupported(const ShaderInstruction& instructio
 	                                                          : (sdwa_ctrl >> 24u) == 0u));
 	if (!NameStartsWith(name, "V") || !sdwa_representable || !sdwa_fields_defined || NameContains(name, "Lane") ||
 	    NameContains(name, "lane") || NameContains(name, "Mbcnt") || NameContains(name, "Movrel") || NameContains(name, "Interp") ||
-	    NameContains(name, "Cmp") || NameContains(name, "Cndmask") || NameContains(name, "Permlane"))
+	    NameContains(name, "Cmp") || NameContains(name, "Cndmask") || NameContains(name, "Permlane") ||
+	    // V_DIV_FMAS_F32 reads VCC without naming it.
+	    instruction.type == ShaderInstructionType::VDivFmasF32)
 	{
 		return false;
 	}

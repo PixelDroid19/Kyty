@@ -1,5 +1,6 @@
 #include "Emulator/Kernel/EventQueue.h"
 #include "Emulator/Kernel/Pthread.h"
+#include "Emulator/Kernel/TimePort.h"
 #include "Emulator/Kernel/Errors.h"
 
 #include "Kyty/Core/Common.h"
@@ -7,7 +8,6 @@
 #include "Kyty/Core/LinkList.h"
 #include "Kyty/Core/String.h"
 #include "Kyty/Core/Threads.h"
-#include "Kyty/Core/Timer.h"
 
 #include "Emulator/Kernel/Trace.h"
 #include "Emulator/Kernel/FileSystem.h"
@@ -245,8 +245,7 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
 	EXIT_IF(num < 1);
 
 	uint32_t    elapsed = 0;
-	Core::Timer t;
-	t.Start();
+	const uint64_t wait_start = TimePort::GetGuestHostCounter();
 
 	for (;;)
 	{
@@ -265,7 +264,7 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
 			PthreadInterruptibleWaitFor(&m_cond_var, &m_mutex, micros - elapsed);
 		}
 
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		elapsed = static_cast<uint32_t>(TimePort::GuestNanosSince(wait_start) / 1000u);
 	}
 
 	return 0;

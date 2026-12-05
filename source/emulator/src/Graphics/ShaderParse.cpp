@@ -35,7 +35,22 @@ bool shader_code_end_padding_valid(const uint32_t* ptr, const uint32_t* end, con
 	return true;
 }
 
-bool shader_parse_range(const uint32_t* src, const uint32_t* end, ShaderCode* dst, bool next_gen, bool allow_setpc_terminator,
+// A registered front ends in its continuation jump; a subroutine in its return,
+// a jump through the return pair (S_SWAPPC_B64 into NULL discards the link).
+bool shader_ends_bounded_range(const ShaderInstruction& inst, ShaderParseBoundary boundary)
+{
+	switch (boundary)
+	{
+		case ShaderParseBoundary::RegisteredFront: return inst.type == ShaderInstructionType::SSetpcB64;
+		case ShaderParseBoundary::Subroutine:
+			return inst.type == ShaderInstructionType::SSetpcB64 ||
+			       (inst.type == ShaderInstructionType::SSwappcB64 && inst.dst.type == ShaderOperandType::Null);
+		case ShaderParseBoundary::CompleteProgram: return false;
+	}
+	return false;
+}
+
+bool shader_parse_range(const uint32_t* src, const uint32_t* end, ShaderCode* dst, bool next_gen, ShaderParseBoundary boundary,
 	                    uint32_t* parsed_words)
 {
 	EXIT_IF(dst == nullptr);
@@ -66,10 +81,11 @@ bool shader_parse_range(const uint32_t* src, const uint32_t* end, ShaderCode* ds
 			}
 			// A registered front ends in its continuation jump; the padding that
 			// follows it delimits the code exactly as it does after S_ENDPGM.
-			const auto last_type = dst->GetInstructions().At(dst->GetInstructions().Size() - 1u).type;
+			const auto& last      = dst->GetInstructions().At(dst->GetInstructions().Size() - 1u);
+			const auto  last_type = last.type;
 			const bool ends_program =
 			    saw_endpgm && (last_type == ShaderInstructionType::SEndpgm || last_type == ShaderInstructionType::SBranch);
-			const bool ends_front = allow_setpc_terminator && last_type == ShaderInstructionType::SSetpcB64;
+			const bool ends_front = shader_ends_bounded_range(last, boundary);
 			if (!ends_program && !ends_front)
 			{
 				return false;
@@ -164,9 +180,9 @@ bool shader_parse_range(const uint32_t* src, const uint32_t* end, ShaderCode* ds
 		// Like S_ENDPGM, the continuation jump ends the front unless a branch
 		// reaches later code; the binary's metadata may follow it in the range.
 		const bool setpc_terminator =
-		    allow_setpc_terminator && end != nullptr && !tail_has_static_entry && !dst->GetInstructions().IsEmpty() &&
+		    end != nullptr && !tail_has_static_entry && !dst->GetInstructions().IsEmpty() &&
 		    dst->GetInstructions().At(dst->GetInstructions().Size() - 1u).pc == pc &&
-		    dst->GetInstructions().At(dst->GetInstructions().Size() - 1u).type == ShaderInstructionType::SSetpcB64;
+		    shader_ends_bounded_range(dst->GetInstructions().At(dst->GetInstructions().Size() - 1u), boundary);
 		const bool endpgm_terminator =
 		    instruction == 0xBF810000 && (type == ShaderType::Vertex || type == ShaderType::Pixel || type == ShaderType::Compute) &&
 		    !tail_has_static_entry;
@@ -189,7 +205,7 @@ bool shader_parse_range(const uint32_t* src, const uint32_t* end, ShaderCode* ds
 void ShaderParse(const uint32_t* src, ShaderCode* dst)
 {
 	uint32_t parsed_words = 0;
-	EXIT_IF(!shader_parse_range(src, nullptr, dst, Config::IsNextGen(), false, &parsed_words));
+	EXIT_IF(!shader_parse_range(src, nullptr, dst, Config::IsNextGen(), ShaderParseBoundary::CompleteProgram, &parsed_words));
 	static_cast<void>(parsed_words);
 }
 
@@ -205,8 +221,7 @@ bool ShaderTryParseBounded(const uint32_t* src, uint32_t code_size_bytes, Shader
 		return false;
 	}
 	uint32_t parsed_words = 0;
-	return shader_parse_range(src, src + code_size_bytes / sizeof(uint32_t), dst, Config::IsNextGen(),
-	                          boundary == ShaderParseBoundary::RegisteredFront, &parsed_words);
+	return shader_parse_range(src, src + code_size_bytes / sizeof(uint32_t), dst, Config::IsNextGen(), boundary, &parsed_words);
 }
 
 void ShaderParse(const uint32_t* src, uint32_t code_size_bytes, ShaderCode* dst)

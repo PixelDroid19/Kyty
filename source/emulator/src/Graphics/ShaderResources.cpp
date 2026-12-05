@@ -6,8 +6,10 @@
 #include "Emulator/Graphics/HardwareContext.h"
 #include "Emulator/Log.h"
 
+#include "Emulator/Graphics/Objects/VulkanImageFormat.h"
 #include "Emulator/Graphics/ShaderScalarLiveness.h"
 #include "ShaderControlFlowGraph.h"
+#include "ShaderNativeWaveInternal.h"
 #include "ShaderStorageAnalysis.h"
 
 #include <algorithm>
@@ -17,7 +19,11 @@
 #include <climits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <queue>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -70,6 +76,14 @@ int ShaderFindImageSampledTextureDescriptor(const ShaderInstruction& inst, const
 		if (copied.consumer_pc == inst.pc && copied.texture_index >= 0)
 		{
 			return copied.texture_index;
+		}
+	}
+	// Every record of a heap read binds a texture of one class; the first stands for all.
+	for (const auto& heap: bind.heap_textures)
+	{
+		if (heap.consumer_pc == inst.pc)
+		{
+			return heap.texture_index;
 		}
 	}
 	return -1;
@@ -139,9 +153,19 @@ void ShaderAssociateSampledTextureSamplers(const ShaderCode& code, ShaderBindRes
 		const auto& inst          = code.GetInstructions().At(instruction);
 		const int texture_index = ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base);
 		const int sampler_index = ShaderFindImageSamplerDescriptor(inst, *bind, user_data_register_base);
-		if (texture_index >= 0 && sampler_index >= 0 && sampler_index < 16)
+		if (texture_index < 0 || sampler_index < 0 || sampler_index >= 16)
 		{
-			bind->textures2D.desc[texture_index].sampler_indices_mask |= static_cast<uint16_t>(1u << sampler_index);
+			continue;
+		}
+		const auto sampler_bit = static_cast<uint16_t>(1u << sampler_index);
+		bind->textures2D.desc[texture_index].sampler_indices_mask |= sampler_bit;
+		// A heap read samples the texture of whichever record it reached.
+		for (const auto& heap: bind->heap_textures)
+		{
+			if (heap.consumer_pc == inst.pc)
+			{
+				bind->textures2D.desc[heap.texture_index].sampler_indices_mask |= sampler_bit;
+			}
 		}
 	}
 }
@@ -533,7 +557,7 @@ ShaderDynamicSLoadSpan ShaderCodeResourceMemo::DynamicSLoadScalarSpan(const Shad
 {
 	const auto key = std::make_tuple(mapping.instruction_pc, mapping.last_consumer_pc, mapping.destination_register, mapping.dword_count);
 	{
-		std::lock_guard<std::mutex> lock(m_mutex);
+		std::shared_lock<std::shared_mutex> lock(m_mutex);
 		if (const auto it = m_dynamic_sload_spans.find(key); it != m_dynamic_sload_spans.end())
 		{
 			return it->second;
@@ -541,7 +565,7 @@ ShaderDynamicSLoadSpan ShaderCodeResourceMemo::DynamicSLoadScalarSpan(const Shad
 	}
 	ShaderDynamicSLoadSpan span {};
 	span.exact = ShaderDynamicSLoadScalarSpan(code, mapping, &span.required_bytes);
-	std::lock_guard<std::mutex> lock(m_mutex);
+	std::unique_lock<std::shared_mutex> lock(m_mutex);
 	m_dynamic_sload_spans.emplace(key, span);
 	return span;
 }
@@ -580,6 +604,15 @@ static bool ShaderTextureResourcesEqual(const ShaderTextureResource& first, cons
 		}
 	}
 	return true;
+}
+
+// A loaded T# shares a resource only with one read from the same table words. Merging
+// equal descriptors from different words would make the resource layout, and with it
+// the shader identity, depend on the guest's data instead of its program.
+static bool ShaderTextureBindingMatches(const ShaderTextureDescriptor& descriptor, ShaderTextureUsage usage,
+                                        State::ImageSampleOperation operation, const ShaderTextureResource& resource)
+{
+	return descriptor.usage == usage && descriptor.sample_operation == operation && ShaderTextureResourcesEqual(descriptor.texture, resource);
 }
 
 static bool ShaderSamplerResourcesEqual(const ShaderSamplerResource& first, const ShaderSamplerResource& second)
@@ -654,6 +687,9 @@ static void ShaderCountStorageUsage(ShaderParsedUsage* info, ShaderStorageUsage 
 	}
 }
 
+static int ShaderAddDynamicStorageRow(ShaderBindResources* bind, ShaderParsedUsage* info, const ShaderBufferResource& resource,
+                                      ShaderStorageUsage usage, int slot, int start_register, bool* added_resource);
+
 static bool ShaderAddDynamicScalarStorageResource(ShaderBindResources* bind, ShaderParsedUsage* info,
 	                                               const ShaderInstruction& sload, int offset_dw, ShaderStorageUsage usage,
 	                                               uint32_t last_consumer_pc, bool raw_vmem_oob_guarded,
@@ -664,8 +700,6 @@ static bool ShaderAddDynamicScalarStorageResource(ShaderBindResources* bind, Sha
 	if (sload.dst.type != ShaderOperandType::Sgpr || sload.dst.size != 4) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: sload.dst.type != ShaderOperandType::Sgpr || sload.dst.size != 4 condition ignored (continuing)\n"); }
 	*added_resource = false;
 
-	auto& resources = bind->storage_buffers;
-
 	ShaderBufferResource resource {};
 	for (int field = 0; field < 4; ++field)
 	{
@@ -675,7 +709,21 @@ static bool ShaderAddDynamicScalarStorageResource(ShaderBindResources* bind, Sha
 	// them and lowers S_BUFFER via zero_sbuffer. Dynamic S_LOAD consumers still need
 	// a mapping so the S_LOAD rewrites and the later AlwaysOutOfBounds path register
 	// zero_sbuffer for the destination; PrepareStorageBuffers binds an empty carrier.
+	const int storage_index = ShaderAddDynamicStorageRow(bind, info, resource, usage, offset_dw, sload.dst.register_id, added_resource);
+	if (storage_index < 0)
+	{
+		return false;
+	}
+	return ShaderAddDynamicSLoadMapping(&bind->dynamic_sloads, ShaderDynamicSLoadResourceKind::StorageBuffer, storage_index, sload,
+	                                    offset_dw, 4, 0, last_consumer_pc, raw_vmem_oob_guarded, instruction_count);
+}
 
+// The storage row of a descriptor a dynamic S_LOAD materializes, added when no
+// equal row exists; -1 when the table is full.
+static int ShaderAddDynamicStorageRow(ShaderBindResources* bind, ShaderParsedUsage* info, const ShaderBufferResource& resource,
+                                      ShaderStorageUsage usage, int slot, int start_register, bool* added_resource)
+{
+	auto& resources = bind->storage_buffers;
 	int storage_index = -1;
 	for (int index = 0; index < resources.buffers_num; ++index)
 	{
@@ -689,14 +737,14 @@ static bool ShaderAddDynamicScalarStorageResource(ShaderBindResources* bind, Sha
 	{
 		if (resources.buffers_num >= ShaderStorageResources::BUFFERS_MAX)
 		{
-			return false;
+			return -1;
 		}
 		storage_index                           = resources.buffers_num++;
 		resources.buffers[storage_index]        = resource;
 		resources.usages[storage_index]         = usage;
 		resources.sources[storage_index]        = ShaderStorageBindingSource::DynamicScalarLoad;
-		resources.slots[storage_index]          = offset_dw;
-		resources.start_register[storage_index] = sload.dst.register_id;
+		resources.slots[storage_index]          = slot;
+		resources.start_register[storage_index] = start_register;
 		resources.extended[storage_index]       = false;
 		resources.dynamic_sload[storage_index]  = true;
 		*added_resource                         = true;
@@ -709,9 +757,7 @@ static bool ShaderAddDynamicScalarStorageResource(ShaderBindResources* bind, Sha
 		resources.usages[storage_index] = ShaderStorageUsage::ReadWrite;
 		ShaderCountStorageUsage(info, ShaderStorageUsage::ReadWrite, 1);
 	}
-
-	return ShaderAddDynamicSLoadMapping(&bind->dynamic_sloads, ShaderDynamicSLoadResourceKind::StorageBuffer, storage_index, sload,
-	                                    offset_dw, 4, 0, last_consumer_pc, raw_vmem_oob_guarded, instruction_count);
+	return storage_index;
 }
 
 static bool ShaderAddDynamicTextureResource(ShaderBindResources* bind, const ShaderInstruction& sload, int offset_dw,
@@ -732,7 +778,10 @@ static bool ShaderAddDynamicTextureResource(ShaderBindResources* bind, const Sha
 	}
 	// A loaded descriptor of buffer type binds no image; its reads return zero
 	// like a user-data one (see CollectZeroImageResources).
-	if (usage == ShaderTextureUsage::ReadOnly && !ShaderGen5TextureTypeIsImage(resource.Type()))
+	// The ISA defines an all-zero resource as unbound: its stores are discarded.
+	const bool unbound_store = usage == ShaderTextureUsage::ReadWrite &&
+	                           std::all_of(std::begin(resource.fields), std::end(resource.fields), [](uint32_t word) { return word == 0; });
+	if ((usage == ShaderTextureUsage::ReadOnly && !ShaderGen5TextureTypeIsImage(resource.Type())) || unbound_store)
 	{
 		ShaderAddLoadedZeroImageResource(&bind->zero_image_resources, sload.dst.register_id, sload.pc, last_consumer_pc);
 		ShaderAddZeroDescriptorLoad(&bind->zero_descriptor_loads, sload.pc, sload.dst.register_id, 8);
@@ -747,8 +796,9 @@ static bool ShaderAddDynamicTextureResource(ShaderBindResources* bind, const Sha
 		const auto& descriptor = bind->textures2D.desc[index];
 		const bool  shape_matches = usage != ShaderTextureUsage::ReadOnly || !sampled_shape_known ||
 		                            ShaderResolvedSampledTextureShape(descriptor) == sampled_shape;
-		if (shape_matches && descriptor.usage == usage && descriptor.sample_operation == operation &&
-		    ShaderTextureResourcesEqual(descriptor.texture, resource))
+		// Extended descriptors, static or loaded, name their EUD words by start register.
+		const bool same_words = descriptor.extended && descriptor.start_register == offset_dw + 16;
+		if (shape_matches && same_words && ShaderTextureBindingMatches(descriptor, usage, operation, resource))
 		{
 			texture_index = index;
 			break;
@@ -858,9 +908,10 @@ static bool ShaderFindSplitTextureHalves(const ShaderCode& code, uint32_t consum
 	const int descriptor_register = consumer.src[1].register_id;
 	bool      low_found           = false;
 	bool      high_found          = false;
+	const bool wave32 = code.UsesWave32Masks();
 	for (uint32_t cursor = consumer_index; cursor-- > 0;)
 	{
-		const auto& candidate = code.GetInstructions().At(cursor);
+		const auto candidate = wave32 ? ShaderWave32LaneMasks(code.GetInstructions().At(cursor)) : code.GetInstructions().At(cursor);
 		if (candidate.type == ShaderInstructionType::Unknown || candidate.type == ShaderInstructionType::SEndpgm ||
 		    candidate.type == ShaderInstructionType::SSetpcB64 || ShaderInstructionHasStaticBranchTarget(candidate.type))
 		{
@@ -905,16 +956,18 @@ static bool ShaderTryGetSplitTextureHalf(const ShaderCode& code, uint32_t index,
 	return true;
 }
 
-static int ShaderFindTextureResource(const ShaderBindResources& bind, const ShaderTextureResource& resource, ShaderTextureUsage usage,
-                                     State::ImageSampleOperation operation, ShaderGen5SampledTextureShape shape, bool shape_known)
+static int ShaderFindTextureResource(const ShaderBindResources& bind, const ShaderTextureResource& resource, int slot,
+                                     ShaderTextureUsage usage, State::ImageSampleOperation operation, ShaderGen5SampledTextureShape shape,
+                                     bool shape_known)
 {
 	for (int index = 0; index < bind.textures2D.textures_num; ++index)
 	{
 		const auto& descriptor = bind.textures2D.desc[index];
 		const bool  shape_matches =
 		    usage != ShaderTextureUsage::ReadOnly || !shape_known || ShaderResolvedSampledTextureShape(descriptor) == shape;
-		if (shape_matches && descriptor.usage == usage && descriptor.sample_operation == operation &&
-		    ShaderTextureResourcesEqual(descriptor.texture, resource))
+		const bool  same_words = descriptor.extended ? descriptor.start_register == slot + 16
+		                                             : descriptor.dynamic_sload && descriptor.slot == slot;
+		if (shape_matches && same_words && ShaderTextureBindingMatches(descriptor, usage, operation, resource))
 		{
 			return index;
 		}
@@ -930,7 +983,7 @@ static int ShaderAddSplitTextureResource(ShaderBindResources* bind, const Shader
 	EXIT_IF(added_resource == nullptr);
 	*added_resource    = false;
 	operation          = ShaderTextureSampleOperation(resource, operation);
-	const int existing = ShaderFindTextureResource(*bind, resource, usage, operation, shape, shape_known);
+	const int existing = ShaderFindTextureResource(*bind, resource, slot, usage, operation, shape, shape_known);
 	if (existing >= 0)
 	{
 		return existing;
@@ -1032,10 +1085,139 @@ static void ShaderCollectSplitTextureResources(const ShaderCode& code, ShaderBin
 	}
 }
 
+static bool ShaderDynamicSLoadOverlapsPiece(const ShaderBindResources& bind, const ShaderSplitPointerTexturePiece& piece)
+{
+	for (int word = 0; word < piece.block.dst.size; ++word)
+	{
+		if (ShaderScalarLoadWritesZero(bind, piece.block.pc, piece.block.dst.register_id + word))
+		{
+			return true;
+		}
+	}
+	for (const auto& existing: bind.dynamic_sloads.records)
+	{
+		if (existing.instruction_pc != piece.block.pc)
+		{
+			continue;
+		}
+		const bool disjoint = piece.offset_dw + piece.block.dst.size <= existing.offset_dw ||
+		                      existing.offset_dw + existing.dword_count <= piece.offset_dw;
+		if (!disjoint)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static void ShaderBindSplitPointerTexture(const ShaderCode& code, const ShaderSplitPointerTexture& split, const uint32_t* table,
+                                          bool force_guest_load, ShaderBindResources* bind, ShaderParsedUsage* info,
+                                          bool* used_guest_load = nullptr)
+{
+	const auto& consumer = code.GetInstructions().At(split.consumer);
+	const bool  writes   = split.writes;
+	const bool  reads    = !writes && ShaderInstructionReadsImageResource(consumer.type);
+	ShaderTextureResource resource {};
+	for (int field = 0; field < 8; ++field)
+	{
+		resource.fields[field] = table[split.offset_dw + field];
+	}
+	const bool all_zero = std::all_of(std::begin(resource.fields), std::end(resource.fields), [](uint32_t word) { return word == 0u; });
+	if ((reads && !ShaderGen5TextureTypeIsImage(resource.Type())) || (writes && all_zero))
+	{
+		const uint32_t first_pc = split.first_consumer_pc > 0u ? split.first_consumer_pc - 1u : 0u;
+		ShaderAddLoadedZeroImageResource(&bind->zero_image_resources, consumer.src[1].register_id, first_pc, split.last_consumer_pc);
+		return;
+	}
+	const auto usage     = writes ? ShaderTextureUsage::ReadWrite : ShaderTextureUsage::ReadOnly;
+	const auto operation = ShaderInstructionUsesImageSampler(consumer.type) ? ShaderInstructionSamplerOperation(consumer.type)
+	                                                                        : State::ImageSampleOperation::Regular;
+	ShaderGen5SampledTextureShape shape {};
+	const bool shape_known = reads && ShaderGen5SampledTextureShapeForMimgDimension(consumer.mimg_dimension, &shape) &&
+	                         ShaderGen5InstructionShapeAppliesToType(resource.Type(), shape);
+	bool       added_resource = false;
+	const int  resource_index = ShaderAddSplitTextureResource(bind, resource, consumer.src[1].register_id, split.offset_dw, usage,
+	                                                          operation, shape, shape_known, &added_resource);
+	bool       mapped         = resource_index >= 0;
+	for (const auto& piece: split.pieces)
+	{
+		const uint32_t first_record = bind->dynamic_sloads.records.Size();
+		mapped = mapped && ShaderAddDynamicSLoadMapping(&bind->dynamic_sloads, ShaderDynamicSLoadResourceKind::Texture, resource_index,
+		                                                piece.block, piece.offset_dw, piece.block.dst.size, piece.field_offset,
+		                                                split.last_consumer_pc, false, code.GetInstructions().Size());
+		if (force_guest_load || piece.partial_load)
+		{
+			if (used_guest_load != nullptr)
+			{
+				*used_guest_load = true;
+			}
+			for (uint32_t mapping = first_record; mapping < bind->dynamic_sloads.records.Size(); ++mapping)
+			{
+				bind->dynamic_sloads.records[mapping].guest_load = true;
+			}
+		}
+	}
+	if (!mapped)
+	{
+		EXIT("unable to materialize split pointer image descriptor: pc=0x%08" PRIx32 " dst=%d offset_dw=%d textures=%d\n", consumer.pc,
+		     consumer.src[1].register_id, split.offset_dw, bind->textures2D.textures_num);
+	}
+	if (added_resource)
+	{
+		(usage == ShaderTextureUsage::ReadWrite ? info->textures2D_readwrite : info->textures2D_readonly)++;
+	}
+}
+
+static void ShaderCollectSplitEudTextures(const ShaderCode& code, ShaderBindResources* bind, ShaderParsedUsage* info,
+                                          const uint32_t* extended_buffer, uint16_t eud_size_dw, int user_data_register_base,
+                                          const std::vector<std::bitset<kShaderScalarLivenessSgprs>>& entry_values,
+                                          const ShaderCodeResourceMemo* memo)
+{
+	const auto  direct = memo == nullptr ? ShaderFindSplitPointerTextures(code) : std::vector<ShaderSplitPointerTexture> {};
+	const auto& splits = memo != nullptr ? memo->SplitPointerTextures(code) : direct;
+	for (const auto& split: splits)
+	{
+		if (split.pieces.empty() || split.offset_dw < 0 || static_cast<uint32_t>(split.offset_dw) > SHADER_GEN5_EUD_MAX_DWORDS - 8u ||
+		    !ShaderGen5EudSpanAllowed(16 + split.offset_dw, 8, eud_size_dw))
+		{
+			continue;
+		}
+		bool all_eud         = true;
+		bool already_covered = false;
+		for (const auto& piece: split.pieces)
+		{
+			if (piece.load_index >= entry_values.size() ||
+			    !ShaderMatchesEudPointer(code.GetInstructions().At(piece.load_index).src[0], bind->extended.start_register,
+			                             user_data_register_base, entry_values[piece.load_index]))
+			{
+				all_eud = false;
+				break;
+			}
+			if (ShaderDynamicSLoadOverlapsPiece(*bind, piece))
+			{
+				already_covered = true;
+				break;
+			}
+		}
+		if (!all_eud || already_covered)
+		{
+			continue;
+		}
+		bool used_guest_load = false;
+		ShaderBindSplitPointerTexture(code, split, extended_buffer, false, bind, info, &used_guest_load);
+		if (used_guest_load)
+		{
+			bind->extended.read_at_runtime = true;
+		}
+	}
+}
+
 static bool ShaderInstructionWritesVectorBufferDescriptor(ShaderInstructionType type)
 {
 	switch (type)
 	{
+		case ShaderInstructionType::BufferStoreByte:
+		case ShaderInstructionType::BufferStoreShort:
 		case ShaderInstructionType::BufferStoreDword:
 		case ShaderInstructionType::BufferStoreDwordx2:
 		case ShaderInstructionType::BufferStoreDwordx3:
@@ -1043,6 +1225,11 @@ static bool ShaderInstructionWritesVectorBufferDescriptor(ShaderInstructionType 
 		case ShaderInstructionType::BufferStoreFormatX:
 		case ShaderInstructionType::BufferStoreFormatXy:
 		case ShaderInstructionType::BufferStoreFormatXyzw:
+		case ShaderInstructionType::BufferStoreFormatD16X:
+		case ShaderInstructionType::BufferStoreFormatD16HiX:
+		case ShaderInstructionType::BufferStoreFormatD16Xy:
+		case ShaderInstructionType::BufferStoreFormatD16Xyz:
+		case ShaderInstructionType::BufferStoreFormatD16Xyzw:
 		case ShaderInstructionType::BufferAtomicAdd:
 		case ShaderInstructionType::BufferAtomicAnd:
 		case ShaderInstructionType::BufferAtomicOr:
@@ -1051,8 +1238,21 @@ static bool ShaderInstructionWritesVectorBufferDescriptor(ShaderInstructionType 
 		case ShaderInstructionType::BufferAtomicSub:
 		case ShaderInstructionType::BufferAtomicUmax:
 		case ShaderInstructionType::BufferAtomicUmin:
+		case ShaderInstructionType::BufferAtomicFmin:
+		case ShaderInstructionType::BufferAtomicFmax:
 		case ShaderInstructionType::BufferAtomicXor:
-		case ShaderInstructionType::BufferAtomicSwap: return true;
+		case ShaderInstructionType::BufferAtomicSwap:
+		case ShaderInstructionType::BufferAtomicCmpswap:
+		case ShaderInstructionType::BufferAtomicAndX2:
+		case ShaderInstructionType::BufferAtomicOrX2:
+		case ShaderInstructionType::BufferAtomicSwapX2:
+		case ShaderInstructionType::BufferAtomicAddX2:
+		case ShaderInstructionType::BufferAtomicSubX2:
+		case ShaderInstructionType::BufferAtomicSminX2:
+		case ShaderInstructionType::BufferAtomicUminX2:
+		case ShaderInstructionType::BufferAtomicSmaxX2:
+		case ShaderInstructionType::BufferAtomicUmaxX2:
+		case ShaderInstructionType::BufferAtomicXorX2: return true;
 		default: return false;
 	}
 }
@@ -1066,6 +1266,9 @@ static bool ShaderInstructionUsesVectorBufferDescriptor(ShaderInstructionType ty
 	switch (type)
 	{
 		case ShaderInstructionType::BufferLoadUbyte:
+		case ShaderInstructionType::BufferLoadUshort:
+		case ShaderInstructionType::BufferLoadSbyte:
+		case ShaderInstructionType::BufferLoadSshort:
 		case ShaderInstructionType::BufferLoadDword:
 		case ShaderInstructionType::BufferLoadDwordx2:
 		case ShaderInstructionType::BufferLoadDwordx3:
@@ -1074,12 +1277,38 @@ static bool ShaderInstructionUsesVectorBufferDescriptor(ShaderInstructionType ty
 		case ShaderInstructionType::BufferLoadFormatXy:
 		case ShaderInstructionType::BufferLoadFormatXyz:
 		case ShaderInstructionType::BufferLoadFormatXyzw:
+		case ShaderInstructionType::BufferLoadFormatD16X:
+		case ShaderInstructionType::BufferLoadFormatD16HiX:
+		case ShaderInstructionType::BufferLoadFormatD16Xy:
+		case ShaderInstructionType::BufferLoadFormatD16Xyz:
+		case ShaderInstructionType::BufferLoadFormatD16Xyzw:
 		case ShaderInstructionType::TBufferLoadFormatX:
 		case ShaderInstructionType::TBufferLoadFormatXy:
 		case ShaderInstructionType::TBufferLoadFormatXyz:
 		case ShaderInstructionType::TBufferLoadFormatXyzw: return true;
 		default: return false;
 	}
+}
+
+// True when an instruction reads only NUM_RECORDS (word 2) of the V# at
+// destination, as a value (a guest bounds check). A V# bound by slot keeps that word.
+static bool ShaderReadsOnlyVsharpNumRecords(const ShaderInstruction& inst, int destination)
+{
+	bool reads = false;
+	for (int source = 0; source < inst.src_num; ++source)
+	{
+		const auto& operand = inst.src[source];
+		if (!ShaderOperandOverlapsSgprRange(operand, destination, 4))
+		{
+			continue;
+		}
+		if (operand.type != ShaderOperandType::Sgpr || operand.register_id != destination + 2 || operand.size != 1)
+		{
+			return false;
+		}
+		reads = true;
+	}
+	return reads;
 }
 
 static bool ShaderDynamicSLoadMatchesConsumer(const ShaderInstruction& inst, const ShaderInstruction& sload,
@@ -1099,8 +1328,11 @@ static bool ShaderDynamicSLoadMatchesConsumer(const ShaderInstruction& inst, con
 					return false;
 				}
 			}
-			use->kind          = ShaderDynamicSLoadResourceKind::StorageBuffer;
-			use->texture_usage = ShaderTextureUsage::Unknown;
+			use->kind             = ShaderDynamicSLoadResourceKind::StorageBuffer;
+			use->texture_usage    = ShaderTextureUsage::Unknown;
+			use->raw_smem_use     = true;
+			use->raw_only         = true;
+			use->dword_loads_only = true;
 			return true;
 		}
 		if (ShaderInstructionUsesVectorBufferDescriptor(inst.type) && inst.src_num >= 2 &&
@@ -1113,11 +1345,24 @@ static bool ShaderDynamicSLoadMatchesConsumer(const ShaderInstruction& inst, con
 					return false;
 				}
 			}
+			const bool is_dword_load =
+			    inst.type == ShaderInstructionType::BufferLoadDword || inst.type == ShaderInstructionType::BufferLoadDwordx2 ||
+			    inst.type == ShaderInstructionType::BufferLoadDwordx3 || inst.type == ShaderInstructionType::BufferLoadDwordx4;
+			const bool is_raw =
+			    is_dword_load || inst.type == ShaderInstructionType::BufferLoadUbyte ||
+			    inst.type == ShaderInstructionType::BufferLoadUshort || inst.type == ShaderInstructionType::BufferLoadSbyte ||
+			    inst.type == ShaderInstructionType::BufferLoadSshort ||
+			    inst.type == ShaderInstructionType::BufferStoreByte || inst.type == ShaderInstructionType::BufferStoreShort ||
+			    inst.type == ShaderInstructionType::BufferStoreDword || inst.type == ShaderInstructionType::BufferStoreDwordx2 ||
+			    inst.type == ShaderInstructionType::BufferStoreDwordx3 || inst.type == ShaderInstructionType::BufferStoreDwordx4 ||
+			    ShaderInstructionTypeStartsWith(inst.type, "BufferAtomic");
 			use->kind                   = ShaderDynamicSLoadResourceKind::StorageBuffer;
 			use->storage_usage = ShaderInstructionWritesVectorBufferDescriptor(inst.type) ? ShaderStorageUsage::ReadWrite
 			                                                                              : ShaderStorageUsage::ReadOnly;
 			use->texture_usage          = ShaderTextureUsage::Unknown;
 			use->raw_vmem_oob_guarded = true;
+			use->raw_only             = is_raw;
+			use->dword_loads_only     = is_dword_load;
 			return true;
 		}
 		if (ShaderInstructionUsesImageSampler(inst.type) && inst.src_num >= 3 && inst.src[2].type == ShaderOperandType::Sgpr &&
@@ -1243,6 +1488,9 @@ static bool ShaderMergeDynamicSLoadUse(ShaderDynamicSLoadUse* use, const ShaderD
 	}
 	use->last_consumer_pc     = std::max(use->last_consumer_pc, consumer_pc);
 	use->raw_vmem_oob_guarded = use->raw_vmem_oob_guarded || next_use.raw_vmem_oob_guarded;
+	use->raw_smem_use         = use->raw_smem_use || next_use.raw_smem_use;
+	use->raw_only             = (!use->found || use->raw_only) && next_use.raw_only;
+	use->dword_loads_only     = (!use->found || use->dword_loads_only) && next_use.dword_loads_only;
 	use->storage_readable     = (!use->found || use->storage_readable) && next_use.storage_readable;
 	use->found                = true;
 	return true;
@@ -1251,10 +1499,11 @@ static bool ShaderMergeDynamicSLoadUse(ShaderDynamicSLoadUse* use, const ShaderD
 static ShaderDynamicSLoadUse ShaderFindDynamicSLoadUse(const ShaderCode& code, uint32_t index, const ShaderInstruction& sload)
 {
 	const int dword_count = sload.dst.size;
+	const bool            wave32 = code.UsesWave32Masks();
 	ShaderDynamicSLoadUse use {};
 	for (uint32_t next_index = index + 1; next_index < code.GetInstructions().Size(); ++next_index)
 	{
-		const auto& next = code.GetInstructions().At(next_index);
+		const auto next = wave32 ? ShaderWave32LaneMasks(code.GetInstructions().At(next_index)) : code.GetInstructions().At(next_index);
 		if (next.type == ShaderInstructionType::Unknown || next.type == ShaderInstructionType::SEndpgm ||
 		    next.type == ShaderInstructionType::SSetpcB64 || ShaderInstructionHasStaticBranchTarget(next.type))
 		{
@@ -1301,39 +1550,38 @@ static int ShaderDescriptorSLoadDwords(const ShaderInstruction& sload)
 
 const std::vector<ShaderDynamicSLoadUse>& ShaderCodeResourceMemo::DescriptorSLoadUses(const ShaderCode& code) const
 {
-	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		if (m_descriptor_sload_uses_ready)
-		{
-			return m_descriptor_sload_uses;
-		}
-	}
-	const uint32_t                     instruction_count = code.GetInstructions().Size();
-	std::vector<ShaderDynamicSLoadUse> uses(instruction_count);
-	for (uint32_t index = 0; index < instruction_count; ++index)
-	{
-		const auto& sload = code.GetInstructions().At(index);
-		if (ShaderDescriptorSLoadDwords(sload) != 0)
-		{
-			uses[index] = ShaderFindDynamicSLoadUse(code, index, sload);
-		}
-	}
-	std::lock_guard<std::mutex> lock(m_mutex);
-	if (!m_descriptor_sload_uses_ready)
-	{
-		m_descriptor_sload_uses       = std::move(uses);
-		m_descriptor_sload_uses_ready = true;
-	}
+	std::call_once(m_descriptor_sload_uses_once,
+	               [&]
+	               {
+		               const uint32_t instruction_count = code.GetInstructions().Size();
+		               m_descriptor_sload_uses.resize(instruction_count);
+		               for (uint32_t index = 0; index < instruction_count; ++index)
+		               {
+			               const auto& sload = code.GetInstructions().At(index);
+			               if (ShaderDescriptorSLoadDwords(sload) != 0)
+			               {
+				               m_descriptor_sload_uses[index] = ShaderFindDynamicSLoadUse(code, index, sload);
+			               }
+		               }
+	               });
 	return m_descriptor_sload_uses;
 }
 
+static int ShaderScalarLoadDwords(ShaderInstructionType type);
+
 bool ShaderEudDescriptorLoadIsUnmapped(const ShaderBindResources& bind, const ShaderInstruction& sload)
 {
-	int offset_dw = 0;
-	if (!bind.extended.used || ShaderDescriptorSLoadDwords(sload) == 0 || sload.src[0].register_id != bind.extended.start_register ||
-	    !ShaderGetSmemConstantDwordOffset(sload, &offset_dw) || offset_dw < 0)
+	const int dwords = ShaderScalarLoadDwords(sload.type);
+	if (!bind.extended.used || dwords == 0 || sload.dst.type != ShaderOperandType::Sgpr || sload.dst.size != dwords ||
+	    sload.src_num < 2 || sload.src[0].type != ShaderOperandType::Sgpr || sload.src[0].size != 2 ||
+	    sload.src[0].register_id != bind.extended.start_register)
 	{
 		return false;
+	}
+	int offset_dw = 0;
+	if (!ShaderGetSmemConstantDwordOffset(sload, &offset_dw) || offset_dw < 0)
+	{
+		return true;
 	}
 	const int words = sload.dst.size;
 	if (words <= 0)
@@ -1419,7 +1667,8 @@ static bool ShaderOperandCoversVgpr(const ShaderOperand& operand, int reg)
 static bool ShaderIsBufferFormatLoad(ShaderInstructionType type)
 {
 	return type == ShaderInstructionType::BufferLoadFormatX || type == ShaderInstructionType::BufferLoadFormatXy ||
-	       type == ShaderInstructionType::BufferLoadFormatXyz || type == ShaderInstructionType::BufferLoadFormatXyzw;
+	       type == ShaderInstructionType::BufferLoadFormatXyz || type == ShaderInstructionType::BufferLoadFormatXyzw ||
+	       type == ShaderInstructionType::BufferLoadFormatD16X || type == ShaderInstructionType::BufferLoadFormatD16HiX || type == ShaderInstructionType::BufferLoadFormatD16Xy || type == ShaderInstructionType::BufferLoadFormatD16Xyz || type == ShaderInstructionType::BufferLoadFormatD16Xyzw;
 }
 
 static bool ShaderDescriptorPlacesLive(const ShaderDescriptorPlaces& places)
@@ -1667,65 +1916,27 @@ ShaderInstructionIndices ShaderIndexInstructions(const ShaderCode& code)
 		{
 			indices.gds_and_m0_writes.push_back(index);
 		}
-		indices.gds_memory = indices.gds_memory || inst.format == ShaderInstructionFormat::VaddrVdataOffsetGds;
+		indices.gds_memory      = indices.gds_memory || inst.format == ShaderInstructionFormat::VaddrVdataOffsetGds;
+		indices.has_image_reads = indices.has_image_reads || ShaderInstructionReadsImageResource(inst.type);
 	}
 	return indices;
 }
 
 const ShaderInstructionIndices& ShaderCodeResourceMemo::InstructionIndices(const ShaderCode& code) const
 {
-	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		if (m_instruction_indices_ready)
-		{
-			return m_instruction_indices;
-		}
-	}
-	auto                        indices = ShaderIndexInstructions(code);
-	std::lock_guard<std::mutex> lock(m_mutex);
-	if (!m_instruction_indices_ready)
-	{
-		m_instruction_indices       = std::move(indices);
-		m_instruction_indices_ready = true;
-	}
+	std::call_once(m_instruction_indices_once, [&] { m_instruction_indices = ShaderIndexInstructions(code); });
 	return m_instruction_indices;
 }
 
 const ShaderEudDescriptorLoads& ShaderCodeResourceMemo::EudDescriptorLoads(const ShaderCode& code) const
 {
-	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		if (m_eud_descriptor_loads_ready)
-		{
-			return m_eud_descriptor_loads;
-		}
-	}
-	auto                        loads = ShaderFindEudDescriptorLoads(code);
-	std::lock_guard<std::mutex> lock(m_mutex);
-	if (!m_eud_descriptor_loads_ready)
-	{
-		m_eud_descriptor_loads       = std::move(loads);
-		m_eud_descriptor_loads_ready = true;
-	}
+	std::call_once(m_eud_descriptor_loads_once, [&] { m_eud_descriptor_loads = ShaderFindEudDescriptorLoads(code); });
 	return m_eud_descriptor_loads;
 }
 
 const std::vector<ShaderNestedTableLoad>& ShaderCodeResourceMemo::NestedTableLoads(const ShaderCode& code) const
 {
-	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		if (m_nested_table_loads_ready)
-		{
-			return m_nested_table_loads;
-		}
-	}
-	auto                        loads = ShaderFindNestedTableLoads(code);
-	std::lock_guard<std::mutex> lock(m_mutex);
-	if (!m_nested_table_loads_ready)
-	{
-		m_nested_table_loads       = std::move(loads);
-		m_nested_table_loads_ready = true;
-	}
+	std::call_once(m_nested_table_loads_once, [&] { m_nested_table_loads = ShaderFindNestedTableLoads(code); });
 	return m_nested_table_loads;
 }
 
@@ -1839,6 +2050,7 @@ void ShaderCollectDynamicScalarResources(const ShaderCode& code, ShaderBindResou
 	                                   loads.split_textures);
 
 	for (const auto pass: {ShaderDescriptorLoadPass::NonSampler, ShaderDescriptorLoadPass::Sampler})
+	{
 	for (const auto& candidate: loads.sloads)
 	{
 		const uint32_t index       = candidate.index;
@@ -1882,6 +2094,27 @@ void ShaderCollectDynamicScalarResources(const ShaderCode& code, ShaderBindResou
 			     static_cast<unsigned>(eud_size_dw));
 		}
 	}
+	if (pass == ShaderDescriptorLoadPass::NonSampler)
+	{
+		ShaderCollectSplitEudTextures(code, bind, info, extended_buffer, eud_size_dw, user_data_register_base, entry_values, memo);
+		// Non-descriptor-width EUD loads (x1, x2, x16) and dynamic-offset EUD loads
+		// that static metadata does not cover read the EUD table at run time.
+		for (uint32_t index = 0; index < instruction_count && index < entry_values.size(); ++index)
+		{
+			const auto& sload = code.GetInstructions().At(index);
+			if (ShaderScalarLoadDwords(sload.type) == 0 || ShaderDescriptorSLoadDwords(sload) != 0 ||
+			    !ShaderMatchesEudPointer(sload.src[0], bind->extended.start_register, user_data_register_base, entry_values[index]))
+			{
+				continue;
+			}
+			if (ShaderEudDescriptorLoadIsUnmapped(*bind, sload))
+			{
+				bind->extended.read_at_runtime = true;
+				break;
+			}
+		}
+	}
+	}
 }
 
 // ShaderDescriptorSLoadDwords, plus a 16-dword load of two 8-dword blocks.
@@ -1923,12 +2156,12 @@ static ShaderDynamicSLoadUse ShaderFindReachingSLoadUse(const ShaderCode& code, 
 // analysed as its own load of the same PC, over every CFG path.
 static bool ShaderPartitionDescriptorLoad(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index,
                                           const ShaderInstruction& sload, int first_dword, int dwords,
-                                          std::vector<ShaderDescriptorBlock>* blocks)
+                                          std::vector<ShaderDescriptorBlock>* blocks, bool* runtime_words)
 {
 	if (dwords == 16)
 	{
-		return ShaderPartitionDescriptorLoad(code, cfg, index, sload, first_dword, 8, blocks) &&
-		       ShaderPartitionDescriptorLoad(code, cfg, index, sload, first_dword + 8, 8, blocks);
+		return ShaderPartitionDescriptorLoad(code, cfg, index, sload, first_dword, 8, blocks, runtime_words) &&
+		       ShaderPartitionDescriptorLoad(code, cfg, index, sload, first_dword + 8, 8, blocks, runtime_words);
 	}
 	ShaderInstruction block = sload;
 	block.type              = dwords == 4 ? ShaderInstructionType::SLoadDwordx4 : ShaderInstructionType::SLoadDwordx8;
@@ -1943,8 +2176,13 @@ static bool ShaderPartitionDescriptorLoad(const ShaderCode& code, const ShaderCo
 		blocks->push_back({block, first_dword, use});
 		return true;
 	}
-	return dwords == 8 && ShaderPartitionDescriptorLoad(code, cfg, index, sload, first_dword, 4, blocks) &&
-	       ShaderPartitionDescriptorLoad(code, cfg, index, sload, first_dword + 4, 4, blocks);
+	if (use.valid && use.found && dwords == 4)
+	{
+		*runtime_words = true;
+		return true;
+	}
+	return dwords == 8 && ShaderPartitionDescriptorLoad(code, cfg, index, sload, first_dword, 4, blocks, runtime_words) &&
+	       ShaderPartitionDescriptorLoad(code, cfg, index, sload, first_dword + 4, 4, blocks, runtime_words);
 }
 
 static std::vector<ShaderDescriptorBlock> ShaderPartitionTableLoad(const ShaderCode& code, const ShaderControlFlowGraph& cfg,
@@ -1952,9 +2190,15 @@ static std::vector<ShaderDescriptorBlock> ShaderPartitionTableLoad(const ShaderC
 {
 	std::vector<ShaderDescriptorBlock> blocks;
 	const auto&                        sload = code.GetInstructions().At(index);
-	if (!cfg.Structurable() || !ShaderPartitionDescriptorLoad(code, cfg, index, sload, 0, ShaderTableSLoadDwords(sload), &blocks))
+	bool runtime_words = false;
+	if (!cfg.Structurable() ||
+	    !ShaderPartitionDescriptorLoad(code, cfg, index, sload, 0, ShaderTableSLoadDwords(sload), &blocks, &runtime_words))
 	{
 		blocks.clear();
+	}
+	for (auto& block: blocks)
+	{
+		block.guest_load = runtime_words;
 	}
 	return blocks;
 }
@@ -1963,8 +2207,8 @@ const std::vector<ShaderDescriptorBlock>& ShaderCodeResourceMemo::TableLoadBlock
 {
 	std::shared_ptr<const ShaderControlFlowGraph> cfg;
 	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		const auto                  found = m_table_load_blocks.find(index);
+		std::shared_lock<std::shared_mutex> lock(m_mutex);
+		const auto                          found = m_table_load_blocks.find(index);
 		if (found != m_table_load_blocks.end())
 		{
 			return found->second;
@@ -1975,13 +2219,66 @@ const std::vector<ShaderDescriptorBlock>& ShaderCodeResourceMemo::TableLoadBlock
 	{
 		cfg = std::make_shared<const ShaderControlFlowGraph>(ShaderBuildControlFlowGraph(code));
 	}
-	auto                        blocks = ShaderPartitionTableLoad(code, *cfg, index);
-	std::lock_guard<std::mutex> lock(m_mutex);
+	auto                                blocks = ShaderPartitionTableLoad(code, *cfg, index);
+	std::unique_lock<std::shared_mutex> lock(m_mutex);
 	if (m_cfg == nullptr)
 	{
 		m_cfg = cfg;
 	}
 	return m_table_load_blocks.emplace(index, std::move(blocks)).first->second;
+}
+
+const std::vector<ShaderPointerTableLoadEntry>& ShaderCodeResourceMemo::PointerTableLoads(const ShaderCode& code) const
+{
+	std::call_once(
+	    m_pointer_table_loads_once,
+	    [&]
+	    {
+		    std::shared_ptr<const ShaderControlFlowGraph> cfg;
+		    const auto&                                   instructions = code.GetInstructions();
+		    for (uint32_t index = 0; index < instructions.Size(); ++index)
+		    {
+			    const auto& sload       = instructions.At(index);
+			    const int   dword_count = ShaderTableSLoadDwords(sload);
+			    int         offset_dw   = 0;
+			    if (dword_count == 0 || !ShaderGetSmemConstantDwordOffset(sload, &offset_dw) || offset_dw < 0 ||
+			        static_cast<uint32_t>(dword_count) > kMaxSrtPointerTableDwords ||
+			        static_cast<uint32_t>(offset_dw) > kMaxSrtPointerTableDwords - static_cast<uint32_t>(dword_count))
+			    {
+				    continue;
+			    }
+			    if (cfg == nullptr)
+			    {
+				    {
+					    std::shared_lock<std::shared_mutex> lock(m_mutex);
+					    cfg = m_cfg;
+				    }
+				    if (cfg == nullptr)
+				    {
+					    cfg = std::make_shared<const ShaderControlFlowGraph>(ShaderBuildControlFlowGraph(code));
+					    std::unique_lock<std::shared_mutex> lock(m_mutex);
+					    if (m_cfg == nullptr) { m_cfg = cfg; }
+				    }
+			    }
+			    auto blocks = ShaderPartitionTableLoad(code, *cfg, index);
+			    if (blocks.empty())
+			    {
+				    continue;
+			    }
+			    ShaderPointerTableLoadEntry entry;
+			    entry.index     = index;
+			    entry.dwords    = dword_count;
+			    entry.offset_dw = offset_dw;
+			    for (const auto& block: blocks)
+			    {
+				    entry.has_non_sampler = entry.has_non_sampler || ShaderDescriptorLoadInPass(block.use, ShaderDescriptorLoadPass::NonSampler);
+				    entry.has_sampler     = entry.has_sampler || ShaderDescriptorLoadInPass(block.use, ShaderDescriptorLoadPass::Sampler);
+			    }
+			    entry.blocks = std::move(blocks);
+			    m_pointer_table_loads.push_back(std::move(entry));
+		    }
+	    });
+	return m_pointer_table_loads;
 }
 
 // The dwords of a nested table that its loads and copied T#s read, or with
@@ -2143,10 +2440,21 @@ static void ShaderBindNestedTableDescriptors(const ShaderCode& code, const std::
 // such a pointer at a constant offset comes from the table the pointer selects
 // at draw time, so it is materialized like an EUD descriptor load; every
 // descriptor of a multi-descriptor load must have consumers. Buffer
-// descriptors keep their existing paths.
+// descriptors keep their existing paths. images_only also leaves written
+// table V# and nested tables to the stage's own buffer paths (the vertex front).
+static bool ShaderEntryUserWord(const ShaderSgprEntrySources& sources, int reg, const HW::UserSgprInfo& user_sgpr, int user_sgpr_num,
+                                int user_data_register_base, uint32_t* value);
+
+// Word 0 is the first dword of an S_LOAD narrower than a V#: that load is mapped whole from the row. Any other word 0
+// (an inner dword of a wider load, or a copy) takes only the slot, in the V# register itself.
+static bool ShaderComposedWord0LoadMapsWhole(const ShaderInstruction& word0, int base)
+{
+	return ShaderInstructionIsScalarMemoryLoad(word0.type) && word0.dst.register_id == base && word0.dst.size < 4;
+}
+
 void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResources* bind, const HW::UserSgprInfo& user_sgpr,
-                                        ShaderParsedUsage* info, uint16_t srt_size_dw, int user_data_register_base,
-                                        const ShaderScalarFlow& scalar_flow, const ShaderCodeResourceMemo* memo)
+                                        int user_sgpr_num, ShaderParsedUsage* info, uint16_t srt_size_dw, int user_data_register_base,
+                                        const ShaderScalarFlow& scalar_flow, const ShaderCodeResourceMemo* memo, bool images_only)
 {
 	EXIT_IF(bind == nullptr || info == nullptr);
 	if (srt_size_dw < 2u)
@@ -2159,9 +2467,232 @@ void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResour
 	const auto&    nested            = memo != nullptr ? memo->NestedTableLoads(code) : direct_nested;
 	const auto     nested_tables =
 	    ShaderSnapshotNestedTables(code, nested, user_sgpr, srt_size_dw, user_data_register_base, scalar_flow, *bind, false);
+
+	const auto collect_split_srt_textures = [&]()
+	{
+		const auto  direct_splits  = memo == nullptr ? ShaderFindSplitPointerTextures(code) : std::vector<ShaderSplitPointerTexture> {};
+		const auto& split_textures = memo != nullptr ? memo->SplitPointerTextures(code) : direct_splits;
+		for (const auto& split: split_textures)
+		{
+			if (split.pieces.empty())
+			{
+				continue;
+			}
+			bool all_srt         = true;
+			bool already_covered = false;
+			for (const auto& piece: split.pieces)
+			{
+				if (piece.load_index >= entry_values.size() ||
+				    !ShaderLoadsThroughSrtPointer(code.GetInstructions().At(piece.load_index), entry_values[piece.load_index], srt_size_dw,
+				                                  user_data_register_base, *bind))
+				{
+					all_srt = false;
+					break;
+				}
+				if (ShaderDynamicSLoadOverlapsPiece(*bind, piece))
+				{
+					already_covered = true;
+					break;
+				}
+			}
+			if (!all_srt || already_covered)
+			{
+				continue;
+			}
+			const auto&           first_load   = code.GetInstructions().At(split.pieces.front().load_index);
+			const int             pointer      = first_load.src[0].register_id - user_data_register_base;
+			const uint64_t        address      = ((static_cast<uint64_t>(user_sgpr.value[pointer + 1]) & 0xffffu) << 32u) | user_sgpr.value[pointer];
+			const uint32_t        table_dwords = static_cast<uint32_t>(split.offset_dw) + 8u;
+			std::vector<uint32_t> table(table_dwords);
+			if (!ShaderSnapshotGuestDescriptorTable(address, table_dwords, table.data()))
+			{
+				EXIT("unreadable descriptor table behind an SRT pointer: pc=0x%08" PRIx32 " sgpr=%d address=0x%016" PRIx64 " dwords=%u\n",
+				     first_load.pc, pointer, address, table_dwords);
+			}
+			ShaderBindSplitPointerTexture(code, split, table.data(), true, bind, info);
+		}
+	};
+
+	// Written V#s the program composes from SRT table words: the fields are composed here from one snapshot,
+	// and the load of word 0 is mapped to the row.
+	const auto collect_composed_srt_buffers = [&]()
+	{
+		if (images_only)
+		{
+			return;
+		}
+		const auto  direct_composed  = memo == nullptr ? ShaderFindComposedPointerBuffers(code) : std::vector<ShaderComposedPointerBuffer> {};
+		const auto& composed_buffers = memo != nullptr ? memo->ComposedPointerBuffers(code) : direct_composed;
+		for (const auto& composed: composed_buffers)
+		{
+			const auto& word0       = code.GetInstructions().At(composed.word0_load);
+			const bool  through_srt = std::all_of(composed.loads.begin(), composed.loads.end(),
+			                                      [&](uint32_t load)
+			                                      {
+				                                      return load < entry_values.size() &&
+				                                             ShaderLoadsThroughSrtPointer(code.GetInstructions().At(load), entry_values[load],
+				                                                                          srt_size_dw, user_data_register_base, *bind);
+			                                      });
+			const int base   = composed.base_register;
+			bool      mapped = false;
+			for (const auto& record: bind->dynamic_sloads.records)
+			{
+				mapped = mapped || (record.instruction_pc == word0.pc && base >= record.destination_register &&
+				                    base < record.destination_register + record.dword_count);
+			}
+			// A copied word is the user-data word its source SGPR holds at the copy.
+			std::array<uint32_t, 4> copied {};
+			bool                    copies_user_data = true;
+			for (int word = 0; word < 4 && copies_user_data; ++word)
+			{
+				const uint32_t copy = composed.entry_copy[word];
+				copies_user_data    = copy == UINT32_MAX ||
+				                   (copy < scalar_flow.entry_sources.size() &&
+				                    ShaderEntryUserWord(scalar_flow.entry_sources[copy], code.GetInstructions().At(copy).src[0].register_id,
+				                                        user_sgpr, user_sgpr_num, user_data_register_base,
+				                                        &copied[static_cast<size_t>(word)]));
+			}
+			if (!through_srt || mapped || !copies_user_data)
+			{
+				continue;
+			}
+			const int      pointer      = composed.pointer_register - user_data_register_base;
+			const uint64_t address      = ((static_cast<uint64_t>(user_sgpr.value[pointer + 1]) & 0xffffu) << 32u) | user_sgpr.value[pointer];
+			const uint32_t table_dwords = static_cast<uint32_t>(std::max(*std::max_element(composed.table_dw.begin(), composed.table_dw.end()),
+			                                                             *std::max_element(composed.addend_dw.begin(), composed.addend_dw.end()))) +
+			                              1u;
+			std::vector<uint32_t> table(table_dwords);
+			if (!ShaderSnapshotGuestDescriptorTable(address, table_dwords, table.data()))
+			{
+				EXIT("unreadable descriptor table behind an SRT pointer: pc=0x%08" PRIx32 " sgpr=%d address=0x%016" PRIx64 " dwords=%u\n",
+				     word0.pc, pointer, address, table_dwords);
+			}
+			ShaderBufferResource resource {};
+			for (int word = 0; word < 4; ++word)
+			{
+				const int  dw     = composed.table_dw[word];
+				const bool copies = composed.entry_copy[word] != UINT32_MAX;
+				if (!copies && dw < 0)
+				{
+					resource.fields[word] = composed.constant[word];
+					continue;
+				}
+				const int      addend = composed.addend_dw[word];
+				const uint32_t source = copies ? copied[static_cast<size_t>(word)] : table[dw] + (addend >= 0 ? table[addend] : 0u);
+				resource.fields[word] = (source & composed.and_mask[word]) | composed.or_mask[word];
+			}
+			bool      added = false;
+			const int row   = ShaderAddDynamicStorageRow(bind, info, resource, ShaderStorageUsage::ReadWrite, composed.table_dw[0], base, &added);
+			// Otherwise word 0's write keeps its value and the V# register then takes the slot.
+			const bool        maps_whole = ShaderComposedWord0LoadMapsWhole(word0, base);
+			ShaderInstruction slot_write = word0;
+			slot_write.dst.register_id   = base;
+			slot_write.dst.size          = maps_whole ? word0.dst.size : 1;
+			const uint32_t first_record  = bind->dynamic_sloads.records.Size();
+			const bool     mapped_row    = row >= 0 && ShaderAddDynamicSLoadMapping(&bind->dynamic_sloads, ShaderDynamicSLoadResourceKind::StorageBuffer,
+			                                                                     row, slot_write, composed.table_dw[0], slot_write.dst.size, 0,
+			                                                                     composed.last_consumer_pc, false, instruction_count);
+			for (uint32_t mapping = first_record; mapping < bind->dynamic_sloads.records.Size() && !maps_whole; ++mapping)
+			{
+				bind->dynamic_sloads.records[mapping].guest_load = true;
+			}
+			if (!mapped_row)
+			{
+				EXIT("unable to materialize a composed SRT buffer descriptor: pc=0x%08" PRIx32 " dst=%d offset_dw=%d buffers=%d\n", word0.pc,
+				     word0.dst.register_id, composed.table_dw[0], bind->storage_buffers.buffers_num);
+			}
+		}
+	};
+
+	if (memo != nullptr)
+	{
+		const auto& entries = memo->PointerTableLoads(code);
+		// Snapshot each active SRT pointer-table load once for both passes instead
+		// of scanning the full instruction stream and re-snapshotting per pass.
+		struct ActiveEntry
+		{
+			const ShaderPointerTableLoadEntry* entry = nullptr;
+			std::vector<uint32_t>              table;
+		};
+		std::vector<ActiveEntry> active;
+		if (!entries.empty())
+		{
+			active.reserve(entries.size());
+			for (const auto& entry: entries)
+			{
+				if (entry.index >= entry_values.size())
+				{
+					continue;
+				}
+				const auto& sload = code.GetInstructions().At(entry.index);
+				if (!ShaderLoadsThroughSrtPointer(sload, entry_values[entry.index], srt_size_dw, user_data_register_base, *bind))
+				{
+					continue;
+				}
+				const int      pointer = sload.src[0].register_id - user_data_register_base;
+				const uint64_t address = ((static_cast<uint64_t>(user_sgpr.value[pointer + 1]) & 0xffffu) << 32u) | user_sgpr.value[pointer];
+				const uint32_t table_dwords = static_cast<uint32_t>(entry.offset_dw) + static_cast<uint32_t>(entry.dwords);
+				ActiveEntry item {&entry, std::vector<uint32_t>(table_dwords)};
+				if (!ShaderSnapshotGuestDescriptorTable(address, table_dwords, item.table.data()))
+				{
+					EXIT("unreadable descriptor table behind an SRT pointer: pc=0x%08" PRIx32 " sgpr=%d address=0x%016" PRIx64
+					     " dwords=%d\n",
+					     sload.pc, pointer, address, entry.offset_dw + entry.dwords);
+				}
+				active.push_back(std::move(item));
+			}
+		}
+		for (const auto pass: {ShaderDescriptorLoadPass::NonSampler, ShaderDescriptorLoadPass::Sampler})
+		{
+			if (!images_only)
+			{
+				ShaderBindNestedTableDescriptors(code, nested, nested_tables, user_sgpr, pass, bind, info, memo);
+			}
+			for (const auto& item: active)
+			{
+				const auto& entry = *item.entry;
+				if (!(pass == ShaderDescriptorLoadPass::NonSampler ? entry.has_non_sampler : entry.has_sampler))
+				{
+					continue;
+				}
+				const auto& sload = code.GetInstructions().At(entry.index);
+				for (const auto& block: entry.blocks)
+				{
+					if (!ShaderDescriptorLoadInPass(block.use, pass) ||
+					    (images_only && block.use.kind == ShaderDynamicSLoadResourceKind::StorageBuffer))
+					{
+						continue;
+					}
+					const uint32_t first_record = bind->dynamic_sloads.records.Size();
+					if (!ShaderAddDynamicScalarResource(code, bind, info, block.load, entry.offset_dw + block.first_dword, block.use,
+					                                    user_sgpr, item.table.data(), instruction_count, memo))
+					{
+						EXIT("unable to materialize SRT pointer descriptor: pc=0x%08" PRIx32 " offset_dw=%d dwords=%d kind=%u textures=%d "
+						     "samplers=%d\n",
+						     sload.pc, entry.offset_dw + block.first_dword, block.load.dst.size, static_cast<unsigned>(block.use.kind),
+						     bind->textures2D.textures_num, bind->samplers.samplers_num);
+					}
+					for (uint32_t mapping = first_record; block.guest_load && mapping < bind->dynamic_sloads.records.Size(); ++mapping)
+					{
+						bind->dynamic_sloads.records[mapping].guest_load = true;
+					}
+				}
+			}
+			if (pass == ShaderDescriptorLoadPass::NonSampler)
+			{
+				collect_split_srt_textures();
+				collect_composed_srt_buffers();
+			}
+		}
+		return;
+	}
+
 	for (const auto pass: {ShaderDescriptorLoadPass::NonSampler, ShaderDescriptorLoadPass::Sampler})
 	{
-	ShaderBindNestedTableDescriptors(code, nested, nested_tables, user_sgpr, pass, bind, info, memo);
+	if (!images_only)
+	{
+		ShaderBindNestedTableDescriptors(code, nested, nested_tables, user_sgpr, pass, bind, info, memo);
+	}
 	for (uint32_t index = 0; index < instruction_count && index < entry_values.size(); ++index)
 	{
 		const auto& sload       = code.GetInstructions().At(index);
@@ -2174,9 +2705,7 @@ void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResour
 		{
 			continue;
 		}
-		const auto direct_blocks =
-		    memo == nullptr ? ShaderPartitionTableLoad(code, ShaderBuildControlFlowGraph(code), index) : std::vector<ShaderDescriptorBlock> {};
-		const auto& blocks = memo != nullptr ? memo->TableLoadBlocks(code, index) : direct_blocks;
+		const auto blocks = ShaderPartitionTableLoad(code, ShaderBuildControlFlowGraph(code), index);
 		if (blocks.empty())
 		{
 			continue;
@@ -2194,10 +2723,12 @@ void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResour
 		}
 		for (const auto& block: blocks)
 		{
-			if (!ShaderDescriptorLoadInPass(block.use, pass))
+			if (!ShaderDescriptorLoadInPass(block.use, pass) ||
+			    (images_only && block.use.kind == ShaderDynamicSLoadResourceKind::StorageBuffer))
 			{
 				continue;
 			}
+			const uint32_t first_record = bind->dynamic_sloads.records.Size();
 			if (!ShaderAddDynamicScalarResource(code, bind, info, block.load, offset_dw + block.first_dword, block.use, user_sgpr,
 				                                table.data(), instruction_count, memo))
 			{
@@ -2206,7 +2737,16 @@ void ShaderCollectPointerTableResources(const ShaderCode& code, ShaderBindResour
 				     sload.pc, offset_dw + block.first_dword, block.load.dst.size, static_cast<unsigned>(block.use.kind),
 				     bind->textures2D.textures_num, bind->samplers.samplers_num);
 			}
+			for (uint32_t mapping = first_record; block.guest_load && mapping < bind->dynamic_sloads.records.Size(); ++mapping)
+			{
+				bind->dynamic_sloads.records[mapping].guest_load = true;
+			}
 		}
+	}
+	if (pass == ShaderDescriptorLoadPass::NonSampler)
+	{
+		collect_split_srt_textures();
+		collect_composed_srt_buffers();
 	}
 	}
 }
@@ -2238,6 +2778,23 @@ static bool ShaderConstantSgprWrite(const ShaderInstruction& inst, uint32_t* val
 		*value = ((uint32_t {1} << (inst.src[0].constant.u & 31u)) - 1u) << (inst.src[1].constant.u & 31u);
 		return true;
 	}
+	if (inst.type == ShaderInstructionType::SLshlB32 && inst.src_num == 2 && constant(inst.src[0]) && constant(inst.src[1]))
+	{
+		// RDNA2 ISA: D.u = S0.u << S1.u[4:0].
+		*value = inst.src[0].constant.u << (inst.src[1].constant.u & 31u);
+		return true;
+	}
+	if (inst.type == ShaderInstructionType::SBrevB32 && inst.src_num == 1 && constant(inst.src[0]))
+	{
+		// RDNA2 ISA: D.u[31:0] = S0.u[0:31].
+		uint32_t source = inst.src[0].constant.u;
+		*value          = 0;
+		for (int bit = 0; bit < 32; ++bit, source >>= 1u)
+		{
+			*value = (*value << 1u) | (source & 1u);
+		}
+		return true;
+	}
 	return false;
 }
 
@@ -2267,9 +2824,13 @@ struct ShaderConstantSgprState
 {
 	std::array<uint32_t, kShaderScalarLivenessSgprs> values {};
 	std::bitset<kShaderScalarLivenessSgprs>          known;
+	std::vector<uint32_t>                            spill_values;
+	std::vector<uint8_t>                             spill_known;
 	bool                                             reachable = false;
 	bool                                             queued    = false;
 };
+
+using ShaderConstantWorklist = std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>>;
 
 static void ShaderForgetSgprs(const ShaderOperand& operand, ShaderConstantSgprState* state)
 {
@@ -2284,29 +2845,272 @@ static void ShaderForgetSgprs(const ShaderOperand& operand, ShaderConstantSgprSt
 }
 
 static void ShaderMergeConstantSgprs(uint32_t index, const ShaderConstantSgprState& outgoing, std::vector<ShaderConstantSgprState>* states,
-                                     std::vector<uint32_t>* work)
+                                     ShaderConstantWorklist* work)
 {
 	auto& state = (*states)[index];
-	auto  known = outgoing.known;
-	if (state.reachable)
+	if (!state.reachable)
 	{
-		known &= state.known;
-		for (int reg = 0; reg < kShaderScalarLivenessSgprs; ++reg)
+		state.values       = outgoing.values;
+		state.known        = outgoing.known;
+		state.spill_values = outgoing.spill_values;
+		state.spill_known  = outgoing.spill_known;
+		state.reachable    = true;
+		if (!state.queued)
 		{
-			if (known.test(static_cast<size_t>(reg)) && state.values[static_cast<size_t>(reg)] != outgoing.values[static_cast<size_t>(reg)])
-			{
-				known.reset(static_cast<size_t>(reg));
-			}
+			state.queued = true;
+			work->push(index);
+		}
+		return;
+	}
+	auto known = state.known & outgoing.known;
+	for (int reg = 0; reg < kShaderScalarLivenessSgprs; ++reg)
+	{
+		if (known.test(static_cast<size_t>(reg)) && state.values[static_cast<size_t>(reg)] != outgoing.values[static_cast<size_t>(reg)])
+		{
+			known.reset(static_cast<size_t>(reg));
 		}
 	}
-	const bool changed = !state.reachable || known != state.known;
-	state.values    = outgoing.values;
-	state.known     = known;
-	state.reachable = true;
+	bool changed = known != state.known;
+	state.known  = known;
+	for (size_t slot = 0; slot < state.spill_known.size(); ++slot)
+	{
+		const uint8_t merged =
+		    (state.spill_known[slot] != 0u && outgoing.spill_known[slot] != 0u && state.spill_values[slot] == outgoing.spill_values[slot]) ? 1u
+		                                                                                                                                   : 0u;
+		if (merged != state.spill_known[slot])
+		{
+			state.spill_known[slot] = merged;
+			changed                 = true;
+		}
+	}
 	if (changed && !state.queued)
 	{
 		state.queued = true;
-		work->push_back(index);
+		work->push(index);
+	}
+}
+
+static uint32_t ShaderUniqueReachingWrite(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index,
+                                          const ShaderOperand& range);
+
+// S# word 3 bits the sampler decode reads (ShaderSamplerResource): border color pointer [11:0], bit 28 and
+// border color type [31:30]. The RDNA2 S# definition gives bits [27:12] no field.
+constexpr uint32_t kShaderSamplerWord3DecodedBits = 0xD0000FFFu;
+
+// An S# word 3 that S_LSHL_B32 shifts from the low dword of an S_QUADMASK_B64 result by a constant: zero
+// wherever the sampler decode reads it when no bit the quad mask can set (D[15:0], RDNA2 ISA) lands there.
+static bool ShaderMaskedSamplerWord3(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index, int reg, uint32_t* value)
+{
+	const auto&   instructions = code.GetInstructions();
+	ShaderOperand word;
+	word.type                  = ShaderOperandType::Sgpr;
+	word.register_id           = reg;
+	word.size                  = 1;
+	const uint32_t shift_index = ShaderUniqueReachingWrite(code, cfg, index, word);
+	if (shift_index == UINT32_MAX)
+	{
+		return false;
+	}
+	const auto& shift = instructions.At(shift_index);
+	if (shift.type != ShaderInstructionType::SLshlB32 || shift.src_num != 2 || !ShaderOperandIsPlainConstant(shift.src[1]) ||
+	    shift.src[0].size != 1 || (shift.src[0].type != ShaderOperandType::Sgpr && shift.src[0].type != ShaderOperandType::VccLo))
+	{
+		return false;
+	}
+	const uint32_t mask_index = ShaderUniqueReachingWrite(code, cfg, shift_index, shift.src[0]);
+	if (mask_index == UINT32_MAX)
+	{
+		return false;
+	}
+	const auto& mask = instructions.At(mask_index);
+	if ((mask.type != ShaderInstructionType::SQuadmaskB64 && mask.type != ShaderInstructionType::SQuadmaskB32) ||
+	    mask.dst.type != shift.src[0].type || mask.dst.register_id != shift.src[0].register_id)
+	{
+		return false;
+	}
+	const uint32_t mask_bits = mask.type == ShaderInstructionType::SQuadmaskB32 ? 0xFFu : 0xFFFFu;
+	const uint32_t reachable = mask_bits << (shift.src[1].constant.u & 31u);
+	if ((reachable & kShaderSamplerWord3DecodedBits) != 0u)
+	{
+		return false;
+	}
+	*value = 0;
+	return true;
+}
+
+struct ShaderConstantSpillTable
+{
+	std::unordered_map<uint32_t, uint32_t>            slot_by_key;
+	std::unordered_map<int, std::vector<uint32_t>>    slots_by_vgpr;
+
+	static uint32_t Key(int vgpr, int lane)
+	{
+		return (static_cast<uint32_t>(vgpr) << 6u) | static_cast<uint32_t>(lane & 63);
+	}
+
+	uint32_t FindSlot(int vgpr, int lane) const
+	{
+		const auto it = slot_by_key.find(Key(vgpr, lane));
+		return it == slot_by_key.end() ? UINT32_MAX : it->second;
+	}
+
+	uint32_t Size() const { return static_cast<uint32_t>(slot_by_key.size()); }
+};
+
+static ShaderConstantSpillTable ShaderBuildConstantSpillTable(const ShaderCode& code)
+{
+	ShaderConstantSpillTable       table;
+	std::unordered_set<uint32_t>   written;
+	const auto&                    instructions = code.GetInstructions();
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto& inst = instructions.At(index);
+		int         lane = 0;
+		if (inst.type == ShaderInstructionType::VWritelaneB32 && inst.dst.type == ShaderOperandType::Vgpr && inst.dst.register_id >= 0 &&
+		    inst.src_num >= 2 && ShaderStaticLane(inst.src[1], &lane))
+		{
+			written.insert(ShaderConstantSpillTable::Key(inst.dst.register_id, lane));
+		}
+	}
+	if (written.empty())
+	{
+		return table;
+	}
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto& inst = instructions.At(index);
+		int         lane = 0;
+		if (inst.type != ShaderInstructionType::VReadlaneB32 || inst.dst.type != ShaderOperandType::Sgpr || inst.dst.size != 1 ||
+		    inst.src_num < 2 || inst.src[0].type != ShaderOperandType::Vgpr || inst.src[0].register_id < 0 ||
+		    !ShaderStaticLane(inst.src[1], &lane))
+		{
+			continue;
+		}
+		const uint32_t key = ShaderConstantSpillTable::Key(inst.src[0].register_id, lane);
+		if (written.count(key) == 0u || table.slot_by_key.count(key) != 0u)
+		{
+			continue;
+		}
+		const uint32_t slot = table.Size();
+		table.slot_by_key.emplace(key, slot);
+		table.slots_by_vgpr[inst.src[0].register_id].push_back(slot);
+	}
+	return table;
+}
+
+static void ShaderForgetSpillVgprRange(const ShaderOperand& operand, const ShaderConstantSpillTable& spills, ShaderConstantSgprState* state)
+{
+	if (operand.type != ShaderOperandType::Vgpr || spills.slots_by_vgpr.empty())
+	{
+		return;
+	}
+	const int count = std::max(operand.size, 1);
+	for (int reg = operand.register_id; reg < operand.register_id + count; ++reg)
+	{
+		const auto it = spills.slots_by_vgpr.find(reg);
+		if (it == spills.slots_by_vgpr.end())
+		{
+			continue;
+		}
+		for (const uint32_t slot: it->second)
+		{
+			state->spill_known[slot] = 0u;
+		}
+	}
+}
+
+static void ShaderTransferConstantSgprs(const ShaderInstruction& inst, const ShaderConstantSgprState& incoming,
+                                        const ShaderConstantSpillTable& spills, ShaderConstantSgprState* outgoing)
+{
+	ShaderForgetSgprs(inst.dst, outgoing);
+	ShaderForgetSgprs(inst.dst2, outgoing);
+
+	uint32_t value = 0;
+	if (ShaderConstantSgprWrite(inst, &value) && inst.dst.register_id >= 0 && inst.dst.register_id < kShaderScalarLivenessSgprs)
+	{
+		outgoing->values[static_cast<size_t>(inst.dst.register_id)] = value;
+		outgoing->known.set(static_cast<size_t>(inst.dst.register_id));
+	}
+	uint64_t pair_value = 0;
+	if (ShaderConstantSgprPairWrite(inst, &pair_value) && inst.dst.register_id >= 0 &&
+	    inst.dst.register_id + 2 <= kShaderScalarLivenessSgprs)
+	{
+		const auto reg            = static_cast<size_t>(inst.dst.register_id);
+		outgoing->values[reg]     = static_cast<uint32_t>(pair_value);
+		outgoing->values[reg + 1] = static_cast<uint32_t>(pair_value >> 32u);
+		outgoing->known.set(reg);
+		outgoing->known.set(reg + 1);
+	}
+	// Propagate SGPR-to-SGPR copies of known constants.
+	if (inst.type == ShaderInstructionType::SMovB32 && inst.dst.type == ShaderOperandType::Sgpr && inst.dst.size == 1 &&
+	    inst.src_num == 1 && inst.src[0].type == ShaderOperandType::Sgpr && inst.src[0].size == 1 && inst.dst.register_id >= 0 &&
+	    inst.dst.register_id < kShaderScalarLivenessSgprs && inst.src[0].register_id >= 0 &&
+	    inst.src[0].register_id < kShaderScalarLivenessSgprs && incoming.known.test(static_cast<size_t>(inst.src[0].register_id)))
+	{
+		outgoing->values[static_cast<size_t>(inst.dst.register_id)] = incoming.values[static_cast<size_t>(inst.src[0].register_id)];
+		outgoing->known.set(static_cast<size_t>(inst.dst.register_id));
+	}
+	if (inst.type == ShaderInstructionType::SMovB64 && inst.dst.type == ShaderOperandType::Sgpr && inst.dst.size == 2 &&
+	    inst.src_num == 1 && inst.src[0].type == ShaderOperandType::Sgpr && inst.src[0].size == 2 && inst.dst.register_id >= 0 &&
+	    inst.dst.register_id + 2 <= kShaderScalarLivenessSgprs && inst.src[0].register_id >= 0 &&
+	    inst.src[0].register_id + 2 <= kShaderScalarLivenessSgprs)
+	{
+		for (int word = 0; word < 2; ++word)
+		{
+			const auto src_reg = static_cast<size_t>(inst.src[0].register_id + word);
+			if (incoming.known.test(src_reg))
+			{
+				const auto dst_reg       = static_cast<size_t>(inst.dst.register_id + word);
+				outgoing->values[dst_reg] = incoming.values[src_reg];
+				outgoing->known.set(dst_reg);
+			}
+		}
+	}
+	if (spills.Size() == 0u)
+	{
+		return;
+	}
+	// Track SGPR constants spilled to static VGPR lanes (V_WRITELANE_B32 / V_READLANE_B32, which ignore EXEC).
+	int lane = 0;
+	if (inst.type == ShaderInstructionType::VWritelaneB32 && inst.dst.type == ShaderOperandType::Vgpr && inst.src_num >= 2)
+	{
+		if (!ShaderStaticLane(inst.src[1], &lane))
+		{
+			ShaderForgetSpillVgprRange(inst.dst, spills, outgoing);
+			return;
+		}
+		const uint32_t slot = spills.FindSlot(inst.dst.register_id, lane);
+		if (slot == UINT32_MAX)
+		{
+			return;
+		}
+		if (inst.src[0].type == ShaderOperandType::Sgpr && inst.src[0].size == 1 && inst.src[0].register_id >= 0 &&
+		    inst.src[0].register_id < kShaderScalarLivenessSgprs && incoming.known.test(static_cast<size_t>(inst.src[0].register_id)))
+		{
+			outgoing->spill_values[slot] = incoming.values[static_cast<size_t>(inst.src[0].register_id)];
+			outgoing->spill_known[slot]  = 1u;
+		} else if (ShaderOperandIsPlainConstant(inst.src[0]))
+		{
+			outgoing->spill_values[slot] = inst.src[0].constant.u;
+			outgoing->spill_known[slot]  = 1u;
+		} else
+		{
+			outgoing->spill_known[slot] = 0u;
+		}
+		return;
+	}
+	ShaderForgetSpillVgprRange(inst.dst, spills, outgoing);
+	ShaderForgetSpillVgprRange(inst.dst2, spills, outgoing);
+	if (inst.type == ShaderInstructionType::VReadlaneB32 && inst.dst.type == ShaderOperandType::Sgpr && inst.dst.size == 1 &&
+	    inst.dst.register_id >= 0 && inst.dst.register_id < kShaderScalarLivenessSgprs && inst.src_num >= 2 &&
+	    inst.src[0].type == ShaderOperandType::Vgpr && ShaderStaticLane(inst.src[1], &lane))
+	{
+		const uint32_t slot = spills.FindSlot(inst.src[0].register_id, lane);
+		if (slot != UINT32_MAX && incoming.spill_known[slot] != 0u)
+		{
+			outgoing->values[static_cast<size_t>(inst.dst.register_id)] = incoming.spill_values[slot];
+			outgoing->known.set(static_cast<size_t>(inst.dst.register_id));
+		}
 	}
 }
 
@@ -2326,13 +3130,17 @@ std::vector<ShaderConstantSamplerRead> ShaderFindConstantSamplerReads(const Shad
 	{
 		by_pc.emplace(instructions.At(index).pc, index);
 	}
+	const auto                           spills = ShaderBuildConstantSpillTable(code);
 	std::vector<ShaderConstantSgprState> states(instructions.Size());
-	std::vector<uint32_t>                work;
-	ShaderMergeConstantSgprs(0, ShaderConstantSgprState {}, &states, &work);
+	ShaderConstantWorklist               work;
+	ShaderConstantSgprState              entry;
+	entry.spill_values.assign(spills.Size(), 0u);
+	entry.spill_known.assign(spills.Size(), 0u);
+	ShaderMergeConstantSgprs(0, entry, &states, &work);
 	while (!work.empty())
 	{
-		const uint32_t index = work.back();
-		work.pop_back();
+		const uint32_t index = work.top();
+		work.pop();
 		states[index].queued = false;
 		const auto& inst     = instructions.At(index);
 		// Calls and computed jumps leave the static flow: no word is proven.
@@ -2341,23 +3149,7 @@ std::vector<ShaderConstantSamplerRead> ShaderFindConstantSamplerReads(const Shad
 			return {};
 		}
 		auto outgoing = states[index];
-		ShaderForgetSgprs(inst.dst, &outgoing);
-		ShaderForgetSgprs(inst.dst2, &outgoing);
-		uint32_t value = 0;
-		if (ShaderConstantSgprWrite(inst, &value))
-		{
-			outgoing.values[static_cast<size_t>(inst.dst.register_id)] = value;
-			outgoing.known.set(static_cast<size_t>(inst.dst.register_id));
-		}
-		uint64_t pair_value = 0;
-		if (ShaderConstantSgprPairWrite(inst, &pair_value))
-		{
-			const auto reg = static_cast<size_t>(inst.dst.register_id);
-			outgoing.values[reg]     = static_cast<uint32_t>(pair_value);
-			outgoing.values[reg + 1] = static_cast<uint32_t>(pair_value >> 32u);
-			outgoing.known.set(reg);
-			outgoing.known.set(reg + 1);
-		}
+		ShaderTransferConstantSgprs(inst, states[index], spills, &outgoing);
 		if (ShaderInstructionHasStaticBranchTarget(inst.type))
 		{
 			const auto target = by_pc.find(ShaderLabel(inst).GetDst());
@@ -2376,6 +3168,7 @@ std::vector<ShaderConstantSamplerRead> ShaderFindConstantSamplerReads(const Shad
 			ShaderMergeConstantSgprs(index + 1u, outgoing, &states, &work);
 		}
 	}
+	std::optional<ShaderControlFlowGraph> cfg;
 	for (const uint32_t index: indices.image_samplers)
 	{
 		const auto& inst  = instructions.At(index);
@@ -2392,6 +3185,14 @@ std::vector<ShaderConstantSamplerRead> ShaderFindConstantSamplerReads(const Shad
 		{
 			known                     = state.known.test(static_cast<size_t>(first + field));
 			read.resource.fields[field] = state.values[static_cast<size_t>(first + field)];
+			if (!known && field == 3)
+			{
+				if (!cfg.has_value())
+				{
+					cfg.emplace(ShaderBuildControlFlowGraph(code));
+				}
+				known = ShaderMaskedSamplerWord3(code, *cfg, index, first + 3, &read.resource.fields[3]);
+			}
 		}
 		if (known)
 		{
@@ -2403,21 +3204,43 @@ std::vector<ShaderConstantSamplerRead> ShaderFindConstantSamplerReads(const Shad
 
 const std::vector<ShaderConstantSamplerRead>& ShaderCodeResourceMemo::ConstantSamplerReads(const ShaderCode& code) const
 {
+	std::call_once(m_constant_sampler_reads_once, [&] { m_constant_sampler_reads = ShaderFindConstantSamplerReads(code); });
+	return m_constant_sampler_reads;
+}
+
+// Binds an S# whose words are fixed for the draw to the image read inst, reusing
+// an equal sampler: the words are not in user data, so they bind like a loaded
+// S#, from the recorded fields.
+static void ShaderBindFixedSampler(ShaderBindResources* bind, ShaderParsedUsage* info, const ShaderInstruction& inst,
+                                   const ShaderSamplerResource& resource, int user_data_register_base)
+{
+	const auto operation     = ShaderInstructionSamplerOperation(inst.type);
+	int        sampler_index = -1;
+	for (int index = 0; index < bind->samplers.samplers_num; ++index)
 	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		if (m_constant_sampler_reads_ready)
+		if (bind->samplers.dynamic_sload[index] && ShaderSamplerResourcesEqual(bind->samplers.samplers[index], resource) &&
+		    bind->samplers.operations[index] == operation)
 		{
-			return m_constant_sampler_reads;
+			sampler_index = index;
+			break;
 		}
 	}
-	auto                        reads = ShaderFindConstantSamplerReads(code);
-	std::lock_guard<std::mutex> lock(m_mutex);
-	if (!m_constant_sampler_reads_ready)
+	if (sampler_index < 0)
 	{
-		m_constant_sampler_reads       = std::move(reads);
-		m_constant_sampler_reads_ready = true;
+		if (bind->samplers.samplers_num >= ShaderSamplerResources::RES_MAX)
+		{
+			EXIT("shader sampler resource capacity exceeded by a fixed sampler: pc=0x%08" PRIx32 "\n", inst.pc);
+		}
+		sampler_index                                = bind->samplers.samplers_num++;
+		bind->samplers.samplers[sampler_index]       = resource;
+		bind->samplers.operations[sampler_index]     = operation;
+		bind->samplers.slots[sampler_index]          = -1;
+		bind->samplers.start_register[sampler_index] = inst.src[2].register_id - user_data_register_base;
+		bind->samplers.extended[sampler_index]       = false;
+		bind->samplers.dynamic_sload[sampler_index]  = true;
+		info->samplers++;
 	}
-	return m_constant_sampler_reads;
+	bind->constant_samplers.Add(ShaderConstantSampler {inst.pc, sampler_index});
 }
 
 void ShaderCollectConstantSamplers(const ShaderCode& code, ShaderBindResources* bind, ShaderParsedUsage* info,
@@ -2435,49 +3258,32 @@ void ShaderCollectConstantSamplers(const ShaderCode& code, ShaderBindResources* 
 		{
 			continue;
 		}
-		const auto operation     = ShaderInstructionSamplerOperation(inst.type);
-		int        sampler_index = -1;
-		for (int index = 0; index < bind->samplers.samplers_num; ++index)
-		{
-			if (bind->samplers.dynamic_sload[index] && ShaderSamplerResourcesEqual(bind->samplers.samplers[index], resource) &&
-			    bind->samplers.operations[index] == operation)
-			{
-				sampler_index = index;
-				break;
-			}
-		}
-		if (sampler_index < 0)
-		{
-			if (bind->samplers.samplers_num >= ShaderSamplerResources::RES_MAX)
-			{
-				EXIT("shader sampler resource capacity exceeded by a constant sampler: pc=0x%08" PRIx32 "\n", inst.pc);
-			}
-			// The words live in the program, not in user data: bind them like a
-			// loaded S#, from the recorded fields.
-			sampler_index                                = bind->samplers.samplers_num++;
-			bind->samplers.samplers[sampler_index]       = resource;
-			bind->samplers.operations[sampler_index]     = operation;
-			bind->samplers.slots[sampler_index]          = -1;
-			bind->samplers.start_register[sampler_index] = inst.src[2].register_id - user_data_register_base;
-			bind->samplers.extended[sampler_index]       = false;
-			bind->samplers.dynamic_sload[sampler_index]  = true;
-			info->samplers++;
-		}
-		bind->constant_samplers.Add(ShaderConstantSampler {inst.pc, sampler_index});
+		ShaderBindFixedSampler(bind, info, inst, resource, user_data_register_base);
 	}
 }
 
 // Writes of the base a scalar load reads through or of a destination range:
 // SGPRs, or the VCC pair.
-static bool ShaderInstructionWritesLoadBase(const ShaderInstruction& inst, const ShaderOperand& base)
+static bool ShaderInstructionWritesLoadBase(const ShaderInstruction& inst, const ShaderOperand& base, bool wave32_masks)
 {
+	if (wave32_masks)
+	{
+		return ShaderInstructionWritesLoadBase(ShaderWave32LaneMasks(inst), base, false);
+	}
 	if (base.type == ShaderOperandType::Sgpr)
 	{
 		return ShaderInstructionWritesSgprRange(inst, base.register_id, base.size);
 	}
-	const auto is_vcc = [](const ShaderOperand& operand)
-	{ return operand.type == ShaderOperandType::VccLo || operand.type == ShaderOperandType::VccHi; };
-	return is_vcc(inst.dst) || is_vcc(inst.dst2);
+	// The VCC halves are separate registers; a VccLo operand of two dwords is both.
+	const auto halves = [](const ShaderOperand& operand) -> uint32_t
+	{
+		if (operand.type == ShaderOperandType::VccLo)
+		{
+			return operand.size >= 2 ? 3u : 1u;
+		}
+		return operand.type == ShaderOperandType::VccHi ? 2u : 0u;
+	};
+	return (halves(base) & (halves(inst.dst) | halves(inst.dst2))) != 0u;
 }
 
 constexpr uint8_t kShaderReachLoad  = 1u;
@@ -2489,7 +3295,7 @@ static uint8_t ShaderReachTransfer(const ShaderCode& code, uint32_t index, uint3
 	{
 		return kShaderReachLoad;
 	}
-	return ShaderInstructionWritesLoadBase(code.GetInstructions().At(index), range) ? kShaderReachOther : holds;
+	return ShaderInstructionWritesLoadBase(code.GetInstructions().At(index), range, code.UsesWave32Masks()) ? kShaderReachOther : holds;
 }
 
 static uint32_t ShaderCfgBlockFirstIndex(const ShaderControlFlowGraph& cfg, uint32_t block)
@@ -2504,17 +3310,28 @@ static std::vector<uint8_t> ShaderReachingWriteEntries(const ShaderCode& code, c
 {
 	const auto&           blocks = cfg.blocks;
 	std::vector<uint8_t>  entry(blocks.size(), 0u);
+	// Per-block transfer summary computed lazily on first visit:
+	// 0xff = uncomputed, 0 = transparent (passes entry unchanged),
+	// otherwise kills entry and emits kShaderReachLoad or kShaderReachOther.
+	constexpr uint8_t     kUncomputed = 0xffu;
+	std::vector<uint8_t>  summary(blocks.size(), kUncomputed);
 	std::vector<uint32_t> work {0u};
 	entry[0] = kShaderReachOther;
 	while (!work.empty())
 	{
 		const uint32_t b = work.back();
 		work.pop_back();
-		uint8_t holds = entry[b];
-		for (uint32_t index = ShaderCfgBlockFirstIndex(cfg, b); index <= blocks[b].last; ++index)
+		uint8_t gen = summary[b];
+		if (gen == kUncomputed)
 		{
-			holds = ShaderReachTransfer(code, index, load_index, range, holds);
+			gen = 0u;
+			for (uint32_t index = ShaderCfgBlockFirstIndex(cfg, b); index <= blocks[b].last; ++index)
+			{
+				gen = ShaderReachTransfer(code, index, load_index, range, gen);
+			}
+			summary[b] = gen;
 		}
+		const uint8_t holds = gen != 0u ? gen : entry[b];
 		for (const uint32_t succ: blocks[b].succ)
 		{
 			if (succ != kShaderCfgNone && (entry[succ] | holds) != entry[succ])
@@ -2529,8 +3346,10 @@ static std::vector<uint8_t> ShaderReachingWriteEntries(const ShaderCode& code, c
 
 // The consumers of the descriptor block a table load fills, over every CFG
 // path: a read of the block consumes the load only when the load is its last
-// write on every path. Consumers are later matched by PC range, so a read in
-// that range that may see another value makes the use invalid.
+// write on every path. Sampled T#, S# and V# consumers are later matched by PC
+// range, so a read in that range that may see another value makes those uses
+// invalid. Storage T# consumers resolve by descriptor origin over the CFG
+// (ShaderFindImageStorageTextureDescriptor), which such reads do not confuse.
 static ShaderDynamicSLoadUse ShaderFindReachingSLoadUse(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t load_index,
                                                         const ShaderInstruction& block)
 {
@@ -2538,8 +3357,10 @@ static ShaderDynamicSLoadUse ShaderFindReachingSLoadUse(const ShaderCode& code, 
 	const auto& blocks       = cfg.blocks;
 	const auto  entry        = ShaderReachingWriteEntries(code, cfg, load_index, block.dst);
 
+	const bool            wave32 = code.UsesWave32Masks();
 	ShaderDynamicSLoadUse use {};
 	uint32_t              first_foreign_read = UINT32_MAX;
+	bool                  num_records_read   = false;
 	for (uint32_t b = 0; b < blocks.size() && use.valid; ++b)
 	{
 		uint8_t holds = entry[b];
@@ -2549,7 +3370,7 @@ static ShaderDynamicSLoadUse ShaderFindReachingSLoadUse(const ShaderCode& code, 
 		}
 		for (uint32_t index = ShaderCfgBlockFirstIndex(cfg, b); index <= blocks[b].last && use.valid; ++index)
 		{
-			const auto&           inst     = instructions.At(index);
+			const auto            inst     = wave32 ? ShaderWave32LaneMasks(instructions.At(index)) : instructions.At(index);
 			ShaderDynamicSLoadUse next_use {};
 			if (index == load_index || !ShaderInstructionReadsSgprRange(inst, block.dst.register_id, block.dst.size))
 			{
@@ -2559,6 +3380,9 @@ static ShaderDynamicSLoadUse ShaderFindReachingSLoadUse(const ShaderCode& code, 
 			if (holds == kShaderReachOther)
 			{
 				first_foreign_read = std::min(first_foreign_read, inst.pc);
+			} else if (holds == kShaderReachLoad && block.dst.size == 4 && ShaderReadsOnlyVsharpNumRecords(inst, block.dst.register_id))
+			{
+				num_records_read = true;
 			} else
 			{
 				use.valid = holds == kShaderReachLoad && inst.pc > block.pc && ShaderDynamicSLoadMatchesConsumer(inst, block, &next_use) &&
@@ -2567,24 +3391,36 @@ static ShaderDynamicSLoadUse ShaderFindReachingSLoadUse(const ShaderCode& code, 
 			holds = ShaderReachTransfer(code, index, load_index, block.dst, holds);
 		}
 	}
-	if (use.found && first_foreign_read > block.pc && first_foreign_read <= use.last_consumer_pc)
+	const bool range_matched = use.kind != ShaderDynamicSLoadResourceKind::Texture || use.texture_usage != ShaderTextureUsage::ReadWrite;
+	if (use.found && range_matched && first_foreign_read > block.pc && first_foreign_read <= use.last_consumer_pc)
 	{
 		use.valid = false;
+	}
+	// A by-address row holds the backed bytes in word 2, so such a V# keeps the slot.
+	if (num_records_read)
+	{
+		use.dword_loads_only = false;
 	}
 	return ShaderResolveTextureSizeQueries(use);
 }
 
-// Keeps the T# and S# blocks of a GS user-data load, and V# blocks when
-// keep_buffers is set, analysed as loads of their own; the other words stay
-// plain guest data.
+enum class ShaderGsUserDataBufferPolicy
+{
+	None,
+	ReadOnlyDword,
+	All,
+};
+
+// Keeps the T# and S# blocks of a GS user-data load, and V# blocks permitted by
+// buffer_policy, analysed as loads of their own; the other words stay plain guest data.
 static void ShaderPartitionGsUserDataLoad(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index,
                                           const ShaderInstruction& sload, int table_offset_dw, int first_dword, int dwords,
-                                          bool keep_buffers, std::vector<ShaderGsUserDataDescriptorLoad>* loads)
+                                          ShaderGsUserDataBufferPolicy buffer_policy, std::vector<ShaderGsUserDataDescriptorLoad>* loads)
 {
 	if (dwords == 16)
 	{
-		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, table_offset_dw, first_dword, 8, keep_buffers, loads);
-		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, table_offset_dw, first_dword + 8, 8, keep_buffers, loads);
+		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, table_offset_dw, first_dword, 8, buffer_policy, loads);
+		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, table_offset_dw, first_dword + 8, 8, buffer_policy, loads);
 		return;
 	}
 	ShaderInstruction block = sload;
@@ -2592,7 +3428,19 @@ static void ShaderPartitionGsUserDataLoad(const ShaderCode& code, const ShaderCo
 	block.dst.register_id   = sload.dst.register_id + first_dword;
 	block.dst.size          = dwords;
 	const auto use          = ShaderFindReachingSLoadUse(code, cfg, index, block);
-	const bool kept_kind    = use.kind != ShaderDynamicSLoadResourceKind::StorageBuffer || (keep_buffers && dwords == 4);
+	bool       keep_buffer  = false;
+	if (dwords == 4)
+	{
+		if (buffer_policy == ShaderGsUserDataBufferPolicy::All)
+		{
+			keep_buffer = true;
+		} else if (buffer_policy == ShaderGsUserDataBufferPolicy::ReadOnlyDword)
+		{
+			keep_buffer = use.storage_usage == ShaderStorageUsage::ReadOnly && use.raw_only && use.dword_loads_only &&
+			              (use.raw_vmem_oob_guarded || use.raw_smem_use);
+		}
+	}
+	const bool kept_kind = use.kind != ShaderDynamicSLoadResourceKind::StorageBuffer || keep_buffer;
 	if (use.valid && use.found && kept_kind)
 	{
 		loads->push_back({block, table_offset_dw + first_dword, use});
@@ -2600,8 +3448,8 @@ static void ShaderPartitionGsUserDataLoad(const ShaderCode& code, const ShaderCo
 	}
 	if (dwords == 8)
 	{
-		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, table_offset_dw, first_dword, 4, keep_buffers, loads);
-		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, table_offset_dw, first_dword + 4, 4, keep_buffers, loads);
+		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, table_offset_dw, first_dword, 4, buffer_policy, loads);
+		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, table_offset_dw, first_dword + 4, 4, buffer_policy, loads);
 	}
 }
 
@@ -2627,7 +3475,8 @@ std::vector<ShaderGsUserDataDescriptorLoad> ShaderFindGsUserDataDescriptorLoads(
 		{
 			continue;
 		}
-		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, offset_dw, 0, dword_count, false, &loads);
+		ShaderPartitionGsUserDataLoad(code, cfg, index, sload, offset_dw, 0, dword_count,
+		                              ShaderGsUserDataBufferPolicy::ReadOnlyDword, &loads);
 	}
 	return loads;
 }
@@ -2800,9 +3649,10 @@ static const ShaderOperand* ShaderVectorBufferDescriptor(const ShaderInstruction
 	return &inst.src[1];
 }
 
-// The only write of an SGPR that reaches the instruction at index on every
-// path, or UINT32_MAX.
-static uint32_t ShaderUniqueReachingSgprWrite(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index, int reg)
+// The only write of an SGPR range or of VCC that reaches the instruction at
+// index on every path, or UINT32_MAX.
+static uint32_t ShaderUniqueReachingWrite(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index,
+                                          const ShaderOperand& range)
 {
 	const auto&    instructions = code.GetInstructions();
 	const uint32_t block        = cfg.BlockAt(instructions.At(index).pc);
@@ -2810,36 +3660,93 @@ static uint32_t ShaderUniqueReachingSgprWrite(const ShaderCode& code, const Shad
 	{
 		return UINT32_MAX;
 	}
-	ShaderOperand range;
-	range.type        = ShaderOperandType::Sgpr;
-	range.register_id = reg;
-	range.size        = 1;
-	for (uint32_t candidate = 0; candidate < instructions.Size(); ++candidate)
+	const bool     wave32      = code.UsesWave32Masks();
+	const uint32_t block_first = ShaderCfgBlockFirstIndex(cfg, block);
+	// Fast path: a write earlier in the same basic block is the unique reaching
+	// write on every path into `index`, avoiding a full-program CFG pass.
+	for (uint32_t at = index; at > block_first;)
 	{
-		if (!ShaderInstructionWritesLoadBase(instructions.At(candidate), range))
+		--at;
+		if (ShaderInstructionWritesLoadBase(instructions.At(at), range, wave32))
 		{
-			continue;
-		}
-		uint8_t holds = ShaderReachingWriteEntries(code, cfg, candidate, range)[block];
-		for (uint32_t at = ShaderCfgBlockFirstIndex(cfg, block); at < index; ++at)
-		{
-			holds = ShaderReachTransfer(code, at, candidate, range, holds);
-		}
-		if (holds == kShaderReachLoad)
-		{
-			return candidate;
+			return at;
 		}
 	}
-	return UINT32_MAX;
+	// One forward pass for every writer at once: a block entry holds the writer
+	// all paths into it agree on, kUnreached, or kMixed when paths disagree or
+	// one carries the value the program started with.
+	constexpr uint32_t    kUnreached   = UINT32_MAX;
+	constexpr uint32_t    kMixed       = UINT32_MAX - 1u;
+	constexpr uint32_t    kUncomputed  = UINT32_MAX;
+	constexpr uint32_t    kTransparent = UINT32_MAX - 1u;
+	const auto&           blocks       = cfg.blocks;
+	std::vector<uint32_t> entry(blocks.size(), kUnreached);
+	std::vector<uint32_t> summary(blocks.size(), kUncomputed);
+	std::vector<uint32_t> work {0u};
+	entry[0] = kMixed;
+	while (!work.empty())
+	{
+		const uint32_t b = work.back();
+		work.pop_back();
+		uint32_t gen = summary[b];
+		if (gen == kUncomputed)
+		{
+			gen = kTransparent;
+			const uint32_t first = ShaderCfgBlockFirstIndex(cfg, b);
+			for (uint32_t at = blocks[b].last + 1u; at > first;)
+			{
+				--at;
+				if (ShaderInstructionWritesLoadBase(instructions.At(at), range, wave32))
+				{
+					gen = at;
+					break;
+				}
+			}
+			summary[b] = gen;
+		}
+		const uint32_t holds = gen != kTransparent ? gen : entry[b];
+		for (const uint32_t succ: blocks[b].succ)
+		{
+			if (succ == kShaderCfgNone || entry[succ] == holds || entry[succ] == kMixed)
+			{
+				continue;
+			}
+			entry[succ] = entry[succ] == kUnreached ? holds : kMixed;
+			work.push_back(succ);
+		}
+	}
+	const uint32_t holds = entry[block];
+	return holds == kMixed || holds == kUnreached ? UINT32_MAX : holds;
+}
+
+// The VCC halves follow the SGPRs in scalar operand numbering (RDNA2 ISA SSRC 106 and 107).
+constexpr int kShaderSgprVccLo = kShaderScalarLivenessSgprs;
+constexpr int kShaderSgprVccHi = kShaderScalarLivenessSgprs + 1;
+
+// reg is an SGPR or a VCC half.
+static uint32_t ShaderUniqueReachingSgprWrite(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index, int reg)
+{
+	ShaderOperand range;
+	range.type        = reg == kShaderSgprVccLo   ? ShaderOperandType::VccLo
+	                    : reg == kShaderSgprVccHi ? ShaderOperandType::VccHi
+	                                              : ShaderOperandType::Sgpr;
+	range.register_id = reg;
+	range.size        = 1;
+	return ShaderUniqueReachingWrite(code, cfg, index, range);
 }
 
 bool ShaderCodeResourceMemo::SgprWrittenOnEveryPath(const ShaderCode& code, uint32_t index, int reg) const
 {
+	return UniqueSgprWrite(code, index, reg) != UINT32_MAX;
+}
+
+uint32_t ShaderCodeResourceMemo::UniqueSgprWrite(const ShaderCode& code, uint32_t index, int reg) const
+{
 	std::shared_ptr<const ShaderControlFlowGraph> cfg;
 	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		const auto                  found = m_written_on_every_path.find({index, reg});
-		if (found != m_written_on_every_path.end())
+		std::shared_lock<std::shared_mutex> lock(m_mutex);
+		const auto                          found = m_unique_sgpr_write.find({index, reg});
+		if (found != m_unique_sgpr_write.end())
 		{
 			return found->second;
 		}
@@ -2849,13 +3756,1660 @@ bool ShaderCodeResourceMemo::SgprWrittenOnEveryPath(const ShaderCode& code, uint
 	{
 		cfg = std::make_shared<const ShaderControlFlowGraph>(ShaderBuildControlFlowGraph(code));
 	}
-	const bool                  written = ShaderUniqueReachingSgprWrite(code, *cfg, index, reg) != UINT32_MAX;
-	std::lock_guard<std::mutex> lock(m_mutex);
+	const uint32_t                      write = ShaderUniqueReachingSgprWrite(code, *cfg, index, reg);
+	std::unique_lock<std::shared_mutex> lock(m_mutex);
 	if (m_cfg == nullptr)
 	{
 		m_cfg = cfg;
 	}
-	return m_written_on_every_path.emplace(std::make_pair(index, reg), written).first->second;
+	return m_unique_sgpr_write.emplace(std::make_pair(index, reg), write).first->second;
+}
+
+// The one instruction whose write of every SGPR in [first, first + count)
+// reaches index on every path, or UINT32_MAX.
+static uint32_t ShaderUniqueReachingRangeWrite(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index, int first,
+                                               int count)
+{
+	uint32_t writer = UINT32_MAX;
+	for (int reg = first; reg < first + count; ++reg)
+	{
+		const uint32_t write = ShaderUniqueReachingSgprWrite(code, cfg, index, reg);
+		if (write == UINT32_MAX || (reg != first && write != writer))
+		{
+			return UINT32_MAX;
+		}
+		writer = write;
+	}
+	return writer;
+}
+
+static bool ShaderFindSplitPointerTexture(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t consumer_index,
+                                          ShaderSplitPointerTexture* out)
+{
+	const auto& instructions = code.GetInstructions();
+	const auto& consumer     = instructions.At(consumer_index);
+	if (consumer.src_num < 2 || consumer.src[1].type != ShaderOperandType::Sgpr || consumer.src[1].size != 8)
+	{
+		return false;
+	}
+	std::array<uint32_t, 8> load {};
+	std::array<int, 8>      load_reg {};
+	std::array<int, 8>      table_dw {};
+	std::array<int, 8>      base_reg {};
+	bool                    copied = false;
+	for (int word = 0; word < 8; ++word)
+	{
+		uint32_t cur_index = consumer_index;
+		int      cur_reg   = consumer.src[1].register_id + word;
+		uint32_t found     = UINT32_MAX;
+		for (int hop = 0; hop < 8; ++hop)
+		{
+			const uint32_t write = ShaderUniqueReachingSgprWrite(code, cfg, cur_index, cur_reg);
+			if (write == UINT32_MAX)
+			{
+				return false;
+			}
+			const auto& inst = instructions.At(write);
+			if (ShaderTraceScalarMove(inst, &cur_reg))
+			{
+				cur_index = write;
+				copied    = true;
+				continue;
+			}
+			found = write;
+			break;
+		}
+		if (found == UINT32_MAX)
+		{
+			return false;
+		}
+		const auto& inst      = instructions.At(found);
+		const int   dwords    = ShaderScalarLoadDwords(inst.type);
+		int         offset_dw = 0;
+		if (dwords == 0 || inst.dst.type != ShaderOperandType::Sgpr || inst.dst.size != dwords || inst.src_num < 2 ||
+		    inst.src[0].type != ShaderOperandType::Sgpr || inst.src[0].size != 2 ||
+		    !ShaderGetSmemConstantDwordOffset(inst, &offset_dw) || offset_dw < 0 ||
+		    static_cast<uint32_t>(offset_dw) > kMaxSrtPointerTableDwords - static_cast<uint32_t>(dwords))
+		{
+			return false;
+		}
+		const int word_in_load = cur_reg - inst.dst.register_id;
+		if (word_in_load < 0 || word_in_load >= dwords)
+		{
+			return false;
+		}
+		load[word]     = found;
+		load_reg[word] = cur_reg;
+		table_dw[word] = offset_dw + word_in_load;
+		base_reg[word] = inst.src[0].register_id;
+	}
+	for (int word = 1; word < 8; ++word)
+	{
+		if (table_dw[word] != table_dw[0] + word || base_reg[word] != base_reg[0])
+		{
+			return false;
+		}
+	}
+	const bool all_same_load = std::all_of(load.begin(), load.end(), [&](uint32_t idx) { return idx == load[0]; });
+	if (!copied && all_same_load && instructions.At(load[0]).dst.size == 8)
+	{
+		return false;
+	}
+	*out                  = {};
+	out->consumer         = consumer_index;
+	out->first_consumer_pc = consumer.pc;
+	out->last_consumer_pc = consumer.pc;
+	out->offset_dw        = table_dw[0];
+	out->writes           = ShaderInstructionWritesImageResource(consumer.type);
+	for (int word = 0; word < 8; ++word)
+	{
+		if (word > 0 && load[word] == load[word - 1] && load_reg[word] == load_reg[word - 1] + 1)
+		{
+			out->pieces.back().block.dst.size++;
+			out->pieces.back().partial_load = out->pieces.back().block.dst.size != instructions.At(load[word]).dst.size;
+			continue;
+		}
+		ShaderSplitPointerTexturePiece piece {};
+		piece.load_index            = load[word];
+		piece.block                 = instructions.At(load[word]);
+		piece.block.dst.register_id = load_reg[word];
+		piece.block.dst.size        = 1;
+		piece.offset_dw             = table_dw[word];
+		piece.field_offset          = word;
+		piece.partial_load          = instructions.At(load[word]).dst.size != 1;
+		out->pieces.push_back(piece);
+	}
+	return true;
+}
+
+std::vector<ShaderSplitPointerTexture> ShaderFindSplitPointerTextures(const ShaderCode& code)
+{
+	std::vector<ShaderSplitPointerTexture> result;
+	const auto&                            instructions = code.GetInstructions();
+	bool                                   has_image    = false;
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto type = instructions.At(index).type;
+		if (ShaderInstructionReadsImageResource(type) || ShaderInstructionWritesImageResource(type))
+		{
+			has_image = true;
+			break;
+		}
+	}
+	if (!has_image)
+	{
+		return result;
+	}
+	const auto cfg = ShaderBuildControlFlowGraph(code);
+	if (!cfg.Structurable())
+	{
+		return result;
+	}
+	auto same_pieces = [](const ShaderSplitPointerTexture& a, const ShaderSplitPointerTexture& b)
+	{
+		if (a.offset_dw != b.offset_dw || a.pieces.size() != b.pieces.size())
+		{
+			return false;
+		}
+		for (size_t i = 0; i < a.pieces.size(); ++i)
+		{
+			if (a.pieces[i].load_index != b.pieces[i].load_index ||
+			    a.pieces[i].block.dst.register_id != b.pieces[i].block.dst.register_id ||
+			    a.pieces[i].block.dst.size != b.pieces[i].block.dst.size || a.pieces[i].offset_dw != b.pieces[i].offset_dw ||
+			    a.pieces[i].field_offset != b.pieces[i].field_offset)
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto type = instructions.At(index).type;
+		if (!ShaderInstructionReadsImageResource(type) && !ShaderInstructionWritesImageResource(type))
+		{
+			continue;
+		}
+		ShaderSplitPointerTexture candidate {};
+		if (!ShaderFindSplitPointerTexture(code, cfg, index, &candidate))
+		{
+			continue;
+		}
+		bool merged = false;
+		for (auto& existing: result)
+		{
+			if (same_pieces(existing, candidate))
+			{
+				existing.first_consumer_pc = std::min(existing.first_consumer_pc, candidate.first_consumer_pc);
+				existing.last_consumer_pc  = std::max(existing.last_consumer_pc, candidate.last_consumer_pc);
+				existing.writes            = existing.writes || candidate.writes;
+				merged                     = true;
+				break;
+			}
+		}
+		if (!merged)
+		{
+			result.push_back(std::move(candidate));
+		}
+	}
+	return result;
+}
+
+const std::vector<ShaderSplitPointerTexture>& ShaderCodeResourceMemo::SplitPointerTextures(const ShaderCode& code) const
+{
+	std::call_once(m_split_pointer_textures_once, [&] { m_split_pointer_textures = ShaderFindSplitPointerTextures(code); });
+	return m_split_pointer_textures;
+}
+
+// Table dword that reg holds after write: a dword of an S_LOAD through the V#'s table pointer at a constant offset.
+static bool ShaderComposedLoadDword(const ShaderInstruction& inst, uint32_t write, int reg, ShaderComposedPointerBuffer* out, int* table_dw)
+{
+	const int dwords    = inst.type == ShaderInstructionType::SLoadDword ? 1 : ShaderScalarLoadDwords(inst.type);
+	int       offset_dw = 0;
+	if (dwords == 0 || dwords > 8 || inst.dst.type != ShaderOperandType::Sgpr || inst.dst.size != dwords || inst.src_num < 2 ||
+	    inst.src[0].type != ShaderOperandType::Sgpr || inst.src[0].size != 2 || !ShaderGetSmemConstantDwordOffset(inst, &offset_dw) ||
+	    offset_dw < 0 || static_cast<uint32_t>(offset_dw) > kMaxSrtPointerTableDwords - static_cast<uint32_t>(dwords))
+	{
+		return false;
+	}
+	const int in_load = reg - inst.dst.register_id;
+	if (in_load < 0 || in_load >= dwords || (!out->loads.empty() && inst.src[0].register_id != out->pointer_register))
+	{
+		return false;
+	}
+	out->pointer_register = inst.src[0].register_id;
+	*table_dw             = offset_dw + in_load;
+	if (std::find(out->loads.begin(), out->loads.end(), write) == out->loads.end())
+	{
+		out->loads.push_back(write);
+	}
+	return true;
+}
+
+// The two table dwords an S_ADD_I32/U32 at write sums (a V# word the program adds from two fields).
+static bool ShaderComposedSumDwords(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t write, ShaderComposedPointerBuffer* out,
+                                    std::vector<uint32_t>* chain, std::array<int, 2>* table_dw)
+{
+	const auto& inst = code.GetInstructions().At(write);
+	if (inst.src_num != 2)
+	{
+		return false;
+	}
+	for (int operand = 0; operand < 2; ++operand)
+	{
+		const auto&    source = inst.src[operand];
+		const uint32_t load   = source.type == ShaderOperandType::Sgpr && source.size == 1
+		                            ? ShaderUniqueReachingSgprWrite(code, cfg, write, source.register_id)
+		                            : UINT32_MAX;
+		if (load == UINT32_MAX ||
+		    !ShaderComposedLoadDword(code.GetInstructions().At(load), load, source.register_id, out, &(*table_dw)[static_cast<size_t>(operand)]))
+		{
+			return false;
+		}
+		chain->push_back(load);
+	}
+	return true;
+}
+
+// Traces V# word `word` back from index, through constant S_BITSET0/1 of the
+// same SGPR, to a constant write or a table S_LOAD at a constant offset.
+// Records every definition on the way in chain.
+static bool ShaderTraceComposedBufferWord(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index, int reg, int word,
+                                          ShaderComposedPointerBuffer* out, std::vector<uint32_t>* chain)
+{
+	const auto& instructions = code.GetInstructions();
+	// The word is (source & and_mask) | or_mask; an earlier operation applies under the later ones.
+	uint32_t and_mask = ~0u;
+	uint32_t or_mask  = 0u;
+	for (int hop = 0; hop < 8; ++hop)
+	{
+		const uint32_t write = ShaderUniqueReachingSgprWrite(code, cfg, index, reg);
+		if (write == UINT32_MAX)
+		{
+			return false;
+		}
+		chain->push_back(write);
+		const auto& inst  = instructions.At(write);
+		uint32_t    value = 0;
+		if (ShaderConstantSgprWrite(inst, &value))
+		{
+			out->table_dw[word] = -1;
+			out->constant[word] = (value & and_mask) | or_mask;
+			return true;
+		}
+		if (inst.type == ShaderInstructionType::SMovB32 && inst.src_num == 1 && inst.src[0].type == ShaderOperandType::Sgpr &&
+		    inst.src[0].size == 1)
+		{
+			// A copy of a word the program wrote is traced to that write; only an entry value stays a copy.
+			if (ShaderUniqueReachingSgprWrite(code, cfg, write, inst.src[0].register_id) != UINT32_MAX)
+			{
+				reg   = inst.src[0].register_id;
+				index = write;
+				continue;
+			}
+			out->table_dw[word]   = -1;
+			out->entry_copy[word] = write;
+			out->and_mask[word]   = and_mask;
+			out->or_mask[word]    = or_mask;
+			return true;
+		}
+		// A field OR'd in by S_OR_B32 with a constant (a stride or format field).
+		if (inst.type == ShaderInstructionType::SOrB32 && inst.src_num == 2 &&
+		    (ShaderOperandIsPlainConstant(inst.src[0]) || ShaderOperandIsPlainConstant(inst.src[1])))
+		{
+			const int   constant = ShaderOperandIsPlainConstant(inst.src[1]) ? 1 : 0;
+			const auto& source   = inst.src[1 - constant];
+			if (source.type != ShaderOperandType::Sgpr || source.size != 1)
+			{
+				return false;
+			}
+			or_mask |= inst.src[constant].constant.u & and_mask;
+			reg   = source.register_id;
+			index = write;
+			continue;
+		}
+		const bool set   = inst.type == ShaderInstructionType::SBitset1B32;
+		const bool clear = inst.type == ShaderInstructionType::SBitset0B32;
+		if (set || clear)
+		{
+			if (inst.src_num != 2 || !ShaderOperandIsPlainConstant(inst.src[0]) || inst.src[1].type != ShaderOperandType::Sgpr ||
+			    inst.src[1].register_id != reg || inst.src[1].size != 1)
+			{
+				return false;
+			}
+			// RDNA2 ISA: D.u[S0.u[4:0]] = 1 (S_BITSET1_B32) or 0 (S_BITSET0_B32).
+			const uint32_t bit = 1u << (inst.src[0].constant.u & 31u);
+			or_mask            = set ? (or_mask | (bit & and_mask)) : or_mask;
+			and_mask           = clear ? (and_mask & ~bit) : and_mask;
+			index              = write;
+			continue;
+		}
+		out->and_mask[word] = and_mask;
+		out->or_mask[word]  = or_mask;
+		if (inst.type == ShaderInstructionType::SAddI32 || inst.type == ShaderInstructionType::SAddU32)
+		{
+			std::array<int, 2> sum {};
+			if (!ShaderComposedSumDwords(code, cfg, write, out, chain, &sum))
+			{
+				return false;
+			}
+			out->table_dw[word]  = sum[0];
+			out->addend_dw[word] = sum[1];
+			return true;
+		}
+		return ShaderComposedLoadDword(inst, write, reg, out, &out->table_dw[word]);
+	}
+	return false;
+}
+
+static bool ShaderFindComposedPointerBuffer(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t consumer_index,
+                                            ShaderComposedPointerBuffer* out, std::vector<uint32_t>* chain)
+{
+	const auto& instructions = code.GetInstructions();
+	const auto* descriptor   = ShaderVectorBufferDescriptor(instructions.At(consumer_index));
+	if (descriptor == nullptr || descriptor->register_id < 0 || descriptor->register_id + 4 > kShaderScalarLivenessSgprs)
+	{
+		return false;
+	}
+	const int      base  = descriptor->register_id;
+	const uint32_t word0 = ShaderUniqueReachingSgprWrite(code, cfg, consumer_index, base);
+	if (word0 == UINT32_MAX || instructions.At(word0).dst.type != ShaderOperandType::Sgpr)
+	{
+		return false;
+	}
+	*out = {};
+	for (int word = 0; word < 4; ++word)
+	{
+		if (!ShaderTraceComposedBufferWord(code, cfg, consumer_index, base + word, word, out, chain))
+		{
+			return false;
+		}
+	}
+	// A whole V# load belongs to the table-load paths.
+	bool whole_load = true;
+	for (int word = 1; word < 4 && whole_load; ++word)
+	{
+		whole_load = ShaderUniqueReachingSgprWrite(code, cfg, consumer_index, base + word) == word0;
+	}
+	out->word0_load       = word0;
+	out->base_register    = base;
+	out->last_consumer_pc = instructions.At(consumer_index).pc;
+	// Word 0 is the S_LOAD dword itself or a copy of it: the slot is written where the V# register gets it.
+	return !whole_load && out->table_dw[0] >= 0 && out->and_mask[0] == ~0u && out->or_mask[0] == 0u;
+}
+
+std::vector<ShaderComposedPointerBuffer> ShaderFindComposedPointerBuffers(const ShaderCode& code)
+{
+	std::vector<ShaderComposedPointerBuffer> result;
+	const auto&                              instructions = code.GetInstructions();
+	bool                                     writes       = false;
+	for (uint32_t index = 0; index < instructions.Size() && !writes; ++index)
+	{
+		writes = ShaderVectorBufferDescriptor(instructions.At(index)) != nullptr &&
+		         ShaderInstructionWritesVectorBufferDescriptor(instructions.At(index).type);
+	}
+	if (!writes)
+	{
+		return result;
+	}
+	const auto cfg = ShaderBuildControlFlowGraph(code);
+	if (!cfg.Structurable())
+	{
+		return result;
+	}
+	struct Group
+	{
+		ShaderComposedPointerBuffer composed;
+		std::vector<uint32_t>       consumers;
+		std::vector<uint32_t>       chain;
+		bool                        writes = false;
+		bool                        valid  = true;
+	};
+	const auto same = [](const ShaderComposedPointerBuffer& a, const ShaderComposedPointerBuffer& b)
+	{
+		return a.pointer_register == b.pointer_register && a.table_dw == b.table_dw && a.constant == b.constant &&
+		       a.and_mask == b.and_mask && a.or_mask == b.or_mask && a.entry_copy == b.entry_copy &&
+		       a.addend_dw == b.addend_dw;
+	};
+	// A read of a V# register's entry value is not a read of the rewritten slot.
+	const auto         flow          = ShaderScalarFlowOf(code);
+	const auto&        holding_entry = flow->holding_entry_value;
+	std::vector<Group> groups;
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		ShaderComposedPointerBuffer candidate {};
+		std::vector<uint32_t>       chain;
+		if (ShaderVectorBufferDescriptor(instructions.At(index)) == nullptr ||
+		    !ShaderFindComposedPointerBuffer(code, cfg, index, &candidate, &chain))
+		{
+			continue;
+		}
+		auto group = std::find_if(groups.begin(), groups.end(), [&](const Group& g)
+		                          { return g.composed.word0_load == candidate.word0_load && g.composed.base_register == candidate.base_register; });
+		if (group == groups.end())
+		{
+			groups.push_back({candidate, {}, {}, false, true});
+			group = std::prev(groups.end());
+		}
+		group->valid = group->valid && same(group->composed, candidate);
+		group->composed.last_consumer_pc = std::max(group->composed.last_consumer_pc, candidate.last_consumer_pc);
+		group->writes = group->writes || ShaderInstructionWritesVectorBufferDescriptor(instructions.At(index).type);
+		group->consumers.push_back(index);
+		group->chain.insert(group->chain.end(), chain.begin(), chain.end());
+	}
+	for (auto& group: groups)
+	{
+		// A V# that is only read stays a runtime descriptor.
+		if (!group.valid || !group.writes)
+		{
+			continue;
+		}
+		const auto&    word0       = instructions.At(group.composed.word0_load);
+		const int      base        = group.composed.base_register;
+		const uint32_t first_pc    = word0.pc;
+		const bool     maps_whole  = ShaderComposedWord0LoadMapsWhole(word0, base);
+		bool           alone       = true;
+		for (uint32_t index = 0; index < instructions.Size() && alone; ++index)
+		{
+			const auto& inst     = instructions.At(index);
+			const bool  consumer = std::find(group.consumers.begin(), group.consumers.end(), index) != group.consumers.end();
+			// An add is not idempotent: a chain S_ADD must read guest dwords, never what the mapping rewrites.
+			const bool sum = inst.type == ShaderInstructionType::SAddI32 || inst.type == ShaderInstructionType::SAddU32;
+			if (consumer || (!sum && std::find(group.chain.begin(), group.chain.end(), index) != group.chain.end()))
+			{
+				continue;
+			}
+			// The mapping redirects every MUBUF/MTBUF access of this V# register in its PC range.
+			const auto* descriptor = ShaderVectorBufferDescriptor(inst);
+			if (descriptor != nullptr && descriptor->register_id == base && inst.pc > first_pc && inst.pc <= group.composed.last_consumer_pc)
+			{
+				alone = false;
+				break;
+			}
+			// The mapping rewrites word 0's load (the slot and the row's words) or, otherwise, word 0's register
+			// alone: nothing else may read what it rewrites.
+			for (int reg = base; reg < base + (maps_whole ? word0.dst.size : 1) && alone; ++reg)
+			{
+				if (!ShaderInstructionReadsSgprRange(inst, reg, 1))
+				{
+					continue;
+				}
+				if (index < holding_entry.size() && holding_entry[index].test(static_cast<size_t>(reg)))
+				{
+					continue;
+				}
+				const uint32_t write = ShaderUniqueReachingSgprWrite(code, cfg, index, reg);
+				alone                = write != UINT32_MAX && (maps_whole ? std::find(group.chain.begin(), group.chain.end(), write) == group.chain.end()
+				                                                          : write != group.composed.word0_load);
+			}
+		}
+		if (alone)
+		{
+			result.push_back(group.composed);
+		}
+	}
+	return result;
+}
+
+const std::vector<ShaderComposedPointerBuffer>& ShaderCodeResourceMemo::ComposedPointerBuffers(const ShaderCode& code) const
+{
+	std::call_once(m_composed_pointer_buffers_once, [&] { m_composed_pointer_buffers = ShaderFindComposedPointerBuffers(code); });
+	return m_composed_pointer_buffers;
+}
+
+static bool ShaderIsScalarOffsetRegister(const ShaderOperand& operand)
+{
+	return (operand.type == ShaderOperandType::Sgpr && operand.size == 1) || operand.type == ShaderOperandType::VccLo;
+}
+
+static bool ShaderTableSamplerOffsetShift(const ShaderInstruction& shift, const ShaderOperand& offset)
+{
+	return shift.type == ShaderInstructionType::SLshlB32 && shift.src_num == 2 && shift.dst.type == offset.type &&
+	       (offset.type != ShaderOperandType::Sgpr || (shift.dst.register_id == offset.register_id && shift.dst.size == 1)) &&
+	       shift.src[0].type == ShaderOperandType::Sgpr && shift.src[0].size == 1 && ShaderOperandIsPlainConstant(shift.src[1]) &&
+	       shift.src[1].constant.u < 32u;
+}
+
+std::vector<ShaderTableSamplerRead> ShaderFindTableSamplerReads(const ShaderCode& code)
+{
+	std::vector<ShaderTableSamplerRead> reads;
+	const auto&                         instructions = code.GetInstructions();
+	const auto                          indices      = ShaderIndexInstructions(code);
+	if (indices.image_samplers.empty())
+	{
+		return reads;
+	}
+	const auto cfg = ShaderBuildControlFlowGraph(code);
+	for (const uint32_t index: indices.image_samplers)
+	{
+		const auto& inst = instructions.At(index);
+		if (inst.src_num < 3 || inst.src[2].type != ShaderOperandType::Sgpr || inst.src[2].size != 4)
+		{
+			continue;
+		}
+		const uint32_t record_load = ShaderUniqueReachingRangeWrite(code, cfg, index, inst.src[2].register_id, 4);
+		if (record_load == UINT32_MAX)
+		{
+			continue;
+		}
+		const auto& load = instructions.At(record_load);
+		if (load.type != ShaderInstructionType::SBufferLoadDwordx4 || load.dst.type != ShaderOperandType::Sgpr ||
+		    load.dst.register_id != inst.src[2].register_id || load.src_num < 2 || load.src[0].type != ShaderOperandType::Sgpr ||
+		    load.src[0].size != 4 || !ShaderIsScalarOffsetRegister(load.src[1]))
+		{
+			continue;
+		}
+		const uint32_t table_load = ShaderUniqueReachingRangeWrite(code, cfg, record_load, load.src[0].register_id, 4);
+		const uint32_t shift      = ShaderUniqueReachingWrite(code, cfg, record_load, load.src[1]);
+		if (table_load == UINT32_MAX || shift == UINT32_MAX || !ShaderTableSamplerOffsetShift(instructions.At(shift), load.src[1]))
+		{
+			continue;
+		}
+		const auto& vsharp       = instructions.At(table_load);
+		const int   vsharp_dword = load.src[0].register_id - vsharp.dst.register_id;
+		int         offset_dw    = 0;
+		if (ShaderTableSLoadDwords(vsharp) == 0 || vsharp_dword < 0 || vsharp_dword + 4 > vsharp.dst.size ||
+		    !ShaderGetSmemConstantDwordOffset(vsharp, &offset_dw) || offset_dw < 0)
+		{
+			continue;
+		}
+		reads.push_back(ShaderTableSamplerRead {index, record_load, table_load, vsharp_dword, shift});
+	}
+	return reads;
+}
+
+const std::vector<ShaderTableSamplerRead>& ShaderCodeResourceMemo::TableSamplerReads(const ShaderCode& code) const
+{
+	std::call_once(m_table_sampler_reads_once, [&] { m_table_sampler_reads = ShaderFindTableSamplerReads(code); });
+	return m_table_sampler_reads;
+}
+
+// The S# record a table sampler read takes for this draw. The record offset is
+// OFFSET + SOFFSET in bytes, dword-aligned, and must lie inside the V#.
+static ShaderSamplerResource ShaderReadTableSampler(const ShaderCode& code, const ShaderTableSamplerRead& read,
+                                                    const HW::UserSgprInfo& user_sgpr, int user_data_register_base)
+{
+	const auto& instructions = code.GetInstructions();
+	const auto& table_load   = instructions.At(read.table_load);
+	const auto& record_load  = instructions.At(read.record_load);
+	const auto& shift        = instructions.At(read.offset_shift);
+	int         offset_dw    = 0;
+	EXIT_IF(!ShaderGetSmemConstantDwordOffset(table_load, &offset_dw));
+	const int      pointer = table_load.src[0].register_id - user_data_register_base;
+	const uint64_t table   = ((static_cast<uint64_t>(user_sgpr.value[pointer + 1]) & 0xffffu) << 32u) | user_sgpr.value[pointer];
+	const uint64_t vsharp_address =
+	    table + (static_cast<uint64_t>(offset_dw) + static_cast<uint64_t>(read.vsharp_dword)) * sizeof(uint32_t);
+	ShaderBufferResource vsharp {};
+	if (!ShaderSnapshotGuestDescriptorTable(vsharp_address, 4, vsharp.fields))
+	{
+		EXIT("unreadable sampler-table V#: pc=0x%08" PRIx32 " address=0x%016" PRIx64 "\n", table_load.pc, vsharp_address);
+	}
+	const uint32_t index  = user_sgpr.value[shift.src[0].register_id - user_data_register_base];
+	const int64_t  offset = static_cast<int64_t>(index << shift.src[1].constant.u) + record_load.smem_imm_offset;
+	const uint64_t bytes  = ShaderBufferByteSize(vsharp.Stride(), vsharp.NumRecords());
+	if (offset < 0 || static_cast<uint64_t>(offset) + sizeof(ShaderSamplerResource::fields) > bytes)
+	{
+		EXIT("sampler-table record outside its V#: pc=0x%08" PRIx32 " offset=%" PRId64 " bytes=%" PRIu64 "\n", record_load.pc, offset,
+		     bytes);
+	}
+	const uint64_t        address = (vsharp.Base48() + static_cast<uint64_t>(offset)) & ~uint64_t {3};
+	ShaderSamplerResource resource {};
+	if (!ShaderSnapshotGuestDescriptorTable(address, 4, resource.fields))
+	{
+		EXIT("unreadable sampler-table record: pc=0x%08" PRIx32 " address=0x%016" PRIx64 "\n", record_load.pc, address);
+	}
+	return resource;
+}
+
+void ShaderCollectTableSamplers(const ShaderCode& code, ShaderBindResources* bind, ShaderParsedUsage* info, const HW::UserSgprInfo& user_sgpr,
+                                uint16_t srt_size_dw, int user_data_register_base, const ShaderScalarFlow& scalar_flow,
+                                const ShaderCodeResourceMemo* memo)
+{
+	EXIT_IF(bind == nullptr || info == nullptr);
+	const auto  direct       = memo == nullptr ? ShaderFindTableSamplerReads(code) : std::vector<ShaderTableSamplerRead> {};
+	const auto& reads        = memo != nullptr ? memo->TableSamplerReads(code) : direct;
+	const auto& entry_values = scalar_flow.holding_entry_value;
+	const auto& instructions = code.GetInstructions();
+	for (const auto& read: reads)
+	{
+		const auto& inst        = instructions.At(read.instruction);
+		const auto& shift       = instructions.At(read.offset_shift);
+		const int   index_sgpr  = shift.src[0].register_id - user_data_register_base;
+		const bool  entry_known = read.table_load < entry_values.size() && read.offset_shift < entry_values.size();
+		// The pointer and the index must be the draw's user data where they are read.
+		if (!entry_known || ShaderFindImageSamplerDescriptor(inst, *bind, user_data_register_base) >= 0 ||
+		    !ShaderLoadsThroughSrtPointer(instructions.At(read.table_load), entry_values[read.table_load], srt_size_dw,
+		                                  user_data_register_base, *bind) ||
+		    index_sgpr < 0 || index_sgpr >= static_cast<int>(srt_size_dw) || index_sgpr >= HW::UserSgprInfo::SGPRS_MAX ||
+		    !entry_values[read.offset_shift].test(static_cast<size_t>(shift.src[0].register_id)))
+		{
+			continue;
+		}
+		ShaderBindFixedSampler(bind, info, inst, ShaderReadTableSampler(code, read, user_sgpr, user_data_register_base),
+		                       user_data_register_base);
+	}
+}
+
+// Descriptor heap reads (ShaderHeapDescriptorRead).
+
+constexpr int      kShaderScalarChainDepth = 12;
+constexpr uint32_t kShaderHeapRecordsMax   = 32;
+
+// The dword of dst that holds the one-dword operand, or -1.
+static int ShaderDestinationWord(const ShaderOperand& dst, const ShaderOperand& operand)
+{
+	if (dst.type == ShaderOperandType::Sgpr)
+	{
+		const int word = operand.register_id - dst.register_id;
+		return operand.type == ShaderOperandType::Sgpr && word >= 0 && word < dst.size ? word : -1;
+	}
+	if (dst.type == operand.type && (dst.type == ShaderOperandType::VccLo || dst.type == ShaderOperandType::VccHi))
+	{
+		return 0;
+	}
+	return dst.type == ShaderOperandType::VccLo && dst.size == 2 && operand.type == ShaderOperandType::VccHi ? 1 : -1;
+}
+
+// Dwords an S_LOAD or S_BUFFER_LOAD writes, or 0; buffer tells which of the two it is.
+static int ShaderScalarMemoryLoadDwords(ShaderInstructionType type, bool* buffer)
+{
+	*buffer = false;
+	switch (type)
+	{
+		case ShaderInstructionType::SLoadDword: return 1;
+		case ShaderInstructionType::SLoadDwordx2: return 2;
+		case ShaderInstructionType::SLoadDwordx4: return 4;
+		case ShaderInstructionType::SLoadDwordx8: return 8;
+		case ShaderInstructionType::SLoadDwordx16: return 16;
+		default: break;
+	}
+	*buffer = true;
+	switch (type)
+	{
+		case ShaderInstructionType::SBufferLoadDword: return 1;
+		case ShaderInstructionType::SBufferLoadDwordx2: return 2;
+		case ShaderInstructionType::SBufferLoadDwordx4: return 4;
+		case ShaderInstructionType::SBufferLoadDwordx8: return 8;
+		case ShaderInstructionType::SBufferLoadDwordx16: return 16;
+		default: return 0;
+	}
+}
+
+static bool ShaderIsOneDwordScalarRegister(const ShaderOperand& operand)
+{
+	return operand.size == 1 && (operand.type == ShaderOperandType::Sgpr || operand.type == ShaderOperandType::VccLo ||
+	                             operand.type == ShaderOperandType::VccHi);
+}
+
+// Follows a scalar value back through the only write reaching each read of it,
+// into the nodes ShaderEvalScalarChain evaluates for a draw.
+class ShaderScalarChainBuilder
+{
+public:
+	ShaderScalarChainBuilder(const ShaderCode& code, const ShaderControlFlowGraph& cfg): m_code(code), m_cfg(cfg) {}
+
+	// Dwords [word, word + count) of what the S_LOAD or S_BUFFER_LOAD at index writes.
+	int MemoryLoad(uint32_t index, int word, int count, int depth)
+	{
+		const auto& inst   = m_code.GetInstructions().At(index);
+		bool        buffer = false;
+		const int   dwords = ShaderScalarMemoryLoadDwords(inst.type, &buffer);
+		if (depth > kShaderScalarChainDepth || dwords == 0 || inst.dst.size != dwords || word < 0 || word + count > dwords ||
+		    inst.src_num < 2 || inst.src[0].type != ShaderOperandType::Sgpr || inst.src[0].size != (buffer ? 4 : 2))
+		{
+			return -1;
+		}
+		if (!buffer)
+		{
+			int       offset_dw = 0;
+			const int pointer   = Words(index, inst.src[0].register_id, 2, depth + 1);
+			if (pointer < 0 || !ShaderGetSmemConstantDwordOffset(inst, &offset_dw))
+			{
+				return -1;
+			}
+			return Add({.op = ShaderScalarChainOp::Load, .source = pointer, .imm = (offset_dw + word) * 4, .dwords = count});
+		}
+		const int vsharp = Words(index, inst.src[0].register_id, 4, depth + 1);
+		const int offset = BufferOffset(index, inst.src[1], depth + 1);
+		if (vsharp < 0 || offset < 0)
+		{
+			return -1;
+		}
+		const int node = Add({.op     = ShaderScalarChainOp::BufferLoad,
+		                      .source = vsharp,
+		                      .offset = offset,
+		                      .imm    = inst.smem_imm_offset + word * 4,
+		                      .dwords = count});
+		if (nodes[offset].op == ShaderScalarChainOp::RecordIndex && domain < 0)
+		{
+			domain = node;
+		}
+		return node;
+	}
+
+	std::vector<ShaderScalarChainNode> nodes;
+	uint32_t                           slot   = UINT32_MAX;
+	int                                domain = -1;
+
+	// SGPRs [first, first + count) where the instruction at index reads them.
+	int Words(uint32_t index, int first, int count, int depth)
+	{
+		if (depth > kShaderScalarChainDepth || first < 0 || first + count > kShaderScalarLivenessSgprs)
+		{
+			return -1;
+		}
+		const uint32_t writer = ShaderUniqueReachingRangeWrite(m_code, m_cfg, index, first, count);
+		if (writer == UINT32_MAX)
+		{
+			return Add({.op = ShaderScalarChainOp::UserData, .value = static_cast<uint32_t>(first), .at = index, .dwords = count});
+		}
+		const auto& inst = m_code.GetInstructions().At(writer);
+		return inst.dst.type == ShaderOperandType::Sgpr ? MemoryLoad(writer, first - inst.dst.register_id, count, depth + 1) : -1;
+	}
+
+private:
+	int Add(const ShaderScalarChainNode& node)
+	{
+		nodes.push_back(node);
+		return static_cast<int>(nodes.size()) - 1;
+	}
+
+	// The value of a one-dword operand where the instruction at index reads it.
+	int Value(uint32_t index, const ShaderOperand& operand, int depth)
+	{
+		if (ShaderOperandIsPlainConstant(operand))
+		{
+			return Add({.op = ShaderScalarChainOp::Constant, .value = operand.constant.u});
+		}
+		if (depth > kShaderScalarChainDepth || !ShaderIsOneDwordScalarRegister(operand))
+		{
+			return -1;
+		}
+		const uint32_t writer = ShaderUniqueReachingWrite(m_code, m_cfg, index, operand);
+		if (writer == UINT32_MAX)
+		{
+			return operand.type == ShaderOperandType::Sgpr
+			           ? Add({.op = ShaderScalarChainOp::UserData, .value = static_cast<uint32_t>(operand.register_id), .at = index})
+			           : -1;
+		}
+		const auto& inst = m_code.GetInstructions().At(writer);
+		const int   word = ShaderDestinationWord(inst.dst, operand);
+		if (word < 0)
+		{
+			return -1;
+		}
+		if (inst.type == ShaderInstructionType::SMovB32 && inst.src_num == 1)
+		{
+			return Value(writer, inst.src[0], depth + 1);
+		}
+		if (inst.type == ShaderInstructionType::SLshlB32 && inst.src_num == 2 && ShaderOperandIsPlainConstant(inst.src[1]) &&
+		    inst.src[1].constant.u < 32u)
+		{
+			const int source = Value(writer, inst.src[0], depth + 1);
+			return source < 0 ? -1 : Add({.op = ShaderScalarChainOp::ShiftLeft, .value = inst.src[1].constant.u, .source = source});
+		}
+		return MemoryLoad(writer, word, 1, depth + 1);
+	}
+
+	// The SOFFSET of an S_BUFFER_LOAD. An S_MUL_I32 of an SGPR by a constant
+	// stride makes it the record index the read walks; one read walks one index.
+	int BufferOffset(uint32_t index, const ShaderOperand& operand, int depth)
+	{
+		const uint32_t writer =
+		    ShaderIsOneDwordScalarRegister(operand) ? ShaderUniqueReachingWrite(m_code, m_cfg, index, operand) : UINT32_MAX;
+		if (writer == UINT32_MAX || m_code.GetInstructions().At(writer).type != ShaderInstructionType::SMulI32)
+		{
+			return Value(index, operand, depth);
+		}
+		const auto& mul    = m_code.GetInstructions().At(writer);
+		const int   stride = mul.src_num != 2 ? -1 : (ShaderOperandIsPlainConstant(mul.src[1]) ? 1 : (ShaderOperandIsPlainConstant(mul.src[0]) ? 0 : -1));
+		if (stride < 0 || mul.src[stride].constant.u == 0 || !ShaderIsOneDwordScalarRegister(mul.src[1 - stride]) ||
+		    ShaderDestinationWord(mul.dst, operand) != 0 || (slot != UINT32_MAX && slot != writer))
+		{
+			return -1;
+		}
+		slot = writer;
+		return Add({.op = ShaderScalarChainOp::RecordIndex, .value = mul.src[stride].constant.u});
+	}
+
+	const ShaderCode&             m_code;
+	const ShaderControlFlowGraph& m_cfg;
+};
+
+bool ShaderEvalScalarChain(const std::vector<ShaderScalarChainNode>& nodes, int node, uint32_t record, const HW::UserSgprInfo& user_sgpr,
+                           uint16_t srt_size_dw, int user_data_register_base, const std::vector<std::bitset<106>>& entry_values,
+                           uint32_t* words)
+{
+	EXIT_IF(node < 0 || node >= static_cast<int>(nodes.size()) || words == nullptr);
+	const auto& n    = nodes[node];
+	const auto  eval = [&](int child, uint32_t* out)
+	{ return ShaderEvalScalarChain(nodes, child, record, user_sgpr, srt_size_dw, user_data_register_base, entry_values, out); };
+	switch (n.op)
+	{
+		case ShaderScalarChainOp::Constant: words[0] = n.value; return true;
+		case ShaderScalarChainOp::RecordIndex: words[0] = record * n.value; return true;
+		case ShaderScalarChainOp::ShiftLeft:
+			if (!eval(n.source, words))
+			{
+				return false;
+			}
+			words[0] <<= n.value;
+			return true;
+		case ShaderScalarChainOp::UserData:
+			for (int word = 0; word < n.dwords; ++word)
+			{
+				const int reg  = static_cast<int>(n.value) + word;
+				const int user = reg - user_data_register_base;
+				if (n.at >= entry_values.size() || reg >= kShaderScalarLivenessSgprs || !entry_values[n.at].test(static_cast<size_t>(reg)) ||
+				    user < 0 || user >= static_cast<int>(srt_size_dw) || user >= HW::UserSgprInfo::SGPRS_MAX)
+				{
+					return false;
+				}
+				words[word] = user_sgpr.value[user];
+			}
+			return true;
+		case ShaderScalarChainOp::Load:
+		{
+			uint32_t pointer[2] = {};
+			if (!eval(n.source, pointer))
+			{
+				return false;
+			}
+			const uint64_t base = ((static_cast<uint64_t>(pointer[1]) & 0xffffu) << 32u) | pointer[0];
+			return ShaderSnapshotGuestDescriptorTable((base + static_cast<int64_t>(n.imm)) & ~uint64_t {3}, n.dwords, words);
+		}
+		case ShaderScalarChainOp::BufferLoad:
+		{
+			// Out of range the load writes nothing (the register keeps its value): no value for this draw.
+			ShaderBufferResource vsharp {};
+			uint32_t             offset = 0;
+			if (!eval(n.source, vsharp.fields) || !eval(n.offset, &offset))
+			{
+				return false;
+			}
+			const int64_t  start = static_cast<int64_t>(offset) + n.imm;
+			const uint64_t bytes = ShaderBufferByteSize(vsharp.Stride(), vsharp.NumRecords());
+			if (start < 0 || static_cast<uint64_t>(start) + static_cast<uint64_t>(n.dwords) * sizeof(uint32_t) > bytes)
+			{
+				return false;
+			}
+			return ShaderSnapshotGuestDescriptorTable((vsharp.Base48() + static_cast<uint64_t>(start)) & ~uint64_t {3}, n.dwords, words);
+		}
+	}
+	return false;
+}
+
+static void ShaderAddHeapDescriptorRead(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t index, bool sampler,
+                                        std::vector<ShaderHeapDescriptorRead>* reads)
+{
+	const auto& inst   = code.GetInstructions().At(index);
+	const int   src    = sampler ? 2 : 1;
+	const int   dwords = sampler ? 4 : 8;
+	if (inst.src_num <= src || inst.src[src].type != ShaderOperandType::Sgpr || inst.src[src].size != dwords)
+	{
+		return;
+	}
+	const uint32_t load = ShaderUniqueReachingRangeWrite(code, cfg, index, inst.src[src].register_id, dwords);
+	if (load == UINT32_MAX)
+	{
+		return;
+	}
+	const auto& sload = code.GetInstructions().At(load);
+	const auto  type  = sampler ? ShaderInstructionType::SBufferLoadDwordx4 : ShaderInstructionType::SBufferLoadDwordx8;
+	if (sload.type != type || sload.dst.type != ShaderOperandType::Sgpr || sload.dst.register_id != inst.src[src].register_id)
+	{
+		return;
+	}
+	ShaderScalarChainBuilder builder(code, cfg);
+	if (builder.MemoryLoad(load, 0, dwords, 0) < 0)
+	{
+		return;
+	}
+	reads->push_back(ShaderHeapDescriptorRead {index, load, sampler, builder.slot, builder.domain, std::move(builder.nodes)});
+}
+
+std::vector<ShaderHeapDescriptorRead> ShaderFindHeapDescriptorReads(const ShaderCode& code)
+{
+	std::vector<ShaderHeapDescriptorRead> reads;
+	const auto&                           instructions = code.GetInstructions();
+	if (!ShaderIndexInstructions(code).has_image_reads)
+	{
+		return reads;
+	}
+	const auto cfg = ShaderBuildControlFlowGraph(code);
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto type = instructions.At(index).type;
+		if (!ShaderInstructionReadsImageResource(type))
+		{
+			continue;
+		}
+		ShaderAddHeapDescriptorRead(code, cfg, index, false, &reads);
+		if (ShaderInstructionUsesImageSampler(type))
+		{
+			ShaderAddHeapDescriptorRead(code, cfg, index, true, &reads);
+		}
+	}
+	return reads;
+}
+
+const std::vector<ShaderHeapDescriptorRead>& ShaderCodeResourceMemo::HeapDescriptorReads(const ShaderCode& code) const
+{
+	std::call_once(m_heap_descriptor_reads_once, [&] { m_heap_descriptor_reads = ShaderFindHeapDescriptorReads(code); });
+	return m_heap_descriptor_reads;
+}
+
+// Records a heap read walks for this draw: the indexes whose stride multiple
+// keeps its domain load inside the V#; 1 without a slot, 0 when unknown.
+static uint32_t ShaderHeapRecordCount(const ShaderHeapDescriptorRead& read, const HW::UserSgprInfo& user_sgpr, uint16_t srt_size_dw,
+                                      int user_data_register_base, const std::vector<std::bitset<106>>& entry_values)
+{
+	if (read.slot == UINT32_MAX)
+	{
+		return 1;
+	}
+	const auto&          load = read.nodes[read.domain];
+	ShaderBufferResource vsharp {};
+	if (!ShaderEvalScalarChain(read.nodes, load.source, 0, user_sgpr, srt_size_dw, user_data_register_base, entry_values, vsharp.fields))
+	{
+		return 0;
+	}
+	const uint64_t bytes  = ShaderBufferByteSize(vsharp.Stride(), vsharp.NumRecords());
+	const uint64_t stride = read.nodes[load.offset].value;
+	const int64_t  first  = static_cast<int64_t>(load.imm) + static_cast<int64_t>(load.dwords) * 4;
+	if (load.imm < 0 || bytes < static_cast<uint64_t>(first))
+	{
+		return 0;
+	}
+	return static_cast<uint32_t>(std::min<uint64_t>((bytes - static_cast<uint64_t>(first)) / stride + 1u, UINT32_MAX));
+}
+
+// The S# of a heap read: the emitter bakes sampler state, so every record the
+// read can reach must load the same words; false otherwise.
+static bool ShaderHeapSampler(const ShaderHeapDescriptorRead& read, uint32_t count, const HW::UserSgprInfo& user_sgpr,
+                              uint16_t srt_size_dw, int user_data_register_base, const std::vector<std::bitset<106>>& entry_values,
+                              ShaderSamplerResource* sampler)
+{
+	const int root = static_cast<int>(read.nodes.size()) - 1;
+	for (uint32_t record = 0; record < count; ++record)
+	{
+		std::array<uint32_t, 8> words {};
+		if (!ShaderEvalScalarChain(read.nodes, root, record, user_sgpr, srt_size_dw, user_data_register_base, entry_values, words.data()))
+		{
+			return false;
+		}
+		ShaderSamplerResource resource {};
+		std::copy_n(words.begin(), 4, resource.fields);
+		if (record > 0 && !ShaderSamplerResourcesEqual(resource, *sampler))
+		{
+			return false;
+		}
+		*sampler = resource;
+	}
+	return true;
+}
+
+static State::ImageSampleOperation ShaderHeapSampleOperation(const ShaderInstruction& inst)
+{
+	return ShaderInstructionUsesImageSampler(inst.type) ? ShaderInstructionSamplerOperation(inst.type) : State::ImageSampleOperation::Regular;
+}
+
+// The T#s of a heap read, one per record. The image emitter bakes the shape,
+// numeric class and sample operation of the one descriptor it resolves, so
+// every record must agree with record 0 on them; false otherwise, or when a
+// record holds no image.
+static bool ShaderHeapTextures(const ShaderInstruction& inst, const ShaderHeapDescriptorRead& read, uint32_t count,
+                               const HW::UserSgprInfo& user_sgpr, uint16_t srt_size_dw, int user_data_register_base,
+                               const std::vector<std::bitset<106>>& entry_values, std::vector<ShaderTextureResource>* textures)
+{
+	ShaderGen5SampledTextureShape instruction_shape {};
+	const bool shape_known   = ShaderGen5SampledTextureShapeForMimgDimension(inst.mimg_dimension, &instruction_shape);
+	const auto texture_class = [&](const ShaderTextureResource& texture)
+	{
+		return std::tuple(shape_known ? instruction_shape : ShaderGen5SampledTextureShapeForType(texture.Type()),
+		                  ShaderTextureSampleOperation(texture, ShaderHeapSampleOperation(inst)),
+		                  VulkanGen5ImageNumericType(texture.Format()));
+	};
+	const int root = static_cast<int>(read.nodes.size()) - 1;
+	for (uint32_t record = 0; record < count; ++record)
+	{
+		ShaderTextureResource texture {};
+		if (!ShaderEvalScalarChain(read.nodes, root, record, user_sgpr, srt_size_dw, user_data_register_base, entry_values, texture.fields) ||
+		    !ShaderGen5TextureTypeIsImage(texture.Type()) ||
+		    (shape_known && !ShaderGen5InstructionShapeAppliesToType(texture.Type(), instruction_shape)) ||
+		    (record > 0 && texture_class(texture) != texture_class(textures->front())))
+		{
+			return false;
+		}
+		textures->push_back(texture);
+	}
+	return true;
+}
+
+// One texture per record, never shared between records that load the same
+// words: the module then depends on the record count, not on the draw's data.
+static void ShaderBindHeapTextures(const ShaderCode& code, const ShaderHeapDescriptorRead& read,
+                                   const std::vector<ShaderTextureResource>& textures, ShaderBindResources* bind, ShaderParsedUsage* info,
+                                   const HW::UserSgprInfo& user_sgpr)
+{
+	const auto&       instructions = code.GetInstructions();
+	const auto&       inst         = instructions.At(read.instruction);
+	ShaderHeapTexture heap {.consumer_pc = inst.pc, .load_pc = instructions.At(read.load).pc};
+	if (read.slot != UINT32_MAX)
+	{
+		// The record index is the S_MUL_I32 source that is not the stride.
+		const auto& mul = instructions.At(read.slot);
+		heap.slot_pc    = mul.pc;
+		heap.slot_index = ShaderOperandIsPlainConstant(mul.src[1]) ? mul.src[0] : mul.src[1];
+	}
+	ShaderGen5SampledTextureShape shape {};
+	const bool                    shape_known = ShaderGen5SampledTextureShapeForMimgDimension(inst.mimg_dimension, &shape);
+	for (uint32_t record = 0; record < textures.size(); ++record)
+	{
+		const int index = bind->textures2D.textures_num;
+		ShaderGetTextureBuffer(&bind->textures2D, nullptr, 16, 0, ShaderTextureUsage::ReadOnly, user_sgpr, textures[record].fields);
+		bind->textures2D.desc[index].sample_operation = ShaderTextureSampleOperation(textures[record], ShaderHeapSampleOperation(inst));
+		bind->textures2D.desc[index].dynamic_sload    = true;
+		if (shape_known)
+		{
+			ShaderSetSampledTextureInstructionShape(&bind->textures2D, index, shape);
+		}
+		info->textures2D_readonly++;
+		heap.record        = record;
+		heap.texture_index = index;
+		bind->heap_textures.Add(heap);
+	}
+}
+
+void ShaderCollectHeapDescriptors(const ShaderCode& code, ShaderBindResources* bind, ShaderParsedUsage* info,
+                                  const HW::UserSgprInfo& user_sgpr, uint16_t srt_size_dw, int user_data_register_base,
+                                  const ShaderScalarFlow& scalar_flow, const ShaderCodeResourceMemo* memo)
+{
+	EXIT_IF(bind == nullptr || info == nullptr);
+	bind->heap_textures.Clear();
+	const auto  direct       = memo == nullptr ? ShaderFindHeapDescriptorReads(code) : std::vector<ShaderHeapDescriptorRead> {};
+	const auto& reads        = memo != nullptr ? memo->HeapDescriptorReads(code) : direct;
+	const auto& instructions = code.GetInstructions();
+	const auto& entry_values = scalar_flow.holding_entry_value;
+	for (const auto& read: reads)
+	{
+		const auto& inst = instructions.At(read.instruction);
+		if ((read.sampler ? ShaderFindImageSamplerDescriptor(inst, *bind, user_data_register_base)
+		                  : ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base)) >= 0)
+		{
+			continue;
+		}
+		const uint32_t                     count = ShaderHeapRecordCount(read, user_sgpr, srt_size_dw, user_data_register_base, entry_values);
+		ShaderSamplerResource              sampler {};
+		std::vector<ShaderTextureResource> textures;
+		const bool                         bound =
+		    count > 0 && count <= kShaderHeapRecordsMax &&
+		    (read.sampler ? ShaderHeapSampler(read, count, user_sgpr, srt_size_dw, user_data_register_base, entry_values, &sampler)
+		                  : ShaderHeapTextures(inst, read, count, user_sgpr, srt_size_dw, user_data_register_base, entry_values, &textures) &&
+		                        bind->textures2D.textures_num + static_cast<int>(count) <= ShaderTextureResources::RES_MAX);
+		if (!bound)
+		{
+			// The image emitter then stops on the unresolved descriptor.
+			KYTY_LOG_LIMIT(Log::Level::Warn, 8,
+			               "WARNING: heap descriptor read not bound: crc=%08" PRIx32 " pc=0x%08" PRIx32 " sampler=%d records=%u\n",
+			               code.GetCrc32(), inst.pc, read.sampler ? 1 : 0, count);
+			continue;
+		}
+		if (read.sampler)
+		{
+			ShaderBindFixedSampler(bind, info, inst, sampler, user_data_register_base);
+		} else
+		{
+			ShaderBindHeapTextures(code, read, textures, bind, info, user_sgpr);
+		}
+	}
+}
+
+namespace {
+
+// Collects every reaching write to SGPRs [reg, reg + dwords) across CFG paths.
+// Returns false if any path reaches function entry or hits a write that does
+// not cover the entire range [reg, reg + dwords) with one allowed heap load.
+bool ShaderCollectReachingBindlessLoads(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t use_index, int reg, int dwords,
+                                        bool sampler, std::vector<uint32_t>* out_loads)
+{
+	out_loads->clear();
+	const auto& instructions = code.GetInstructions();
+	const auto  is_heap_load = [reg, dwords, sampler](const ShaderInstruction& inst)
+	{
+		const bool ok_type = sampler ? (inst.type == ShaderInstructionType::SBufferLoadDwordx4 || inst.type == ShaderInstructionType::SLoadDwordx4)
+		                             : (inst.type == ShaderInstructionType::SBufferLoadDwordx8 || inst.type == ShaderInstructionType::SLoadDwordx8);
+		return ok_type && inst.dst.type == ShaderOperandType::Sgpr && inst.dst.register_id == reg && inst.dst.size == dwords && inst.src_num >= 2;
+	};
+	const auto range_overlaps_write = [reg, dwords](const ShaderInstruction& inst)
+	{
+		return ShaderOperandOverlapsSgprRange(inst.dst, reg, dwords) || ShaderOperandOverlapsSgprRange(inst.dst2, reg, dwords);
+	};
+
+	const uint32_t unique = ShaderUniqueReachingRangeWrite(code, cfg, use_index, reg, dwords);
+	if (unique != UINT32_MAX)
+	{
+		if (!is_heap_load(instructions.At(unique)))
+		{
+			return false;
+		}
+		out_loads->push_back(unique);
+		return true;
+	}
+
+	// Multi-path fallback: walk backward through CFG blocks to collect all reaching writers.
+	const auto block_first = [&cfg](uint32_t b) -> uint32_t { return b == 0u ? 0u : cfg.blocks[b - 1u].last + 1u; };
+	const uint32_t start_block = cfg.BlockAt(instructions.At(use_index).pc);
+	if (start_block == kShaderCfgNone || start_block >= cfg.blocks.size())
+	{
+		return false;
+	}
+	// Scan backward inside the consumer's own block first.
+	for (uint32_t idx = use_index; idx > block_first(start_block);)
+	{
+		--idx;
+		const auto& inst = instructions.At(idx);
+		if (!range_overlaps_write(inst))
+		{
+			continue;
+		}
+		if (!is_heap_load(inst))
+		{
+			return false;
+		}
+		out_loads->push_back(idx);
+		return true;
+	}
+	std::vector<uint32_t> worklist;
+	std::vector<bool>     visited(cfg.blocks.size(), false);
+	for (const uint32_t pred: cfg.blocks[start_block].preds)
+	{
+		if (pred < cfg.blocks.size() && !visited[pred])
+		{
+			visited[pred] = true;
+			worklist.push_back(pred);
+		}
+	}
+	if (worklist.empty())
+	{
+		return false;
+	}
+	while (!worklist.empty())
+	{
+		const uint32_t b = worklist.back();
+		worklist.pop_back();
+		bool found_writer = false;
+		for (uint32_t idx = cfg.blocks[b].last + 1u; idx > block_first(b);)
+		{
+			--idx;
+			const auto& inst = instructions.At(idx);
+			if (!range_overlaps_write(inst))
+			{
+				continue;
+			}
+			if (!is_heap_load(inst))
+			{
+				return false;
+			}
+			if (std::find(out_loads->begin(), out_loads->end(), idx) == out_loads->end())
+			{
+				out_loads->push_back(idx);
+			}
+			found_writer = true;
+			break;
+		}
+		if (found_writer)
+		{
+			continue;
+		}
+		if (cfg.blocks[b].preds.empty())
+		{
+			// Reached function entry without a heap load.
+			return false;
+		}
+		for (const uint32_t pred: cfg.blocks[b].preds)
+		{
+			if (pred < cfg.blocks.size() && !visited[pred])
+			{
+				visited[pred] = true;
+				worklist.push_back(pred);
+			}
+		}
+	}
+	return !out_loads->empty();
+}
+
+// Evaluates the guest heap (base, bytes) of a bindless S_BUFFER_LOAD or S_LOAD.
+bool ShaderResolveBindlessLoadHeap(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t load_index, bool sampler,
+                                   const HW::UserSgprInfo& user_sgpr, uint16_t user_sgpr_count, int user_data_register_base,
+                                   const std::vector<std::bitset<106>>& entry_values, uint64_t* base_out, uint64_t* bytes_out)
+{
+	const auto& sload  = code.GetInstructions().At(load_index);
+	const int   dwords = sampler ? 4 : 8;
+	const bool  buffer = (sload.type == ShaderInstructionType::SBufferLoadDwordx8 || sload.type == ShaderInstructionType::SBufferLoadDwordx4);
+	if (sload.src_num < 2 || sload.src[0].type != ShaderOperandType::Sgpr || sload.src[0].size != (buffer ? 4 : 2))
+	{
+		return false;
+	}
+	// A heap is indexed at run time; a constant offset names one descriptor of a table, which the
+	// static descriptor paths bind.
+	if (int fixed_dw = 0; ShaderGetSmemConstantDwordOffset(sload, &fixed_dw))
+	{
+		return false;
+	}
+	ShaderScalarChainBuilder builder(code, cfg);
+	const int                root = builder.Words(load_index, sload.src[0].register_id, buffer ? 4 : 2, 0);
+	if (root < 0)
+	{
+		return false;
+	}
+	if (buffer)
+	{
+		ShaderBufferResource vsharp {};
+		if (!ShaderEvalScalarChain(builder.nodes, root, 0, user_sgpr, user_sgpr_count, user_data_register_base, entry_values,
+		                           vsharp.fields))
+		{
+			return false;
+		}
+		const uint64_t bytes = ShaderBufferByteSize(vsharp.Stride(), vsharp.NumRecords());
+		if (vsharp.Base48() == 0u || bytes < static_cast<uint64_t>(dwords) * 4u)
+		{
+			return false;
+		}
+		*base_out  = vsharp.Base48();
+		*bytes_out = bytes;
+		return true;
+	}
+	uint32_t ptr[2] = {};
+	if (!ShaderEvalScalarChain(builder.nodes, root, 0, user_sgpr, user_sgpr_count, user_data_register_base, entry_values, ptr))
+	{
+		return false;
+	}
+	const uint64_t base = ((static_cast<uint64_t>(ptr[1]) & 0xffffu) << 32u) | ptr[0];
+	if (base == 0u)
+	{
+		return false;
+	}
+	*base_out  = base;
+	*bytes_out = 0u;
+	return true;
+}
+
+// True when any non-consumer instruction reads [dst_reg, dst_reg + dwords) while reached by load_index.
+bool ShaderBindlessLoadHasNonConsumerReader(const ShaderCode& code, const ShaderControlFlowGraph& cfg, uint32_t load_index, int dst_reg,
+                                            int dwords, const std::unordered_set<uint32_t>& consumer_indices)
+{
+	const auto& instructions = code.GetInstructions();
+	const auto  block_first  = [&cfg](uint32_t b) -> uint32_t { return b == 0u ? 0u : cfg.blocks[b - 1u].last + 1u; };
+	const auto  reads_range  = [dst_reg, dwords](const ShaderInstruction& inst)
+	{
+		for (int s = 0; s < inst.src_num; ++s)
+		{
+			if (ShaderOperandOverlapsSgprRange(inst.src[s], dst_reg, dwords))
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+	const auto overwrites_whole_range = [dst_reg, dwords](const ShaderInstruction& inst)
+	{
+		return inst.dst.type == ShaderOperandType::Sgpr && inst.dst.register_id <= dst_reg &&
+		       inst.dst.register_id + inst.dst.size >= dst_reg + dwords;
+	};
+
+	const uint32_t start_block = cfg.BlockAt(instructions.At(load_index).pc);
+	if (start_block == kShaderCfgNone || start_block >= cfg.blocks.size())
+	{
+		return true;
+	}
+	// Scan remainder of start_block first.
+	for (uint32_t idx = load_index + 1u; idx <= cfg.blocks[start_block].last; ++idx)
+	{
+		const auto& inst = instructions.At(idx);
+		if (reads_range(inst) && consumer_indices.find(idx) == consumer_indices.end())
+		{
+			return true;
+		}
+		if (overwrites_whole_range(inst))
+		{
+			return false;
+		}
+	}
+	std::vector<uint32_t> worklist;
+	std::vector<bool>     visited(cfg.blocks.size(), false);
+	for (const uint32_t succ: cfg.blocks[start_block].succ)
+	{
+		if (succ != kShaderCfgNone && succ < cfg.blocks.size() && !visited[succ])
+		{
+			visited[succ] = true;
+			worklist.push_back(succ);
+		}
+	}
+	while (!worklist.empty())
+	{
+		const uint32_t b = worklist.back();
+		worklist.pop_back();
+		bool killed = false;
+		for (uint32_t idx = block_first(b); idx <= cfg.blocks[b].last; ++idx)
+		{
+			const auto& inst = instructions.At(idx);
+			if (reads_range(inst) && consumer_indices.find(idx) == consumer_indices.end())
+			{
+				return true;
+			}
+			if (overwrites_whole_range(inst))
+			{
+				killed = true;
+				break;
+			}
+		}
+		if (killed)
+		{
+			continue;
+		}
+		for (const uint32_t succ: cfg.blocks[b].succ)
+		{
+			if (succ != kShaderCfgNone && succ < cfg.blocks.size() && !visited[succ])
+			{
+				visited[succ] = true;
+				worklist.push_back(succ);
+			}
+		}
+	}
+	return false;
+}
+
+} // namespace
+
+std::shared_ptr<const ShaderControlFlowGraph> ShaderCodeResourceMemo::ControlFlowGraph(const ShaderCode& code) const
+{
+	{
+		std::shared_lock<std::shared_mutex> lock(m_mutex);
+		if (m_cfg != nullptr)
+		{
+			return m_cfg;
+		}
+	}
+	auto                                cfg = std::make_shared<const ShaderControlFlowGraph>(ShaderBuildControlFlowGraph(code));
+	std::unique_lock<std::shared_mutex> lock(m_mutex);
+	if (m_cfg == nullptr)
+	{
+		m_cfg = std::move(cfg);
+	}
+	return m_cfg;
+}
+
+const ShaderReachingBindlessLoads& ShaderCodeResourceMemo::ReachingBindlessLoads(const ShaderCode& code, uint32_t index, int reg,
+                                                                                 int dwords, bool sampler) const
+{
+	const auto key = std::make_tuple(index, reg, dwords, sampler);
+	{
+		std::shared_lock<std::shared_mutex> lock(m_mutex);
+		if (const auto found = m_reaching_bindless_loads.find(key); found != m_reaching_bindless_loads.end())
+		{
+			return found->second;
+		}
+	}
+	const auto                  cfg = ControlFlowGraph(code);
+	ShaderReachingBindlessLoads reaching;
+	reaching.found = ShaderCollectReachingBindlessLoads(code, *cfg, index, reg, dwords, sampler, &reaching.loads);
+	std::unique_lock<std::shared_mutex> lock(m_mutex);
+	return m_reaching_bindless_loads.emplace(key, std::move(reaching)).first->second;
+}
+
+void ShaderCollectBindlessHeapResources(const ShaderCode& code, ShaderBindResources* bind, const HW::UserSgprInfo& user_sgpr,
+                                        uint16_t user_sgpr_count, int user_data_register_base, const ShaderScalarFlow& scalar_flow,
+                                        const ShaderCodeResourceMemo* memo)
+{
+	EXIT_IF(bind == nullptr);
+	bind->bindless_heap = {};
+	const bool has_image_reads =
+	    memo != nullptr ? memo->InstructionIndices(code).has_image_reads : ShaderIndexInstructions(code).has_image_reads;
+	if (!has_image_reads)
+	{
+		return;
+	}
+	const auto& instructions = code.GetInstructions();
+	const auto& entry_values = scalar_flow.holding_entry_value;
+
+	// Every draw of a program repeats the code-only analyses below; the memo keeps them.
+	std::shared_ptr<const std::vector<int32_t>> storage_origins;
+	const auto                                  storage_descriptor = [&](uint32_t index)
+	{
+		if (memo == nullptr)
+		{
+			return ShaderFindImageStorageTextureDescriptor(code, index, *bind, user_data_register_base);
+		}
+		if (storage_origins == nullptr)
+		{
+			storage_origins = memo->ImageStorageOrigins(code, *bind, user_data_register_base);
+		}
+		return ShaderImageStorageDescriptorWithUsage((*storage_origins)[index], *bind);
+	};
+
+	// Quick pre-check: see if any image-read instruction has an unresolved T# or S#.
+	bool any_unresolved = false;
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto& inst = instructions.At(index);
+		if (!ShaderInstructionReadsImageResource(inst.type) && inst.type != ShaderInstructionType::ImageStore)
+		{
+			continue;
+		}
+		const bool tex_resolved =
+		    ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base) >= 0 ||
+		    storage_descriptor(index) >= 0 ||
+		    ShaderImageReadsZeroResource(*bind, inst) ||
+		    ShaderImageWriteTargetsZeroResource(*bind, inst);
+		const bool needs_sampler = ShaderInstructionUsesImageSampler(inst.type);
+		const bool samp_resolved = !needs_sampler || ShaderFindImageSamplerDescriptor(inst, *bind, user_data_register_base) >= 0;
+		if (!tex_resolved || !samp_resolved)
+		{
+			any_unresolved = true;
+			break;
+		}
+	}
+	if (!any_unresolved)
+	{
+		return;
+	}
+
+	const auto cfg = memo != nullptr ? memo->ControlFlowGraph(code)
+	                                 : std::make_shared<const ShaderControlFlowGraph>(ShaderBuildControlFlowGraph(code));
+	if (!cfg->Structurable())
+	{
+		return;
+	}
+	const auto reaching_loads = [&](uint32_t index, int reg, int dwords, bool sampler, std::vector<uint32_t>* out)
+	{
+		if (memo == nullptr)
+		{
+			return ShaderCollectReachingBindlessLoads(code, *cfg, index, reg, dwords, sampler, out);
+		}
+		const auto& reaching = memo->ReachingBindlessLoads(code, index, reg, dwords, sampler);
+		*out                 = reaching.loads;
+		return reaching.found;
+	};
+
+	uint64_t tex_heap_base   = 0;
+	uint64_t tex_heap_bytes  = 0;
+	bool     has_tex_heap    = false;
+	uint64_t samp_heap_base  = 0;
+	uint64_t samp_heap_bytes = 0;
+	bool     has_samp_heap   = false;
+
+	struct PendingLoad
+	{
+		uint32_t index        = 0;
+		uint32_t pc           = 0;
+		int      dst_register = -1;
+		bool     sampler      = false;
+	};
+	std::vector<PendingLoad>                loads;
+	std::vector<ShaderBindlessHeapConsumer> consumers;
+	std::unordered_set<uint32_t>            consumer_indices;
+
+	const auto add_load = [&](uint32_t load_index, int dst_reg, bool sampler)
+	{
+		const uint32_t pc = instructions.At(load_index).pc;
+		for (const auto& existing: loads)
+		{
+			if (existing.pc == pc)
+			{
+				return;
+			}
+		}
+		loads.push_back({load_index, pc, dst_reg, sampler});
+	};
+
+	for (uint32_t index = 0; index < instructions.Size(); ++index)
+	{
+		const auto& inst = instructions.At(index);
+		if (!ShaderInstructionReadsImageResource(inst.type) && inst.type != ShaderInstructionType::ImageStore)
+		{
+			continue;
+		}
+		const bool tex_resolved =
+		    ShaderFindImageSampledTextureDescriptor(inst, *bind, user_data_register_base) >= 0 ||
+		    storage_descriptor(index) >= 0 ||
+		    ShaderImageReadsZeroResource(*bind, inst) ||
+		    ShaderImageWriteTargetsZeroResource(*bind, inst);
+		const bool needs_sampler = ShaderInstructionUsesImageSampler(inst.type);
+		const bool samp_resolved = !needs_sampler || ShaderFindImageSamplerDescriptor(inst, *bind, user_data_register_base) >= 0;
+		if (tex_resolved && samp_resolved)
+		{
+			continue;
+		}
+
+		std::vector<uint32_t> tex_writers;
+		bool                  bindless_tex = false;
+		// A heap S# is sampled through the heap texture path, so its T# must come from a heap too.
+		if (!tex_resolved || !samp_resolved)
+		{
+			if (inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr || inst.src[1].size != 8)
+			{
+				continue;
+			}
+			if (!reaching_loads(index, inst.src[1].register_id, 8, false, &tex_writers))
+			{
+				continue;
+			}
+			bool all_match = true;
+			for (const uint32_t w: tex_writers)
+			{
+				uint64_t b = 0;
+				uint64_t n = 0;
+				if (!ShaderResolveBindlessLoadHeap(code, *cfg, w, false, user_sgpr, user_sgpr_count, user_data_register_base, entry_values,
+				                                   &b, &n))
+				{
+					all_match = false;
+					break;
+				}
+				if (has_tex_heap && (b != tex_heap_base || n != tex_heap_bytes))
+				{
+					all_match = false;
+					break;
+				}
+				tex_heap_base  = b;
+				tex_heap_bytes = n;
+				has_tex_heap   = true;
+			}
+			if (!all_match)
+			{
+				continue;
+			}
+			bindless_tex = true;
+		}
+
+		std::vector<uint32_t> samp_writers;
+		bool                  bindless_samp = false;
+		if (!samp_resolved)
+		{
+			if (inst.src_num < 3 || inst.src[2].type != ShaderOperandType::Sgpr || inst.src[2].size != 4)
+			{
+				continue;
+			}
+			if (!reaching_loads(index, inst.src[2].register_id, 4, true, &samp_writers))
+			{
+				continue;
+			}
+			bool all_match = true;
+			for (const uint32_t w: samp_writers)
+			{
+				uint64_t b = 0;
+				uint64_t n = 0;
+				if (!ShaderResolveBindlessLoadHeap(code, *cfg, w, true, user_sgpr, user_sgpr_count, user_data_register_base, entry_values,
+				                                   &b, &n))
+				{
+					all_match = false;
+					break;
+				}
+				if (has_samp_heap && (b != samp_heap_base || n != samp_heap_bytes))
+				{
+					all_match = false;
+					break;
+				}
+				samp_heap_base  = b;
+				samp_heap_bytes = n;
+				has_samp_heap   = true;
+			}
+			if (!all_match)
+			{
+				continue;
+			}
+			bindless_samp = true;
+		}
+
+		if (consumers.size() >= ShaderBindlessHeapResources::MAX_CONSUMERS)
+		{
+			continue;
+		}
+		for (const uint32_t w: tex_writers)
+		{
+			add_load(w, inst.src[1].register_id, false);
+		}
+		for (const uint32_t w: samp_writers)
+		{
+			add_load(w, inst.src[2].register_id, true);
+		}
+		consumers.push_back({inst.pc, bindless_tex, bindless_samp});
+		consumer_indices.insert(index);
+	}
+
+	if (consumers.empty() || loads.empty() || loads.size() > ShaderBindlessHeapResources::MAX_LOADS)
+	{
+		return;
+	}
+
+	bind->bindless_heap.used                = true;
+	bind->bindless_heap.descriptor_set_slot = code.GetType() == ShaderType::Compute ? 1u : 3u;
+	bind->bindless_heap.texture_heap_base   = tex_heap_base;
+	bind->bindless_heap.texture_heap_bytes  = tex_heap_bytes;
+	bind->bindless_heap.sampler_heap_base   = samp_heap_base;
+	bind->bindless_heap.sampler_heap_bytes  = samp_heap_bytes;
+	bind->bindless_heap.uses_texture_heap   = has_tex_heap;
+	bind->bindless_heap.uses_sampler_heap   = has_samp_heap;
+	bool has_storage_write                  = false;
+	for (const uint32_t idx: consumer_indices)
+	{
+		if (instructions.At(idx).type == ShaderInstructionType::ImageStore)
+		{
+			has_storage_write = true;
+			break;
+		}
+	}
+	bind->bindless_heap.uses_storage_write  = has_storage_write;
+	for (const auto& l: loads)
+	{
+		const int  dwords        = l.sampler ? 4 : 8;
+		const bool skip_raw_load = !ShaderBindlessLoadHasNonConsumerReader(code, *cfg, l.index, l.dst_register, dwords, consumer_indices);
+		bind->bindless_heap.loads.Add({l.pc, l.dst_register, l.sampler, skip_raw_load});
+	}
+	for (const auto& c: consumers)
+	{
+		bind->bindless_heap.consumers.Add(c);
+	}
 }
 
 // Follows each V# dword of a buffer consumer back, through the only write
@@ -2977,7 +5531,7 @@ std::vector<ShaderNestedTableLoad> ShaderFindNestedTableLoads(const ShaderCode& 
 			continue;
 		}
 		ShaderPartitionGsUserDataLoad(code, cfg, candidate.index, instructions.At(candidate.index), candidate.offset_dw, 0,
-		                              candidate.dwords, true, &load.loads);
+		                              candidate.dwords, ShaderGsUserDataBufferPolicy::All, &load.loads);
 		if (!load.loads.empty())
 		{
 			nested.push_back(std::move(load));
@@ -3014,8 +5568,15 @@ void ShaderBindGsUserDataDescriptors(const ShaderCode& code, const std::vector<S
 	{
 		table_dwords = std::max(table_dwords, static_cast<uint32_t>(load.offset_dw + load.block.dst.size));
 	}
-	std::vector<uint32_t> table(table_dwords);
-	if (table_address == 0 || !ShaderSnapshotGuestDescriptorTable(table_address, table_dwords, &table))
+	std::array<uint32_t, 64> stack_table {};
+	std::vector<uint32_t>    heap_table;
+	uint32_t*                table_words = stack_table.data();
+	if (table_dwords > stack_table.size())
+	{
+		heap_table.resize(table_dwords);
+		table_words = heap_table.data();
+	}
+	if (table_address == 0 || !ShaderSnapshotGuestDescriptorTable(table_address, table_dwords, table_words))
 	{
 		EXIT("unreadable GS user-data table: address=0x%016" PRIx64 " dwords=%u\n", table_address, table_dwords);
 	}
@@ -3024,14 +5585,73 @@ void ShaderBindGsUserDataDescriptors(const ShaderCode& code, const std::vector<S
 	{
 		for (const auto& load: loads)
 		{
-			if (ShaderDescriptorLoadInPass(load.use, pass) &&
-			    !ShaderAddDynamicScalarResource(code, bind, info, load.block, load.offset_dw, load.use, user_sgpr, table.data(),
+			if (!ShaderDescriptorLoadInPass(load.use, pass))
+			{
+				continue;
+			}
+			const bool is_storage       = load.use.kind == ShaderDynamicSLoadResourceKind::StorageBuffer;
+			const int  prev_buffers_num = bind->storage_buffers.buffers_num;
+			if (!ShaderAddDynamicScalarResource(code, bind, info, load.block, load.offset_dw, load.use, user_sgpr, table_words,
 			                                    code.GetInstructions().Size(), memo))
 			{
+				if (is_storage)
+				{
+					// Leave overflow storage descriptors on the runtime guest-address path.
+					continue;
+				}
 				EXIT("unable to materialize GS user-data descriptor: pc=0x%08" PRIx32 " offset_dw=%d dwords=%d kind=%u textures=%d "
 				     "samplers=%d\n",
 				     load.block.pc, load.offset_dw, load.block.dst.size, static_cast<unsigned>(load.use.kind),
 				     bind->textures2D.textures_num, bind->samplers.samplers_num);
+			}
+			if (!is_storage)
+			{
+				continue;
+			}
+			int storage_index = -1;
+			for (uint32_t mapping = bind->dynamic_sloads.records.Size(); mapping-- > first_record;)
+			{
+				const auto& rec = bind->dynamic_sloads.records.At(mapping);
+				if (rec.kind == ShaderDynamicSLoadResourceKind::StorageBuffer && rec.instruction_pc == load.block.pc &&
+				    rec.offset_dw == load.offset_dw)
+				{
+					storage_index = rec.resource_index;
+					break;
+				}
+			}
+			if (storage_index < 0 || storage_index >= bind->storage_buffers.buffers_num)
+			{
+				continue;
+			}
+			auto& s = bind->storage_buffers;
+			if (bind->storage_buffers.buffers_num != prev_buffers_num && storage_index == prev_buffers_num)
+			{
+				s.accesses[storage_index]                = ShaderStorageAccess::Raw;
+				s.unknown_reasons[storage_index]         = ShaderStorageUnknownReason::None;
+				s.code_available[storage_index]          = true;
+				s.exact_matches[storage_index]           = true;
+				s.decoded_unknown[storage_index]         = false;
+				s.indirect_descriptor_use[storage_index] = false;
+				s.raw_vmem_oob_guarded[storage_index]    = load.use.raw_vmem_oob_guarded;
+				s.raw_smem_use[storage_index]            = load.use.raw_smem_use;
+				s.raw_smem_dynamic_offset[storage_index] = load.use.raw_smem_use;
+				s.raw_tbuffer_use[storage_index]         = false;
+				s.dword_loads_only[storage_index]        = load.use.dword_loads_only;
+				s.format_loads_only[storage_index]       = false;
+			} else
+			{
+				if (s.accesses[storage_index] == ShaderStorageAccess::Unknown)
+				{
+					s.accesses[storage_index] = ShaderStorageAccess::Raw;
+				} else if (s.accesses[storage_index] == ShaderStorageAccess::Typed)
+				{
+					s.accesses[storage_index] = ShaderStorageAccess::Mixed;
+				}
+				s.raw_vmem_oob_guarded[storage_index]    = s.raw_vmem_oob_guarded[storage_index] || load.use.raw_vmem_oob_guarded;
+				s.raw_smem_use[storage_index]            = s.raw_smem_use[storage_index] || load.use.raw_smem_use;
+				s.raw_smem_dynamic_offset[storage_index] = s.raw_smem_dynamic_offset[storage_index] || load.use.raw_smem_use;
+				s.dword_loads_only[storage_index]        = s.dword_loads_only[storage_index] && load.use.dword_loads_only;
+				s.format_loads_only[storage_index]       = false;
 			}
 		}
 	}
@@ -3055,35 +5675,247 @@ static bool ShaderStorageBufferStaticallyBound(const ShaderStorageResources& res
 	return false;
 }
 
-// The four words of a V# whose SGPRs each hold a user-data word on every path
-// to the consumer, in an order other than the user data itself.
-static bool ShaderAssembledDescriptorWords(const ShaderOperand& descriptor, const ShaderSgprEntrySources& sources,
-                                           const HW::UserSgprInfo& user_sgpr, int user_sgpr_num, int user_data_register_base,
-                                           std::array<uint32_t, 4>* words)
+// The user-data dword an SGPR holds at an instruction through entry copies.
+static bool ShaderEntryUserWord(const ShaderSgprEntrySources& sources, int reg, const HW::UserSgprInfo& user_sgpr, int user_sgpr_num,
+                                int user_data_register_base, uint32_t* value)
+{
+	if (reg < 0 || reg >= kShaderScalarLivenessSgprs)
+	{
+		return false;
+	}
+	const int source    = sources[static_cast<size_t>(reg)];
+	const int user_word = source - user_data_register_base;
+	if (source == kShaderSgprNoEntrySource || user_word < 0 || user_word >= user_sgpr_num || user_word >= HW::UserSgprInfo::SGPRS_MAX)
+	{
+		return false;
+	}
+	*value = user_sgpr.value[user_word];
+	return true;
+}
+
+// What a bind-time scalar value is computed from: the program, its reaching
+// writes and the draw's user data.
+struct ShaderBindScalarScope
+{
+	const ShaderCode&                          code;
+	const ShaderCodeResourceMemo*              memo;
+	std::optional<ShaderControlFlowGraph>*     cfg;
+	const std::vector<ShaderSgprEntrySources>& sources;
+	const HW::UserSgprInfo&                    user_sgpr;
+	int                                        user_sgpr_num;
+	int                                        user_data_register_base;
+};
+
+// A V# word's chain is a few instructions long; a longer one is refused rather than walked.
+constexpr int kShaderBindScalarDepthMax = 16;
+
+static bool ShaderBindScalarValue(const ShaderBindScalarScope& scope, uint32_t index, int reg, int depth, uint32_t* value);
+
+// The scalar register number of an operand's first dword: SGPRs, then the VCC halves.
+static int ShaderBindScalarRegister(const ShaderOperand& operand)
+{
+	switch (operand.type)
+	{
+		case ShaderOperandType::Sgpr: return operand.register_id;
+		case ShaderOperandType::VccLo: return kShaderSgprVccLo;
+		case ShaderOperandType::VccHi: return kShaderSgprVccHi;
+		default: return -1;
+	}
+}
+
+static bool ShaderBindScalarOperand(const ShaderBindScalarScope& scope, uint32_t index, const ShaderOperand& operand, int depth,
+                                    uint32_t* value)
+{
+	if (ShaderOperandIsPlainConstant(operand))
+	{
+		*value = operand.constant.u;
+		return true;
+	}
+	const int reg = ShaderBindScalarRegister(operand);
+	return reg >= 0 && operand.size == 1 && ShaderBindScalarValue(scope, index, reg, depth + 1, value);
+}
+
+
+// The dword `part` of an S_LOAD's result, read from guest memory as the draw
+// binds. RDNA2 ISA scalar memory addressing: base + inst_offset + the SGPR or
+// constant offset, all in bytes, with the two LSBs ignored.
+static bool ShaderBindScalarLoad(const ShaderBindScalarScope& scope, uint32_t write, int part, int depth, uint32_t* value)
+{
+	const auto& inst    = scope.code.GetInstructions().At(write);
+	uint32_t    base_lo = 0;
+	uint32_t    base_hi = 0;
+	uint32_t    offset  = 0;
+	if (inst.src_num < 2 || inst.src[0].type != ShaderOperandType::Sgpr || inst.src[0].size != 2 ||
+	    !ShaderBindScalarValue(scope, write, inst.src[0].register_id, depth + 1, &base_lo) ||
+	    !ShaderBindScalarValue(scope, write, inst.src[0].register_id + 1, depth + 1, &base_hi) ||
+	    !ShaderBindScalarOperand(scope, write, inst.src[1], depth, &offset))
+	{
+		return false;
+	}
+	const uint64_t table       = ((static_cast<uint64_t>(base_hi) & 0xffffu) << 32u) | base_lo;
+	const int64_t  byte_offset = static_cast<int64_t>(offset) + inst.smem_imm_offset;
+	if (table == 0 || byte_offset < 0)
+	{
+		return false;
+	}
+	const uint64_t address = ((table + static_cast<uint64_t>(byte_offset)) & ~uint64_t {3}) + static_cast<uint64_t>(part) * 4u;
+	return ShaderSnapshotGuestDescriptorTable(address, 1, value);
+}
+
+// RDNA2 ISA: VALU, memory instructions, waits, prefetches and moves never write SCC.
+static bool ShaderInstructionLeavesScc(ShaderInstructionType type)
+{
+	return ShaderInstructionTypeStartsWith(type, "V") || ShaderInstructionTypeStartsWith(type, "Buffer") ||
+	       ShaderInstructionTypeStartsWith(type, "TBuffer") || ShaderInstructionTypeStartsWith(type, "Image") ||
+	       ShaderInstructionTypeStartsWith(type, "Ds") || ShaderInstructionTypeStartsWith(type, "SLoad") ||
+	       ShaderInstructionTypeStartsWith(type, "SBufferLoad") || type == ShaderInstructionType::SWaitcnt ||
+	       type == ShaderInstructionType::SInstPrefetch ||
+	       type == ShaderInstructionType::SMovB32 || type == ShaderInstructionType::SMovB64 ||
+	       type == ShaderInstructionType::SMovkI32 || type == ShaderInstructionType::SBitset1B32;
+}
+
+// The SCC an S_ADDC_U32 reads: the carry of the nearest S_ADD_U32 before it,
+// with no branch target and only SCC-preserving instructions in between.
+static bool ShaderBindScalarCarry(const ShaderBindScalarScope& scope, uint32_t addc, int depth, uint32_t* carry)
+{
+	const auto& instructions = scope.code.GetInstructions();
+	const auto& labels       = scope.code.GetLabels();
+	for (uint32_t at = addc; at-- > 0;)
+	{
+		const uint32_t entered = instructions.At(at + 1u).pc;
+		if (std::any_of(labels.begin(), labels.end(), [&](const ShaderLabel& label) { return !label.IsDisabled() && label.GetDst() == entered; }))
+		{
+			return false;
+		}
+		const auto& inst = instructions.At(at);
+		if (inst.type == ShaderInstructionType::SAddU32)
+		{
+			uint32_t a = 0;
+			uint32_t b = 0;
+			if (inst.src_num != 2 || !ShaderBindScalarOperand(scope, at, inst.src[0], depth, &a) ||
+			    !ShaderBindScalarOperand(scope, at, inst.src[1], depth, &b))
+			{
+				return false;
+			}
+			*carry = static_cast<uint32_t>((static_cast<uint64_t>(a) + b) >> 32u);
+			return true;
+		}
+		if (!ShaderInstructionLeavesScc(inst.type))
+		{
+			return false;
+		}
+	}
+	return false;
+}
+
+// The dword `reg` holds after the instruction at `write`, for the scalar ALU
+// operations and loads that build V# words (RDNA2 ISA SOP1, SOP2, SMEM).
+static bool ShaderBindScalarResult(const ShaderBindScalarScope& scope, uint32_t write, int reg, int depth, uint32_t* value)
+{
+	const auto& inst   = scope.code.GetInstructions().At(write);
+	const int   first  = ShaderBindScalarRegister(inst.dst);
+	const int   part   = reg - first;
+	const int   dwords = inst.type == ShaderInstructionType::SLoadDword ? 1 : ShaderScalarLoadDwords(inst.type);
+	if (first < 0 || part < 0)
+	{
+		return false;
+	}
+	if (dwords != 0)
+	{
+		return part < dwords && ShaderBindScalarLoad(scope, write, part, depth, value);
+	}
+	uint32_t a = 0;
+	uint32_t b = 0;
+	if (part != 0 || inst.dst.size != 1 || inst.src_num < 1 || inst.src_num > 2 || !ShaderBindScalarOperand(scope, write, inst.src[0], depth, &a) ||
+	    (inst.src_num == 2 && !ShaderBindScalarOperand(scope, write, inst.src[1], depth, &b)))
+	{
+		return false;
+	}
+	const bool unary = inst.src_num == 1;
+	uint32_t   carry = 0;
+	switch (inst.type)
+	{
+		case ShaderInstructionType::SMovB32:
+		case ShaderInstructionType::SMovkI32: *value = a; return unary;
+		case ShaderInstructionType::SAndB32: *value = a & b; return !unary;
+		case ShaderInstructionType::SOrB32: *value = a | b; return !unary;
+		case ShaderInstructionType::SAndn2B32: *value = a & ~b; return !unary;
+		case ShaderInstructionType::SLshlB32: *value = a << (b & 31u); return !unary;
+		case ShaderInstructionType::SLshrB32: *value = a >> (b & 31u); return !unary;
+		case ShaderInstructionType::SAddU32:
+		case ShaderInstructionType::SAddI32: *value = a + b; return !unary;
+		case ShaderInstructionType::SSubU32:
+		case ShaderInstructionType::SSubI32: *value = a - b; return !unary;
+		case ShaderInstructionType::SLshl1AddU32: *value = (a << 1u) + b; return !unary;
+		case ShaderInstructionType::SLshl2AddU32: *value = (a << 2u) + b; return !unary;
+		case ShaderInstructionType::SLshl3AddU32: *value = (a << 3u) + b; return !unary;
+		case ShaderInstructionType::SLshl4AddU32: *value = (a << 4u) + b; return !unary;
+		// D.u = ((1 << S0.u[4:0]) - 1) << S1.u[4:0].
+		case ShaderInstructionType::SBfmB32: *value = ((uint32_t {1} << (a & 31u)) - 1u) << (b & 31u); return !unary;
+		// D.u[S0.u[4:0]] = 1; the decoder passes D's previous value as S1.
+		case ShaderInstructionType::SBitset1B32: *value = b | (uint32_t {1} << (a & 31u)); return !unary;
+		case ShaderInstructionType::SAddcU32:
+			if (unary || !ShaderBindScalarCarry(scope, write, depth, &carry))
+			{
+				return false;
+			}
+			*value = a + b + carry;
+			return true;
+		default: return false;
+	}
+}
+
+// The value scalar register `reg` holds at `index` on every path: an entry
+// user-data word, or what the one write reaching it computes from user data,
+// constants and parameter-table dwords read as the draw binds.
+static bool ShaderBindScalarValue(const ShaderBindScalarScope& scope, uint32_t index, int reg, int depth, uint32_t* value)
+{
+	if (depth > kShaderBindScalarDepthMax || index >= scope.sources.size() || reg < 0 || reg > kShaderSgprVccHi)
+	{
+		return false;
+	}
+	if (ShaderEntryUserWord(scope.sources[index], reg, scope.user_sgpr, scope.user_sgpr_num, scope.user_data_register_base, value))
+	{
+		return true;
+	}
+	if (scope.memo == nullptr && !scope.cfg->has_value())
+	{
+		scope.cfg->emplace(ShaderBuildControlFlowGraph(scope.code));
+	}
+	const uint32_t write = scope.memo != nullptr ? scope.memo->UniqueSgprWrite(scope.code, index, reg)
+	                                             : ShaderUniqueReachingSgprWrite(scope.code, **scope.cfg, index, reg);
+	return write != UINT32_MAX && write < scope.sources.size() && ShaderBindScalarResult(scope, write, reg, depth, value);
+}
+
+// The four words of a V# whose SGPRs each hold, on every path to the
+// consumer, a value known as the draw binds (ShaderBindScalarValue); identity
+// tells whether they are the user data at the V#'s own registers.
+static bool ShaderAssembledDescriptorWords(const ShaderBindScalarScope& scope, uint32_t index, const ShaderOperand& descriptor,
+                                           std::array<uint32_t, 4>* words, bool* identity_out)
 {
 	bool identity = true;
 	for (int word = 0; word < 4; ++word)
 	{
-		const int reg = descriptor.register_id + word;
-		if (reg < 0 || reg >= kShaderScalarLivenessSgprs)
+		const int reg   = descriptor.register_id + word;
+		auto*     value = &(*words)[static_cast<size_t>(word)];
+		if (ShaderEntryUserWord(scope.sources[index], reg, scope.user_sgpr, scope.user_sgpr_num, scope.user_data_register_base, value))
+		{
+			identity = identity && scope.sources[index][static_cast<size_t>(reg)] == reg;
+			continue;
+		}
+		if (!ShaderBindScalarValue(scope, index, reg, 0, value))
 		{
 			return false;
 		}
-		const int source    = sources[static_cast<size_t>(reg)];
-		const int user_word = source - user_data_register_base;
-		if (source == kShaderSgprNoEntrySource || user_word < 0 || user_word >= user_sgpr_num ||
-		    user_word >= HW::UserSgprInfo::SGPRS_MAX)
-		{
-			return false;
-		}
-		identity          = identity && source == reg;
-		(*words)[static_cast<size_t>(word)] = user_sgpr.value[user_word];
+		identity = false;
 	}
-	return !identity;
+	*identity_out = identity;
+	return true;
 }
 
-// One storage resource per distinct descriptor and V# register; a store or
-// atomic through any consumer makes it writable.
+// One storage resource per distinct 4-word V# descriptor; assembled consumers
+// materialize metadata by resource index, so the same V# loaded into different
+// SGPRs shares one binding. A store or atomic through any consumer makes it writable.
 static int ShaderAddAssembledStorageResource(ShaderStorageResources* resources, const std::array<uint32_t, 4>& words, int api_register,
                                              bool writes, bool typed)
 {
@@ -3095,8 +5927,7 @@ static int ShaderAddAssembledStorageResource(ShaderStorageResources* resources, 
 	const auto access = typed ? ShaderStorageAccess::Typed : ShaderStorageAccess::Raw;
 	for (int i = 0; i < resources->buffers_num; ++i)
 	{
-		if (resources->dynamic_sload[i] && resources->start_register[i] == api_register &&
-		    ShaderStorageResourcesEqual(resources->buffers[i], resource))
+		if (ShaderStorageResourcesEqual(resources->buffers[i], resource))
 		{
 			if (writes)
 			{
@@ -3124,6 +5955,9 @@ static int ShaderAddAssembledStorageResource(ShaderStorageResources* resources, 
 	resources->start_register[index]  = api_register;
 	resources->extended[index]        = false;
 	resources->dynamic_sload[index]   = true;
+	// Every buffer consumer range-checks its V# in SPIR-V, so a descriptor with no
+	// records binds the empty carrier instead of a guest range.
+	resources->raw_vmem_oob_guarded[index] = true;
 	return index;
 }
 
@@ -3161,6 +5995,8 @@ void ShaderCollectAssembledBufferDescriptors(const ShaderCode& code, ShaderBindR
 	const auto& instructions = code.GetInstructions();
 	const ShaderInstructionIndices direct       = memo == nullptr ? ShaderIndexInstructions(code) : ShaderInstructionIndices {};
 	const auto&                    indices      = memo != nullptr ? memo->InstructionIndices(code) : direct;
+	std::optional<ShaderControlFlowGraph> cfg;
+	const ShaderBindScalarScope           scope {code, memo, &cfg, sources, user_sgpr, user_sgpr_num, user_data_register_base};
 	for (const uint32_t index: indices.buffer_accesses)
 	{
 		if (index >= sources.size())
@@ -3170,9 +6006,12 @@ void ShaderCollectAssembledBufferDescriptors(const ShaderCode& code, ShaderBindR
 		const auto& inst       = instructions.At(index);
 		const auto* descriptor = ShaderVectorBufferDescriptor(inst);
 		std::array<uint32_t, 4> words {};
-		if (descriptor == nullptr ||
-		    ShaderStorageBufferStaticallyBound(bind->storage_buffers, descriptor->register_id - user_data_register_base) ||
-		    !ShaderAssembledDescriptorWords(*descriptor, sources[index], user_sgpr, user_sgpr_num, user_data_register_base, &words))
+		bool                    identity = false;
+		// A statically bound V# register the program rebuilds from other words no longer holds that binding's
+		// descriptor; only the user data at its own registers is that binding. User data no static binding
+		// describes is bound here either way.
+		if (descriptor == nullptr || !ShaderAssembledDescriptorWords(scope, index, *descriptor, &words, &identity) ||
+		    (identity && ShaderStorageBufferStaticallyBound(bind->storage_buffers, descriptor->register_id - user_data_register_base)))
 		{
 			continue;
 		}
@@ -3260,8 +6099,19 @@ void ShaderCollectRedefinedBufferDescriptors(const ShaderCode& code, ShaderBindR
 		// The binding replaces the base dword with the descriptor slot; only a
 		// base still holding it addresses the bound buffer.
 		const int base = scalar ? inst.src[0].register_id : vector->register_id;
-		if (base < 0 || base >= kShaderScalarLivenessSgprs || !ShaderBufferRegisterNamesBinding(*bind, inst, user_data_register_base))
+		if (base < 0 || base >= kShaderScalarLivenessSgprs)
 		{
+			continue;
+		}
+		if (!ShaderBufferRegisterNamesBinding(*bind, inst, user_data_register_base))
+		{
+			// A V# the program wrote on every path, over registers that name no binding, is a descriptor it built.
+			if (record_consumers && !holding[index].test(static_cast<size_t>(base)) &&
+			    (memo != nullptr ? memo->SgprWrittenOnEveryPath(code, index, base)
+			                     : ShaderUniqueReachingSgprWrite(code, ShaderBuildControlFlowGraph(code), index, base) != UINT32_MAX))
+			{
+				bind->redefined_descriptor_consumers.Add(inst.pc);
+			}
 			continue;
 		}
 		if (!holding[index].test(static_cast<size_t>(base)) && record_consumers)
@@ -3320,6 +6170,10 @@ bool ShaderScalarBufferUsesRuntimeDescriptor(const ShaderBindResources& bind, co
 {
 	if (!ShaderInstructionIsScalarBufferLoad(inst) || inst.src_num < 1 || inst.src[0].type != ShaderOperandType::Sgpr ||
 	    inst.src[0].size != 4 || ShaderIsDynamicScalarStorageConsumer(bind, inst))
+	{
+		return false;
+	}
+	if (const auto* bindless = ShaderFindBindlessHeapLoad(bind, inst.pc); bindless != nullptr && bindless->skip_raw_load)
 	{
 		return false;
 	}

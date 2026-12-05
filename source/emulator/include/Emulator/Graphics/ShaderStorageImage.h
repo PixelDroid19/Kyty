@@ -18,7 +18,7 @@ namespace Kyty::Libs::Graphics {
 struct ShaderStorageImagePlan
 {
 	static constexpr int SHAPES = 3;
-	static constexpr int TYPES = 9; // formatless float, then the exact uint formats
+	static constexpr int TYPES = 10; // formatless float, exact uint formats, and R64ui for 64-bit atomics
 	static constexpr int VIEWS = SHAPES * TYPES;
 
 	bool supported = true;
@@ -43,6 +43,7 @@ struct ShaderStorageImageView
 	String8 variable;
 	ShaderGen5SampledTextureShape shape = ShaderGen5SampledTextureShape::TwoDimensional;
 	bool unsigned_integer = false;
+	bool uint64 = false;
 	const char* image_format = "Unknown"; // exact SPIR-V Image Format enumerant
 };
 

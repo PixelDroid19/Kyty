@@ -154,7 +154,13 @@ bool ShaderSdwaPartialDestinationSupported(const ShaderInstruction& instruction)
 	const bool select = instruction.type == ShaderInstructionType::VCndmaskB32 &&
 	                    instruction.format == ShaderInstructionFormat::VdstVsrc0Vsrc1Smask2 && instruction.src_num == 3 &&
 	                    (control & ((3u << 20u) | (3u << 28u))) == 0u;
-	if (!instruction.vop_sdwa || (!vop1 && !vop2 && !select) || dst_sel > 5u || dst_u > 2u || (control & 0xc000u) != 0u)
+	// The VOP2 carry forms read and write VCC implicitly; the carry is the whole
+	// 32-bit operation's, so only the VGPR takes the selected field.
+	const bool carry = (instruction.type == ShaderInstructionType::VAddCoCiU32 || instruction.type == ShaderInstructionType::VSubCoCiU32 ||
+	                    instruction.type == ShaderInstructionType::VSubrevCoCiU32) &&
+	                   instruction.format == ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2 && instruction.src_num == 3 &&
+	                   instruction.dst2.type == ShaderOperandType::VccLo && instruction.dst2.size == 2 && OperandIsPlain(instruction.dst2);
+	if (!instruction.vop_sdwa || (!vop1 && !vop2 && !select && !carry) || dst_sel > 5u || dst_u > 2u || (control & 0xc000u) != 0u)
 	{
 		return false;
 	}
@@ -172,8 +178,8 @@ bool ShaderSdwaPartialDestinationSupported(const ShaderInstruction& instruction)
 	auto dst  = instruction.dst;
 	dst.clamp = false;
 	return OperandIsPlain(dst) && dst.type == ShaderOperandType::Vgpr && dst.size == 1 &&
-	       RegisterRangeIsValid(dst.register_id, dst.size, kMaxVgpr) && instruction.dst2.type == ShaderOperandType::Unknown &&
-	       instruction.dst2.size == 0;
+	       RegisterRangeIsValid(dst.register_id, dst.size, kMaxVgpr) &&
+	       (carry || (instruction.dst2.type == ShaderOperandType::Unknown && instruction.dst2.size == 0));
 }
 
 ShaderInstruction ShaderSdwaWholeDestination(const ShaderInstruction& instruction)

@@ -311,6 +311,7 @@ public:
 	void  FrameDone(GraphicContext* ctx);
 
 	[[nodiscard]] uint64_t ObjectGraphGeneration() const { return m_object_graph_generation.load(std::memory_order_acquire); }
+	[[nodiscard]] uint64_t CurrentFrame();
 	void                   StampCachedUseCapture(GpuMemoryCachedUseCapture* capture, bool end);
 	[[nodiscard]] bool     RepeatCachedUses(uint64_t submit_id, CommandBuffer* buffer, const GpuMemoryCachedUseCapture& capture);
 
@@ -325,6 +326,7 @@ public:
 	bool                    DescribeObject(uint64_t vaddr, uint64_t size, const void* obj, GpuMemoryObjectDescription* out);
 	bool                    CanSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size, GpuMemorySnapshotAdmission admission);
 	[[nodiscard]] bool      RangeHoldsGuestBytes(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool      ConfirmGuestStoreRange(uint64_t vaddr, uint64_t size, char* detail, size_t detail_size);
 	bool                    CaptureSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size, void* dst, uint64_t* validation_ns,
 	                                                      uint64_t* copy_ns, GpuMemorySnapshotAdmission admission);
 	bool                    CompareSnapshotReadOnlyBuffer(uint64_t vaddr, uint64_t size, const void* snapshot, bool* matches,
@@ -362,6 +364,9 @@ public:
 	void DbgDbDump();
 	void DbgDbSave(const String& file_name);
 	void CompleteSubmission(SubmissionId submission);
+	void ListLiveImageRanges(std::vector<GpuMemoryLiveImageRange>* out);
+	void RecordImageUsesForSubmission(const SubmissionId& submission, const uint64_t* sorted_unique_ids, size_t count,
+	                                  std::vector<uint64_t>* missing_ids);
 
 private:
 	static constexpr int OBJ_OVERLAPS_MAX = 2;
@@ -516,6 +521,7 @@ private:
 	[[nodiscard]] int HeapAt(uint64_t address) const;
 	void              HeapsIntersecting(const uint64_t* vaddr, const uint64_t* size, int vaddr_num, std::vector<int>* out) const;
 	void              RebuildHeapIndex();
+	[[nodiscard]] bool InsertDisjointHeapSpan(int heap_id);
 	void              ForgetHeapStorageObjects(int removed_heap_id);
 	// (heap id, object id) of each in-use writable StorageBuffer overlapping a range
 	// whose writes are not published to the guest device-address view on `consumer`.

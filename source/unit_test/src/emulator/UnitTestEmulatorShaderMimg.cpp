@@ -1396,6 +1396,34 @@ TEST(EmulatorShaderMimg, ParsesContiguousBvhSourcesThroughLastVgpr)
 	    ::testing::ExitedWithCode(0), "");
 }
 
+TEST(EmulatorShaderMimg, ParsesBvh64PointerPairAsTwelveAddresses)
+{
+	// image_bvh64_intersect_ray (opcode 0xe7): the 64-bit node pointer takes
+	// two address registers, so the NSA dwords carry eleven more and one pad.
+	const uint32_t shader[] = {(0x3cu << 26u) | (0x67u << 18u) | 0x9f07u,
+	                           (6u << 16u) | (20u << 8u) | 8u,
+	                           0x100e0c0au, 0x18161412u, 0xff1e1c1au, 0xbf810000u};
+	ASSERT_EXIT(
+	    {
+		    InitMimgParser();
+		    ShaderCode code;
+		    code.SetType(ShaderType::Compute);
+		    ShaderParse(shader, &code);
+		    const auto& inst = code.GetInstructions().At(0);
+		    if (inst.type != ShaderInstructionType::ImageBvhIntersectRay || inst.mimg_address_num != 12 ||
+		        inst.dst.register_id != 20 || inst.src[1].register_id != 24 || code.GetInstructions().At(1).pc != 20)
+		    {
+			    std::_Exit(2);
+		    }
+		    for (int i = 0; i < 12; ++i)
+		    {
+			    if (inst.mimg_address[i].register_id != 8 + 2 * i) { std::_Exit(3); }
+		    }
+		    std::_Exit(0);
+	    },
+	    ::testing::ExitedWithCode(0), "");
+}
+
 TEST(EmulatorShaderMimg, ParsesTwoDimensionalOffsetSampleWithRedOnlyNsaResult)
 {
 	const uint32_t shader[] = {(0x3cu << 26u) | (0x37u << 18u) | (1u << 8u) | (1u << 3u) | (1u << 1u),
@@ -2182,6 +2210,12 @@ TEST(EmulatorShaderMimg, PreservesAtomicDataSourceWithoutSamplerOperand)
 		    RequireMimgTail(ShaderImageAtomicSupported(nsa_inst) && nsa_inst.mimg_address_num == 2 && nsa_inst.src[0].size == 1 &&
 		                        nsa_inst.mimg_address[0] == TileVgpr(4) && nsa_inst.mimg_address[1] == TileVgpr(0x11),
 		                    "NSA atomic reads its coordinates from the address list");
+		    // DIM 1D: one address VGPR, X only.
+		    const auto line_code = ParseMimgTailInstruction(0x11u, 0u, 0u, 1u, ShaderType::Compute, 0u, 0u);
+		    const auto& line_inst = line_code.GetInstructions().At(0);
+		    RequireMimgTail(ShaderImageAtomicSupported(line_inst) && line_inst.mimg_dimension == 0u && line_inst.src[0].size == 1 &&
+		                        line_inst.src[0] == TileVgpr(4) && !line_inst.mimg_return_old_value,
+		                    "1D atomic reads X from one address VGPR");
 		    std::_Exit(0);
 	    }()),
 	    ::testing::ExitedWithCode(0), "");
@@ -2361,6 +2395,53 @@ TEST(EmulatorShaderMimg, EmitsAndValidatesOneDimensionalArrayIntegerLoad)
 				    RequireMimgTail(source.ContainsStr(format == 20u ? "OpImageFetch %v4uint" : "OpImageFetch %v4float"),
 				                    "integer formats fetch integer texels");
 				    RequireMimgTail(!source.ContainsStr("%image_load_array_tag_0"), "a 1D array needs no runtime shape selection");
+			    }
+		    }
+		    std::_Exit(0);
+	    }()),
+	    ::testing::ExitedWithCode(0), "");
+}
+
+// A store_mip with a partial DMASK supplies only the enabled components, in consecutive data VGPRs from VDATA (v8);
+// the disabled ones are written as zero, as plain stores do.
+TEST(EmulatorShaderMimg, PartialMaskStoreMipTakesEnabledComponentsFromConsecutiveRegisters)
+{
+	ASSERT_EXIT(
+	    ([] {
+		    InitMimgParser();
+		    EnableMimgModuleValidation();
+		    const auto code = ParseMimgTailInstruction(0x09u, 0u, 0u, 0x5u, ShaderType::Compute);
+		    const auto& inst = code.GetInstructions().At(0);
+		    RequireMimgTail(inst.type == ShaderInstructionType::ImageStoreMip && inst.format == ShaderInstructionFormat::VdataVaddr4StDmask &&
+		                        inst.dst.size == 2 && inst.src[0].size == 4,
+		                    "two data VGPRs and four address VGPRs");
+		    const auto source = EmitValidatedMimgTailModule(code, true);
+		    RequireMimgTail(source.ContainsStr("%t84_0 = OpLoad %float %v8\n") && source.ContainsStr("%t86_0 = OpLoad %float %v9\n"),
+		                    "x and z come from v8 and v9");
+		    RequireMimgTail(source.ContainsStr("%t85_0 = OpCopyObject %float %float_0_000000\n") &&
+		                        source.ContainsStr("%t87_0 = OpCopyObject %float %float_0_000000\n"),
+		                    "y and w are written as zero");
+		    std::_Exit(0);
+	    }()),
+	    ::testing::ExitedWithCode(0), "");
+}
+
+// RDNA2 ISA 8.1.10: GLC on an image load or store is the globally coherent policy (a load misses the L0 and reads
+// L2), so the storage view the access goes through is decorated Coherent.
+TEST(EmulatorShaderMimg, GloballyCoherentLoadAndStoreDecorateTheStorageView)
+{
+	ASSERT_EXIT(
+	    ([] {
+		    InitMimgParser();
+		    EnableMimgModuleValidation();
+		    for (uint32_t opcode: {0x00u, 0x08u})
+		    {
+			    for (uint32_t glc: {0u, 1u})
+			    {
+				    const auto code = ParseMimgTailInstruction(opcode, 0u, 0u, 0xfu, ShaderType::Compute, glc << 13u);
+				    RequireMimgTail(code.GetInstructions().At(0).mimg_coherent == (glc != 0u), "GLC marks the access coherent");
+				    const auto source = EmitValidatedMimgTailModule(code, true);
+				    RequireMimgTail(source.ContainsStr(" Coherent\n") == (glc != 0u), "only a coherent access decorates the storage view");
 			    }
 		    }
 		    std::_Exit(0);
@@ -2639,6 +2720,135 @@ TEST(EmulatorShaderMimg, ResolvesExtendedSamplerBehindShiftedUserData)
 	ShaderAssociateSampledTextureSamplers(code, &bind, kBase);
 	EXPECT_EQ(ShaderFindImageSamplerDescriptor(sample, bind, kBase), 0);
 	EXPECT_EQ(bind.textures2D.desc[0].sampler_indices_mask, 0x1u);
+}
+
+TEST(EmulatorShaderMimg, EmitsAndValidatesStorageImageResinfoAcrossShapesAndLevels)
+{
+	ASSERT_EXIT(
+	    ([] {
+		    InitMimgParser();
+		    EnableMimgModuleValidation();
+		    struct Case
+		    {
+			    uint32_t    type;
+			    uint32_t    dim;
+			    uint32_t    dmask;
+			    uint32_t    base_level;
+			    uint32_t    last_level;
+			    const char* size_type;
+			    bool        shifts_z;
+		    };
+		    const Case cases[] = {
+		        {9u, 1u, 0xfu, 0u, 3u, "v2uint", false},  // 2D multi-level, full mask
+		        {13u, 5u, 0xfu, 1u, 4u, "v3uint", false}, // 2D array multi-level, full mask
+		        {10u, 2u, 0x7u, 0u, 0u, "v3uint", true},  // 3D single-level, xyz mask
+		        {10u, 2u, 0xfu, 2u, 6u, "v3uint", true},  // 3D multi-level, full mask
+		    };
+		    for (const auto& entry: cases)
+		    {
+			    const auto code = ParseMimgTailInstruction(0x0eu, 0u, 0u, entry.dmask, ShaderType::Compute, 0u, entry.dim);
+			    ShaderComputeInputInfo compute {};
+			    compute.threads_num[0] = compute.threads_num[1] = compute.threads_num[2] = 1;
+			    auto& bind = compute.bind;
+			    bind.textures2D.textures_num          = 1;
+			    bind.textures2D.textures2d_storage_num = 1;
+			    auto& desc = bind.textures2D.desc[0];
+			    desc.start_register             = 32;
+			    desc.usage                      = ShaderTextureUsage::ReadWrite;
+			    desc.textures2d_without_sampler = true;
+			    desc.sampled_shape              = ShaderGen5SampledTextureShapeForType(static_cast<uint8_t>(entry.type));
+			    desc.texture.fields[0]          = 0x100u;
+			    desc.texture.fields[1]          = 22u << 20u;
+			    desc.texture.fields[3] =
+			        (entry.type << 28u) | (entry.last_level << 16u) | (entry.base_level << 12u) | 4u | (5u << 3u) | (6u << 6u) | (7u << 9u);
+			    ShaderCalcBindingIndices(&bind);
+			    const auto source = SpirvGenerateSource(code, nullptr, nullptr, &compute);
+			    Vector<uint32_t> binary;
+			    Core::String8    error;
+			    RequireMimgTail(ShaderToolchain::Run(source, &binary, &error), error.c_str());
+			    const auto query = Core::String8::FromPrintf("OpImageQuerySize %%%s %%storage_resinfo_image_0", entry.size_type);
+			    const auto levels = Core::String8::FromPrintf("OpULessThan %%bool %%storage_resinfo_lod_0 %%uint_%u",
+			                                                  entry.last_level - entry.base_level + 1u);
+			    RequireMimgTail(source.ContainsStr(query.c_str()), "queries the storage view with matching dimension");
+			    RequireMimgTail(source.ContainsStr(levels.c_str()), "bounds the runtime LOD against the T# level span");
+			    RequireMimgTail(source.ContainsStr("%storage_resinfo_z_shr_0") == entry.shifts_z,
+			                    "only 3D volumes shift component 2 by the queried mip level");
+		    }
+		    std::_Exit(0);
+	    }()),
+	    ::testing::ExitedWithCode(0), "");
+}
+
+TEST(EmulatorShaderMimg, EmitsAndValidatesExplicitLodImageGather4)
+{
+	ASSERT_EXIT(
+	    ([] {
+		    InitMimgParser();
+		    EnableMimgModuleValidation();
+		    struct Case
+		    {
+			    uint32_t opcode;
+			    uint32_t dim;
+			    uint32_t type;
+			    uint32_t format;
+			    uint32_t dmask;
+			    uint32_t clamp_x;
+			    uint32_t clamp_y;
+			    uint32_t mip_filter;
+			    uint32_t border_type;
+			    bool     expect_border;
+		    };
+		    const Case cases[] = {
+		        {0x44u, 1u, 9u, 22u, 0x1u, 2u, 2u, 1u, 0u, false}, // 2D ClampToEdge, mip point
+		        {0x54u, 1u, 9u, 22u, 0x4u, 0u, 6u, 2u, 1u, true},  // 2D offset, Repeat + ClampToBorder opaque black
+		        {0x44u, 5u, 13u, 20u, 0x8u, 1u, 3u, 1u, 0u, false}, // 2D array uint, MirroredRepeat + MirrorOnceLastTexel
+		        {0x44u, 1u, 9u, 22u, 0x2u, 2u, 2u, 0u, 0u, false},  // 2D MipFilter=NONE forces base level
+		    };
+		    for (const auto& entry: cases)
+		    {
+			    const auto code = ParseMimgTailInstruction(entry.opcode, 5u, 0u, entry.dmask, ShaderType::Compute, 0u, entry.dim);
+			    ShaderComputeInputInfo compute {};
+			    compute.threads_num[0] = compute.threads_num[1] = compute.threads_num[2] = 1;
+			    auto& bind   = compute.bind;
+			    const bool array = entry.type == 13u;
+			    bind.explicit_lod_gather_used                = true;
+			    bind.textures2D.textures_num                 = 1;
+			    bind.textures2D.textures2d_sampled_num       = array ? 0 : 1;
+			    bind.textures2D.textures2d_array_sampled_num = array ? 1 : 0;
+			    auto& desc = bind.textures2D.desc[0];
+			    desc.start_register    = 32;
+			    desc.usage             = ShaderTextureUsage::ReadOnly;
+			    desc.sampled_shape     = ShaderGen5SampledTextureShapeForType(static_cast<uint8_t>(entry.type));
+			    desc.texture.fields[0] = 0x100u;
+			    desc.texture.fields[1] = entry.format << 20u;
+			    desc.texture.fields[3] = (entry.type << 28u) | 4u | (5u << 3u) | (6u << 6u) | (7u << 9u);
+			    bind.samplers.samplers_num      = 1;
+			    bind.samplers.start_register[0] = 20;
+			    bind.samplers.samplers[0].fields[0] = entry.clamp_x | (entry.clamp_y << 3u);
+			    bind.samplers.samplers[0].fields[1] = (1u << 8u) | ((8u << 8u) << 12u); // min_lod=1.0, max_lod=8.0
+			    bind.samplers.samplers[0].fields[2] = entry.mip_filter << 26u;
+			    bind.samplers.samplers[0].fields[3] = entry.border_type << 30u;
+			    ShaderCalcBindingIndices(&bind);
+			    const auto source = SpirvGenerateSource(code, nullptr, nullptr, &compute);
+			    Vector<uint32_t> binary;
+			    Core::String8    error;
+			    RequireMimgTail(ShaderToolchain::Run(source, &binary, &error), error.c_str());
+			    RequireMimgTail(source.ContainsStr("OpImageFetch") && source.ContainsStr("OpImageQueryLevels"),
+			                    "explicit-LOD gather4 fetches four texels at the clamped explicit level");
+			    RequireMimgTail(source.ContainsStr("_oob = OpLogicalOr") == entry.expect_border,
+			                    "border select appears only for ClampToBorder axes");
+			    if (entry.opcode == 0x54u)
+			    {
+				    RequireMimgTail(source.ContainsStr("_off_x = OpBitFieldSExtract"), "offset variant shifts texel coordinates");
+			    }
+			    if (entry.mip_filter == 0u)
+			    {
+				    RequireMimgTail(source.ContainsStr("_lod_i = OpCopyObject %int %int_0"), "MipFilter=0 selects level 0");
+			    }
+		    }
+		    std::_Exit(0);
+	    }()),
+	    ::testing::ExitedWithCode(0), "");
 }
 
 UT_END();

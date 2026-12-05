@@ -12,6 +12,7 @@ constexpr uint32_t kFlatSaddrNull = 0x7du;
 constexpr uint32_t kFlatSaddrOff  = 0x7fu;
 
 constexpr uint32_t kFlatSegmentFlat     = 0u;
+constexpr uint32_t kFlatSegmentScratch  = 1u;
 constexpr uint32_t kFlatSegmentGlobal   = 2u;
 constexpr uint32_t kFlatSegmentReserved = 3u;
 
@@ -19,6 +20,10 @@ constexpr uint32_t kFlatSegmentReserved = 3u;
 // SH_MEM_CONFIG.alignment_mode (RDNA2 Shader ISA, section 8.1.7), and the ISA does
 // not define that result.
 constexpr uint32_t kGlobalLoadShortD16HiOpcode = 37u;
+
+// RDNA2 Shader ISA, section 13.8: SCRATCH_LOAD_DWORD and FLAT_STORE_DWORD.
+constexpr uint32_t kLoadDwordOpcode  = 12u;
+constexpr uint32_t kStoreDwordOpcode = 28u;
 
 struct GlobalLoadOpcode
 {
@@ -51,10 +56,10 @@ const GlobalLoadOpcode* find_global_load(uint32_t opcode)
 
 } // namespace
 
-// FLAT family (RDNA2 table "FLAT, SCRATCH and GLOBAL"). Only GLOBAL loads
-// without LDS are modelled: dword loads and the D16_HI byte loads. FLAT and
-// SCRATCH segments need aperture translation and are rejected as not
-// implemented. GLC/SLC/DLC are cache policy hints with no effect on the loaded
+// FLAT family (RDNA2 table "FLAT, SCRATCH and GLOBAL"). Modelled: GLOBAL loads
+// without LDS (dword loads and the D16_HI byte loads), SCRATCH_LOAD_DWORD by a
+// VGPR offset and FLAT_STORE_DWORD; every other FLAT or SCRATCH form is rejected
+// as not implemented. GLC/SLC/DLC are cache policy hints with no effect on the loaded
 // value.
 KYTY_SHADER_PARSER(shader_parse_flat)
 {
@@ -76,6 +81,41 @@ KYTY_SHADER_PARSER(shader_parse_flat)
 	if (!next_gen || segment == kFlatSegmentReserved || (lds != 0u && segment == kFlatSegmentFlat))
 	{
 		KYTY_UNKNOWN_OP();
+	}
+	const bool no_saddr = saddr == kFlatSaddrNull || saddr == kFlatSaddrOff;
+	if (segment == kFlatSegmentScratch && opcode == kLoadDwordOpcode && lds == 0u && no_saddr)
+	{
+		// The VGPR holds a 32-bit byte offset into the lane's private space.
+		ShaderInstruction inst;
+		inst.pc          = pc;
+		inst.type        = ShaderInstructionType::ScratchLoadDword;
+		inst.raw_word    = buffer[0];
+		inst.dst         = operand_parse(vdst + 256);
+		inst.dst.size    = 1;
+		inst.src[0]      = operand_parse(vaddr + 256);
+		inst.src[0].size = 1;
+		inst.src_num     = 1;
+		inst.format      = ShaderInstructionFormat::VdataVaddrOff;
+		inst.flat_offset = static_cast<int16_t>(static_cast<int32_t>(offset << 20u) >> 20);
+		dst->GetInstructions().Add(inst);
+		return 2;
+	}
+	if (segment == kFlatSegmentFlat && opcode == kStoreDwordOpcode && no_saddr)
+	{
+		// The VGPR pair supplies the complete address and the offset is unsigned (Table 51).
+		ShaderInstruction inst;
+		inst.pc          = pc;
+		inst.type        = ShaderInstructionType::FlatStoreDword;
+		inst.raw_word    = buffer[0];
+		inst.src[0]      = operand_parse(vaddr + 256);
+		inst.src[0].size = 2;
+		inst.src[1]      = operand_parse(((buffer[1] >> 8u) & 0xffu) + 256);
+		inst.src[1].size = 1;
+		inst.src_num     = 2;
+		inst.format      = ShaderInstructionFormat::Vaddr2VdataOff;
+		inst.flat_offset = static_cast<int16_t>(offset);
+		dst->GetInstructions().Add(inst);
+		return 2;
 	}
 	if (segment != kFlatSegmentGlobal)
 	{

@@ -1,5 +1,8 @@
 #include "ShaderParseInternal.h"
 
+#include <algorithm>
+#include <iterator>
+
 #ifdef KYTY_EMU_ENABLED
 
 namespace Kyty::Libs::Graphics {
@@ -59,18 +62,36 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 	uint32_t d16   = next_gen ? (buffer[1] >> 31u) & 0x1u : 0u;
 
 	// BVH has a separate address tuple and a 128-bit resource, not a texture.
-	if (next_gen && opcode == 0xe6u) { return shader_parse_bvh(pc, src, buffer, dst, next_gen); }
-	if (next_gen && opcode == 0xe7u) { KYTY_NI("image_bvh64_intersect_ray"); }
+	if (next_gen && (opcode == 0xe6u || opcode == 0xe7u)) { return shader_parse_bvh(pc, src, buffer, dst, next_gen); }
+	// The *_a sample and gather4 variants (0xA0-0xDF) are the base opcode with bit 7 set
+	// and take the base opcode's operands; the first shaders seen with them pass exactly
+	// the base address VGPRs. What the bit changes is not established: it is set only on
+	// samples with implicit derivatives, and the guest ORs a quad mask into S# dword 3
+	// bits the sampler does not define, so the risk is LOD or anisotropy selection.
+	// They sample as the base opcode.
+	static constexpr uint32_t kAdjustVariants[] = {0xA0u, 0xA1u, 0xA5u, 0xA6u, 0xA8u, 0xA9u, 0xADu, 0xAEu, 0xB0u, 0xB1u, 0xB5u,
+	                                               0xB6u, 0xB8u, 0xB9u, 0xBDu, 0xBEu, 0xC0u, 0xC1u, 0xC5u, 0xC6u, 0xC8u, 0xC9u,
+	                                               0xCDu, 0xCEu, 0xD0u, 0xD1u, 0xD5u, 0xD6u, 0xD8u, 0xD9u, 0xDDu, 0xDEu};
+	if (next_gen && std::find(std::begin(kAdjustVariants), std::end(kAdjustVariants), opcode) != std::end(kAdjustVariants))
+	{
+		opcode -= 0x80u;
+	}
 
 	EXIT_NOT_IMPLEMENTED(da == 1);
 	EXIT_NOT_IMPLEMENTED(r128 == 1);
 	EXIT_NOT_IMPLEMENTED(tff == 1);
 	EXIT_NOT_IMPLEMENTED(lwe == 1);
 	const auto image_atomic = MimgImageAtomicType(opcode);
-	// GLC on an atomic selects the pre-op return (RDNA2 8.1.10); load and store cache policy is not admitted.
-	EXIT_NOT_IMPLEMENTED(glc == 1 && !(next_gen && image_atomic != ShaderInstructionType::Unknown));
+	// GLC on an atomic selects the pre-op return; on a load or store it is the globally coherent policy (RDNA2 8.1.10).
+	const bool load_or_store = opcode == 0x00u || opcode == 0x01u || opcode == 0x08u || opcode == 0x09u;
+	EXIT_NOT_IMPLEMENTED(glc == 1 && !(next_gen && (load_or_store || image_atomic != ShaderInstructionType::Unknown)));
 	EXIT_NOT_IMPLEMENTED(slc == 1);
-	EXIT_NOT_IMPLEMENTED(unrm == 1);
+	// Loads, stores and atomics address integer texels, and the ISA requires UNRM on stores and atomics; a sampled
+	// address would need the unnormalized lowering.
+	if (unrm == 1 && !(load_or_store || image_atomic != ShaderInstructionType::Unknown))
+	{
+		EXIT("unsupported MIMG UNRM: opcode=0x%02" PRIx32 " pc=0x%08" PRIx32 "\n", opcode, pc);
+	}
 	// EXIT_NOT_IMPLEMENTED(dmask != 0xf && dmask != 0x7);
 	// Stores, loads and the plain samples have a packed layout; another D16 operation must not silently take the dword one.
 	const bool d16_admitted = opcode == 0x00u || opcode == 0x01u || opcode == 0x08u || opcode == 0x20u || opcode == 0x24u ||
@@ -103,6 +124,7 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 	inst.src[1]         = operand_parse(srsrc * 4);
 	if (!samplerless) { inst.src[2] = operand_parse(ssamp * 4); }
 	inst.mimg_dimension = static_cast<uint8_t>(dim);
+	inst.mimg_coherent  = glc != 0 && load_or_store;
 
 	if (nsa != 0)
 	{
@@ -175,6 +197,11 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 			{
 				inst.format   = ShaderInstructionFormat::Vdata4Vaddr4StDmaskF;
 				inst.dst.size = 4;
+			} else if (dmask != 0)
+			{
+				inst.format     = ShaderInstructionFormat::VdataVaddr4StDmask;
+				inst.mimg_dmask = static_cast<uint8_t>(dmask);
+				inst.dst.size   = __builtin_popcount(dmask);
 			}
 			break;
 		case 0x0A: KYTY_NI("image_store_pck"); break;
@@ -205,19 +232,30 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 		case 0x18:
 		case 0x19:
 		case 0x1A:
-			EXIT_NOT_IMPLEMENTED(!next_gen || dim != 1u || dmask != 1u || nsa > 1u || (buffer[1] & 0x80000000u) != 0);
+		{
+			// RDNA2 MIMG DIM: 0=1D (1 coord), 1=2D / 4=1D_ARRAY (2 coords), 2=3D / 3=CUBE / 5=2D_ARRAY (3 coords).
+			const uint32_t coords  = dim == 0u ? 1u : (dim == 1u || dim == 4u ? 2u : (dim == 2u || dim == 3u || dim == 5u ? 3u : 0u));
+			const uint32_t max_nsa = coords > 1u ? 1u : 0u;
+			if (!next_gen || coords == 0u || (dmask != 1u && dmask != 3u) || nsa > max_nsa || (buffer[1] & 0x80000000u) != 0)
+			{
+				EXIT("unsupported image atomic: op=0x%02" PRIx32 " dim=%" PRIu32 " dmask=0x%" PRIx32 " nsa=%" PRIu32
+				     " w1=0x%08" PRIx32 " pc=0x%08" PRIx32 "\n",
+				     opcode, dim, dmask, nsa, buffer[1], pc);
+			}
+			const int data_dwords      = dmask == 3u ? 2 : 1;
 			inst.type                  = image_atomic;
 			inst.format                = ShaderInstructionFormat::Vdata1Vaddr2StVsrc2Dmask1;
-			inst.dst.size              = 1;
-			inst.src[0].size           = nsa != 0u ? 1 : 2;
+			inst.dst.size              = data_dwords;
+			inst.src[0].size           = nsa != 0u ? 1 : static_cast<int>(coords);
 			inst.src[1].size           = 8;
 			inst.src[2]                = inst.dst;
 			inst.src_num               = 3;
-			inst.mimg_dmask            = 1;
-			if (nsa != 0u) { inst.mimg_address_num = 2; }
+			inst.mimg_dmask            = static_cast<uint8_t>(dmask);
+			if (nsa != 0u) { inst.mimg_address_num = static_cast<int>(coords); }
 			inst.mimg_return_old_value = glc != 0;
 			EXIT_NOT_IMPLEMENTED(!ShaderImageAtomicSupported(inst));
 			break;
+		}
 		case 0x10: KYTY_NI("image_atomic_cmpswap"); break;
 		case 0x13: KYTY_NI("image_atomic_rsub"); break;
 		case 0x1B: KYTY_NI("image_atomic_inc"); break;
@@ -542,7 +580,25 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 		case 0x3F: KYTY_NI("image_sample_c_lz_o"); break;
 		case 0x40: KYTY_NI("image_gather4"); break;
 		case 0x41: KYTY_NI("image_gather4_cl"); break;
-		case 0x44: KYTY_NI("image_gather4_l"); break;
+		case 0x44:
+		case 0x54:
+			// RDNA2 ISA table 43: (x, y, lod), with the slice or face before the lod on arrays and cubes;
+			// image_gather4_l_o puts the offset dword first. No format holds the 5 dwords of an offset array.
+			EXIT_NOT_IMPLEMENTED(dmask == 0 || (opcode == 0x54u && dim != 1u));
+			{
+				inst.type              = ShaderInstructionType::ImageGather4;
+				inst.mimg_explicit_lod = true;
+				inst.mimg_offset       = opcode == 0x54u;
+				const int addresses    = (dim == 1u ? 3 : 4) + (inst.mimg_offset ? 1 : 0);
+				inst.src[0].size       = addresses;
+				inst.src[1].size       = 8;
+				inst.src[2].size       = 4;
+				inst.src_num           = 3;
+				inst.dst.size          = 4;
+				inst.format = addresses == 3 ? ShaderInstructionFormat::Vdata4Vaddr3StSsMimgDmask : ShaderInstructionFormat::VdataVaddr4StSsMimgDmask;
+			}
+			inst.mimg_dmask  = static_cast<uint8_t>(dmask);
+			break;
 		case 0x45: KYTY_NI("image_gather4_b"); break;
 		case 0x46: KYTY_NI("image_gather4_b_cl"); break;
 		case 0x47:
@@ -582,7 +638,6 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 			break;
 		case 0x50: KYTY_NI("image_gather4_o"); break;
 		case 0x51: KYTY_NI("image_gather4_cl_o"); break;
-		case 0x54: KYTY_NI("image_gather4_l_o"); break;
 		case 0x55: KYTY_NI("image_gather4_b_o"); break;
 		case 0x56: KYTY_NI("image_gather4_b_cl_o"); break;
 		case 0x58: KYTY_NI("image_gather4_c_o"); break;
@@ -615,38 +670,6 @@ KYTY_SHADER_PARSER(shader_parse_mimg)
 		case 0x6F: KYTY_NI("image_sample_c_cd_cl_o"); break;
 		case 0x7E: KYTY_NI("image_rsrc256"); break;
 		case 0x7F: KYTY_NI("image_sampler"); break;
-		case 0xA0: KYTY_NI("image_sample_a"); break;
-		case 0xA1: KYTY_NI("image_sample_cl_a"); break;
-		case 0xA5: KYTY_NI("image_sample_b_a"); break;
-		case 0xA6: KYTY_NI("image_sample_b_cl_a"); break;
-		case 0xA8: KYTY_NI("image_sample_c_a"); break;
-		case 0xA9: KYTY_NI("image_sample_c_cl_a"); break;
-		case 0xAD: KYTY_NI("image_sample_c_b_a"); break;
-		case 0xAE: KYTY_NI("image_sample_c_b_cl_a"); break;
-		case 0xB0: KYTY_NI("image_sample_o_a"); break;
-		case 0xB1: KYTY_NI("image_sample_cl_o_a"); break;
-		case 0xB5: KYTY_NI("image_sample_b_o_a"); break;
-		case 0xB6: KYTY_NI("image_sample_b_cl_o_a"); break;
-		case 0xB8: KYTY_NI("image_sample_c_o_a"); break;
-		case 0xB9: KYTY_NI("image_sample_c_cl_o_a"); break;
-		case 0xBD: KYTY_NI("image_sample_c_b_o_a"); break;
-		case 0xBE: KYTY_NI("image_sample_c_b_cl_o_a"); break;
-		case 0xC0: KYTY_NI("image_gather4_a"); break;
-		case 0xC1: KYTY_NI("image_gather4_cl_a"); break;
-		case 0xC5: KYTY_NI("image_gather4_b_a"); break;
-		case 0xC6: KYTY_NI("image_gather4_b_cl_a"); break;
-		case 0xC8: KYTY_NI("image_gather4_c_a"); break;
-		case 0xC9: KYTY_NI("image_gather4_c_cl_a"); break;
-		case 0xCD: KYTY_NI("image_gather4_c_b_a"); break;
-		case 0xCE: KYTY_NI("image_gather4_c_b_cl_a"); break;
-		case 0xD0: KYTY_NI("image_gather4_o_a"); break;
-		case 0xD1: KYTY_NI("image_gather4_cl_o_a"); break;
-		case 0xD5: KYTY_NI("image_gather4_b_o_a"); break;
-		case 0xD6: KYTY_NI("image_gather4_b_cl_o_a"); break;
-		case 0xD8: KYTY_NI("image_gather4_c_o_a"); break;
-		case 0xD9: KYTY_NI("image_gather4_c_cl_o_a"); break;
-		case 0xDD: KYTY_NI("image_gather4_c_b_o_a"); break;
-		case 0xDE: KYTY_NI("image_gather4_c_b_cl_o_a"); break;
 
 		default: KYTY_UNKNOWN_OP();
 	}

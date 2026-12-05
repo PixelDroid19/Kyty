@@ -117,24 +117,6 @@ const char FUNC_ABS_DIFF[] = R"(
                OpFunctionEnd
 )";
 
-const char FUNC_WQM[] = R"(
-                    ; uint w(uint u, uint s, uint m)
-                    ; {
-                    ; 	return ((u >> s) & 0xF) != 0 ? m : 0;
-                    ; }
-         %wqm = OpFunction %uint None %function_u_u_u
-         %wqm_155 = OpFunctionParameter %uint
-         %wqm_156 = OpFunctionParameter %uint
-         %wqm_161 = OpFunctionParameter %uint
-         %wqm_50 = OpLabel
-        %wqm_157 = OpShiftRightLogical %uint %wqm_155 %wqm_156
-        %wqm_159 = OpBitwiseAnd %uint %wqm_157 %uint_15
-        %wqm_160 = OpINotEqual %bool %wqm_159 %uint_0
-        %wqm_162 = OpSelect %uint %wqm_160 %wqm_161 %uint_0
-               OpReturnValue %wqm_162
-               OpFunctionEnd
-)";
-
 const char FUNC_ADDC[] = R"(
                   ; uvec2 addc(uint a, uint b, uint c)
                   ; {
@@ -573,6 +555,57 @@ const char BUFFER_LOAD_UBYTE[] = R"(
                OpFunctionEnd
 )";
 
+// The halfword at an odd byte 3 continues in the next dword.
+const char BUFFER_LOAD_USHORT[] = R"(
+             ; void buffer_load_ushort(out uint p1, in int index, in int offset, in int stride, in int buffer_index)
+             ; {
+             ; 	int byte_addr = offset + index * stride;
+             ; 	int word_addr = byte_addr / 4;
+             ; 	uint byte_shift = uint(byte_addr & 3) * 8;
+             ; 	uint value = floatBitsToUint(buf[buffer_index].data[word_addr]) >> byte_shift;
+             ; 	if (byte_shift == 24) value |= floatBitsToUint(buf[buffer_index].data[word_addr + 1]) << 8;
+             ; 	p1 = value & 0xffff;
+             ; }
+%buffer_load_ushort = OpFunction %void None %function_buffer_load_store_ubyte
+         %buf_l_us_11 = OpFunctionParameter %_ptr_Function_uint
+         %buf_l_us_12 = OpFunctionParameter %_ptr_Function_int
+         %buf_l_us_13 = OpFunctionParameter %_ptr_Function_int
+         %buf_l_us_14 = OpFunctionParameter %_ptr_Function_int
+         %buf_l_us_15 = OpFunctionParameter %_ptr_Function_int
+         %buf_l_us_17 = OpLabel
+         %buf_l_us_43 = OpLoad %int %buf_l_us_12
+         %buf_l_us_44 = OpLoad %int %buf_l_us_13
+         %buf_l_us_45 = OpLoad %int %buf_l_us_14
+         %buf_l_us_46 = OpIMul %int %buf_l_us_43 %buf_l_us_45
+         %buf_l_us_47 = OpIAdd %int %buf_l_us_44 %buf_l_us_46
+         %buf_l_us_49 = OpSDiv %int %buf_l_us_47 %int_4
+         %buf_l_us_50 = OpBitcast %uint %buf_l_us_47
+         %buf_l_us_51 = OpBitwiseAnd %uint %buf_l_us_50 %uint_3
+         %buf_l_us_52 = OpShiftLeftLogical %uint %buf_l_us_51 %uint_3
+         %buf_l_us_57 = OpLoad %int %buf_l_us_15
+         %buf_l_us_62 = OpAccessChain %_ptr_StorageBuffer_float %buf %buf_l_us_57 %int_0 %buf_l_us_49
+         %buf_l_us_63 = OpLoad %float %buf_l_us_62
+         %buf_l_us_64 = OpBitcast %uint %buf_l_us_63
+         %buf_l_us_65 = OpShiftRightLogical %uint %buf_l_us_64 %buf_l_us_52
+         %buf_l_us_70 = OpIEqual %bool %buf_l_us_52 %uint_24
+               OpSelectionMerge %buf_l_us_merge None
+               OpBranchConditional %buf_l_us_70 %buf_l_us_cross %buf_l_us_merge
+      %buf_l_us_cross = OpLabel
+         %buf_l_us_71 = OpIAdd %int %buf_l_us_49 %int_1
+         %buf_l_us_72 = OpAccessChain %_ptr_StorageBuffer_float %buf %buf_l_us_57 %int_0 %buf_l_us_71
+         %buf_l_us_73 = OpLoad %float %buf_l_us_72
+         %buf_l_us_74 = OpBitcast %uint %buf_l_us_73
+         %buf_l_us_75 = OpShiftLeftLogical %uint %buf_l_us_74 %uint_8
+         %buf_l_us_76 = OpBitwiseOr %uint %buf_l_us_65 %buf_l_us_75
+               OpBranch %buf_l_us_merge
+      %buf_l_us_merge = OpLabel
+         %buf_l_us_77 = OpPhi %uint %buf_l_us_65 %buf_l_us_17 %buf_l_us_76 %buf_l_us_cross
+         %buf_l_us_66 = OpBitwiseAnd %uint %buf_l_us_77 %uint_0x0000ffff
+               OpStore %buf_l_us_11 %buf_l_us_66
+               OpReturn
+               OpFunctionEnd
+)";
+
 // GFX10 buffer descriptors can swizzle the (index * stride + offset) part of
 // an address and optionally add the current 6-bit wave lane to index. Keep
 // S_OFFSET as a separate input: the hardware adds it after either the linear
@@ -616,7 +649,9 @@ const char BUFFER_RAW_ADDRESS[] = R"(
        %buf_addr_stride_nz = OpINotEqual %bool %buf_addr_stride_mask %uint_0
        %buf_addr_use_swiz = OpLogicalAnd %bool %buf_addr_swizzle_b %buf_addr_stride_nz
         %buf_addr_selected = OpSelect %uint %buf_addr_use_swiz %buf_addr_swizzled %buf_addr_linear
-           %buf_addr_result = OpIAdd %uint %buf_addr_selected %buf_addr_p_soffset
+      %buf_addr_sub_offset = OpBitwiseAnd %uint %buf_addr_p_desc1 %uint_0x0000ffff
+             %buf_addr_raw = OpIAdd %uint %buf_addr_selected %buf_addr_p_soffset
+          %buf_addr_result = OpIAdd %uint %buf_addr_raw %buf_addr_sub_offset
                              OpReturnValue %buf_addr_result
                              OpFunctionEnd
 )";
@@ -1782,17 +1817,19 @@ const char OUTPUT_MODIFIER_SCALE[] = R"(
                OpStore %<dst> %om_out_<index>
 )";
 
-// OMOD div:2: a result whose halving leaves the normal range flushes to +0, as zero and
-// denormal results do (ISA 6.2: "-0 is flushed to +0").
+// OMOD div:2: zero and denormal results flush to +0 (ISA 6.2: "-0 is flushed to +0"), but a
+// normal result whose halving leaves the normal range flushes to a zero of its own sign, as
+// measured on RDNA2 hardware (-2^-126 div:2 = -0).
 const char OUTPUT_MODIFIER_HALVE[] = R"(
 		%om_in_<index> = OpLoad %float %<dst>
 		%om_bits_<index> = OpBitcast %uint %om_in_<index>
 		%om_mag_<index> = OpBitwiseAnd %uint %om_bits_<index> %uint_0x7fffffff
+		%om_sign_<index> = OpBitwiseAnd %uint %om_bits_<index> %uint_0x80000000
 		%om_tiny_<index> = OpULessThan %bool %om_mag_<index> %uint_0x00800000
 		%om_special_<index> = OpUGreaterThan %bool %om_mag_<index> %uint_0x7f7fffff
 		%om_underflow_<index> = OpULessThan %bool %om_mag_<index> %uint_0x01000000
 		%om_scaled_<index> = OpISub %uint %om_bits_<index> %uint_0x00800000
-		%om_finite_<index> = OpSelect %uint %om_underflow_<index> %uint_0 %om_scaled_<index>
+		%om_finite_<index> = OpSelect %uint %om_underflow_<index> %om_sign_<index> %om_scaled_<index>
 		%om_flushed_<index> = OpSelect %uint %om_tiny_<index> %uint_0 %om_finite_<index>
 		%om_out_bits_<index> = OpSelect %uint %om_special_<index> %om_bits_<index> %om_flushed_<index>
 		%om_out_<index> = OpBitcast %float %om_out_bits_<index>

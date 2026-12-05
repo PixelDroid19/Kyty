@@ -97,6 +97,7 @@ bool GraphicsRenderUnbindContextForTesting(GraphicContext* ctx)
 	g_command_pool.DeleteAllForTesting();
 	g_render_ctx->GetPipelineCache()->DeleteAllPipelines();
 	g_render_ctx->GetDescriptorCache()->DeleteAllForTesting(ctx);
+	g_render_ctx->GetBindlessHeapCache()->DeleteAllForTesting(ctx);
 	// Keep each Vulkan buffer alive until descriptor sets that reference it are gone.
 	g_render_ctx->GetGdsBuffer()->ReleaseForTesting(ctx);
 	g_render_ctx->GetSamplerCache()->DeleteAllForTesting(ctx);

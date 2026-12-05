@@ -5,6 +5,8 @@
 #include "Kyty/Core/DbgAssert.h"
 #include "Kyty/Sys/SysProcess.h"
 
+#include "Emulator/Kernel/TimePort.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1781,6 +1783,7 @@ DebugStatsPerformanceSnapshot DebugStatsGetPerformanceSnapshot(bool reset)
 			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_compute_precompile_wait_since).count());
 		}
 	}
+	snapshot.guest_clock_held_ns                = Kernel::TimePort::GetGuestClockHeldNs();
 	snapshot.shader_translation_cache_hits      = take_window(g_shader_translation_cache_hits);
 	snapshot.shader_translation_cache_misses    = take_window(g_shader_translation_cache_misses);
 	snapshot.shader_translation_cache_evictions = take_window(g_shader_translation_cache_evictions);

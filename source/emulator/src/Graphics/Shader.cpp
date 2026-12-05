@@ -1,5 +1,6 @@
 #include "Kyty/Core/MagicEnum.h"
 #include "Emulator/Graphics/Shader.h"
+#include "Emulator/Kernel/TimePort.h"
 
 #include "Kyty/Core/Common.h"
 #include "Kyty/Core/DbgAssert.h"
@@ -753,16 +754,27 @@ bool ShaderNativePackedResult(const ShaderInstruction& inst)
 	// the original VCC enum interval. Carry destinations likewise need packing.
 	return ShaderInstructionTypeStartsWith(inst.type, "VCmp") ||
 	       inst.format == ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1 ||
+	       inst.format == ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Vsrc2 ||
 	       inst.format == ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2 ||
 	       inst.format == ShaderInstructionFormat::Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair;
 }
 
 ShaderInstruction ShaderWave32LaneMasks(const ShaderInstruction& inst)
 {
-	auto narrowed = inst;
+	switch (inst.format)
+	{
+		case ShaderInstructionFormat::SmaskVsrc0Vsrc1:
+		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1:
+		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Vsrc2:
+		case ShaderInstructionFormat::Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair:
+		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2:
+		case ShaderInstructionFormat::VdstVsrc0Vsrc1Smask2: break;
+		default: return inst;
+	}
 	// S_BFM_B64 shares the compare format but writes 64 bits of data.
-	if (!ShaderInstructionTypeStartsWith(inst.type, "V")) { return narrowed; }
-	const auto narrow = [](ShaderOperand* operand)
+	if (!ShaderInstructionTypeStartsWith(inst.type, "V")) { return inst; }
+	auto       narrowed = inst;
+	const auto narrow   = [](ShaderOperand* operand)
 	{
 		if (operand->size == 2 && (operand->type == ShaderOperandType::Sgpr || operand->type == ShaderOperandType::VccLo))
 		{
@@ -773,6 +785,7 @@ ShaderInstruction ShaderWave32LaneMasks(const ShaderInstruction& inst)
 	{
 		case ShaderInstructionFormat::SmaskVsrc0Vsrc1: narrow(&narrowed.dst); break;
 		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1:
+		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Vsrc2:
 		case ShaderInstructionFormat::Vdst2Sdst2Vsrc0Vsrc1Vsrc2Pair: narrow(&narrowed.dst2); break;
 		case ShaderInstructionFormat::VdstSdst2Vsrc0Vsrc1Ssrc2A2:
 			narrow(&narrowed.dst2);
@@ -799,6 +812,7 @@ bool ShaderUsesNativeWaveState(const ShaderCode& code)
 		    inst.mimg_address_num > static_cast<int>(std::size(inst.mimg_address))) { return true; }
 		if (ShaderNativeMaskOperand(inst.dst) || ShaderNativeMaskOperand(inst.dst2) || ShaderNativePackedResult(inst) ||
 		    ShaderInstructionTypeChangesExec(inst.type) || inst.type == ShaderInstructionType::VCndmaskB32 ||
+		    inst.type == ShaderInstructionType::VDivFmasF32 ||
 		    inst.type == ShaderInstructionType::VMbcntLoU32B32 || inst.type == ShaderInstructionType::VMbcntHiU32B32 ||
 		    inst.type == ShaderInstructionType::SCbranchExecz || inst.type == ShaderInstructionType::SCbranchExecnz ||
 		    inst.type == ShaderInstructionType::SCbranchVccz || inst.type == ShaderInstructionType::SCbranchVccnz ||
@@ -1121,6 +1135,11 @@ ShaderNativeWaveInfo ShaderAnalyzeNativeWave(const ShaderCode& code, uint32_t gu
 		info.refusal_reason = "guest wave width is not established by stage control";
 		return info;
 	}
+	if (code.UsesWave32Masks() && guest_wave_size != 32u)
+	{
+		EXIT("wave32 lane-mask loop lowered in a wave%u program (hash0 = 0x%08" PRIx32 ", crc32 = 0x%08" PRIx32 ")\n", guest_wave_size,
+		     code.GetHash0(), code.GetCrc32());
+	}
 	for (const auto& inst: code.GetInstructions())
 	{
 		if (!ShaderInstructionPerLaneLoweringPreconditions(inst))
@@ -1350,8 +1369,9 @@ struct ShaderVertexProgram
 	// Width-neutrality of the fused NGG front, shared by every program with this content.
 	std::shared_ptr<const ShaderNggFrontVerdict> ngg_front;
 	// Scans of front_code that every draw used to repeat.
-	bool                   front_has_getpc              = false;
-	bool                   front_has_global_memory_load = false;
+	bool                   front_has_getpc                       = false;
+	uint64_t               front_program_window_required_bytes   = 0;
+	bool                   front_has_global_memory_load          = false;
 	std::bitset<108>       front_sbuffer_base_sgprs;
 	// Indices of the front_code instructions the per-draw binding checks inspect.
 	std::vector<uint32_t>  front_buffer_loads;
@@ -1964,11 +1984,107 @@ static void ShaderParseMappedLocked(uint64_t shader_addr, ShaderCode* code, Shad
 	ShaderParse(reinterpret_cast<const uint32_t*>(shader_addr), code);
 }
 
+static bool ShaderIsConditionalBranch(const ShaderInstruction& inst)
+{
+	switch (inst.type)
+	{
+		case ShaderInstructionType::SCbranchExecz:
+		case ShaderInstructionType::SCbranchExecnz:
+		case ShaderInstructionType::SCbranchScc0:
+		case ShaderInstructionType::SCbranchScc1:
+		case ShaderInstructionType::SCbranchVccz:
+		case ShaderInstructionType::SCbranchVccnz: return true;
+		default: return false;
+	}
+}
+
+// The innermost forward skip [skip, end) that holds the branch at `index` and
+// ends before `target`; `target` when there is none.
+static uint32_t ShaderInnermostSkipEnd(const Vector<ShaderInstruction>& instructions, uint32_t index, uint32_t target)
+{
+	uint32_t end = target;
+	for (uint32_t i = 0; i < index; i++)
+	{
+		const auto& skip = instructions.At(i);
+		if (!ShaderIsConditionalBranch(skip))
+		{
+			continue;
+		}
+		const uint32_t skip_end = ShaderLabel(skip).GetDst();
+		if (skip_end > instructions.At(index).pc && skip_end < end)
+		{
+			end = skip_end;
+		}
+	}
+	return end;
+}
+
+// A forward branch whose target lies past the end of the forward skip around it
+// would close outside that skip, which structured control flow cannot express.
+// When the skip ends on the same branch to the same target, the inner branch
+// is sent there instead: nothing runs on that edge, so the branch at the end
+// tests the same state and takes the same exit.
+static void ShaderThreadCrossingBranches(ShaderCode* code)
+{
+	auto&                                       instructions = code->GetInstructions();
+	std::unordered_map<uint32_t, uint32_t>      index_of;
+	std::vector<std::pair<uint32_t, uint32_t>>  loops;
+	for (uint32_t i = 0; i < instructions.Size(); i++)
+	{
+		index_of[instructions.At(i).pc] = i;
+	}
+	for (const auto& label: code->GetLabels())
+	{
+		if (!label.IsDisabled() && label.GetDst() <= label.GetSrc())
+		{
+			loops.emplace_back(label.GetDst(), label.GetSrc());
+		}
+	}
+	const auto same_loops = [&loops](uint32_t a, uint32_t b)
+	{
+		return std::all_of(loops.begin(), loops.end(),
+		                   [a, b](const auto& loop) { return (loop.first <= a && a <= loop.second) == (loop.first <= b && b <= loop.second); });
+	};
+	for (uint32_t i = 0; i < instructions.Size(); i++)
+	{
+		const auto& branch = instructions.At(i);
+		const uint32_t target = ShaderLabel(branch).GetDst();
+		if (!ShaderIsConditionalBranch(branch) || target <= branch.pc)
+		{
+			continue;
+		}
+		const uint32_t end   = ShaderInnermostSkipEnd(instructions, i, target);
+		const auto     found = index_of.find(end);
+		if (end == target || found == index_of.end() || found->second == 0)
+		{
+			continue;
+		}
+		const auto& at_end = instructions.At(found->second);
+		// The skip must end where its body falls through, not after an else arm.
+		if (at_end.type != branch.type || ShaderLabel(at_end).GetDst() != target ||
+		    instructions.At(found->second - 1).type == ShaderInstructionType::SBranch || !same_loops(branch.pc, end) ||
+		    !same_loops(end, target) || code->ReadBlock(target).is_discard)
+		{
+			continue;
+		}
+		const uint32_t pc = branch.pc;
+		instructions[i].src[0].constant.i = static_cast<int32_t>(end - pc - 4u);
+		for (auto& label: code->GetLabels())
+		{
+			if (label.GetSrc() == pc && label.GetDst() == target)
+			{
+				label = ShaderLabel(end, pc);
+			}
+		}
+	}
+}
+
 static void ShaderParseMapped(uint64_t shader_addr, ShaderCode* code, ShaderContinuationMode continuation_mode,
 	                          bool capture_source_snapshot)
 {
 	std::shared_lock lifetime_lock(g_shader_lifetime_mutex);
 	ShaderParseMappedLocked(shader_addr, code, continuation_mode, capture_source_snapshot);
+	ShaderThreadCrossingBranches(code);
 }
 
 static std::vector<uint32_t> ShaderCopyProgramWords(uint64_t address, uint32_t bytes)
@@ -1992,6 +2108,336 @@ static std::vector<uint32_t> ShaderCopyProgramWords(uint64_t address, uint32_t b
 		EXIT("vertex program range became unreadable: address=0x%016" PRIx64 " size=0x%08" PRIx32 "\n", address, bytes);
 	}
 	return words;
+}
+
+namespace {
+
+// A compute call: S_SWAPPC_B64 at `index` jumps to the address held in the
+// user SGPR pair starting at `target_sgpr` and links into its own destination.
+struct ShaderComputeCallSite
+{
+	uint32_t index       = 0;
+	int      target_sgpr = 0;
+};
+
+// The guest range of one linked subroutine.
+struct ShaderComputeCallee
+{
+	uint64_t address = 0;
+	uint32_t bytes   = 0;
+};
+
+struct ShaderComputeCallLink
+{
+	std::vector<ShaderComputeCallee> callees;
+	uint64_t                         hash = 0;
+};
+
+} // namespace
+
+static bool ShaderWritesSgpr(const ShaderInstruction& inst, int sgpr)
+{
+	const auto covers = [sgpr](const ShaderOperand& op)
+	{ return op.type == ShaderOperandType::Sgpr && op.register_id <= sgpr && sgpr < op.register_id + std::max(op.size, 1); };
+	return covers(inst.dst) || covers(inst.dst2);
+}
+
+static bool ShaderIsPlainSgpr(const ShaderOperand& op, int size)
+{
+	return op.type == ShaderOperandType::Sgpr && op.size == size && op.register_id >= 0 && !op.negate && !op.absolute;
+}
+
+// A call target must be the dispatch value of a user SGPR pair: in the call's
+// own block both halves are S_MOV_B32 copies of a pair no write reaches, so
+// the target is known from the dispatch registers alone.
+static std::vector<ShaderComputeCallSite> ShaderFindComputeCallSites(const ShaderCode& code)
+{
+	std::vector<ShaderComputeCallSite> sites;
+	const auto&                        instructions = code.GetInstructions();
+	const auto is_block_entry = [&code](uint32_t pc)
+	{ return code.GetLabels().Contains(pc, [](auto label, auto target) { return label.GetDst() == target; }); };
+	for (uint32_t index = 0; index < instructions.Size(); index++)
+	{
+		const auto& call = instructions.At(index);
+		if (call.type != ShaderInstructionType::SSwappcB64)
+		{
+			continue;
+		}
+		if (!ShaderIsPlainSgpr(call.dst, 2) || !ShaderIsPlainSgpr(call.src[0], 2))
+		{
+			EXIT("compute call at pc 0x%08" PRIx32 " does not link through an SGPR pair\n", call.pc);
+		}
+		int      copied_from[2] = {-1, -1};
+		uint32_t copy_pc[2]     = {0, 0};
+		for (int half = 0; half < 2; half++)
+		{
+			const int sgpr = call.src[0].register_id + half;
+			for (uint32_t prior = index; prior > 0 && !is_block_entry(instructions.At(prior).pc); prior--)
+			{
+				const auto& inst = instructions.At(prior - 1u);
+				if (!ShaderWritesSgpr(inst, sgpr))
+				{
+					continue;
+				}
+				if (inst.type == ShaderInstructionType::SMovB32 && inst.src_num == 1 && ShaderIsPlainSgpr(inst.dst, 1) &&
+				    ShaderIsPlainSgpr(inst.src[0], 1))
+				{
+					copied_from[half] = inst.src[0].register_id;
+					copy_pc[half]     = inst.pc;
+				}
+				break;
+			}
+		}
+		if (copied_from[0] < 0 || copied_from[1] != copied_from[0] + 1)
+		{
+			EXIT("compute call at pc 0x%08" PRIx32 " has no user SGPR pair target\n", call.pc);
+		}
+		// A write reaches a copy when it precedes it or a branch returns from past it.
+		const uint32_t first_copy        = std::min(copy_pc[0], copy_pc[1]);
+		const uint32_t last_copy         = std::max(copy_pc[0], copy_pc[1]);
+		bool           returns_past_copy = false;
+		for (const auto& label: code.GetLabels())
+		{
+			returns_past_copy = returns_past_copy || (label.GetSrc() > first_copy && label.GetDst() <= first_copy);
+		}
+		for (const auto& inst: instructions)
+		{
+			if ((ShaderWritesSgpr(inst, copied_from[0]) || ShaderWritesSgpr(inst, copied_from[1])) &&
+			    (inst.pc < last_copy || returns_past_copy))
+			{
+				EXIT("compute call at pc 0x%08" PRIx32 " targets s%d, redefined at pc 0x%08" PRIx32 "\n", call.pc, copied_from[0],
+				     inst.pc);
+			}
+		}
+		sites.push_back({index, copied_from[0]});
+	}
+	return sites;
+}
+
+static bool ShaderTryCopyGuestWords(uint64_t address, uint32_t bytes, std::vector<uint32_t>* words)
+{
+	return Core::VirtualMemory::VisitReadableGuestRange(
+	    address, bytes,
+	    [](const void* source, uint64_t size, void* destination)
+	    {
+		    if (source == nullptr || destination == nullptr || size > UINT32_MAX) { return false; }
+		    auto* copy = static_cast<std::vector<uint32_t>*>(destination);
+		    copy->resize(static_cast<size_t>(size / sizeof(uint32_t)));
+		    std::memcpy(copy->data(), source, static_cast<size_t>(size));
+		    return true;
+	    },
+	    words);
+}
+
+// Hashes the caller address and every linked subroutine's current guest words.
+static uint64_t ShaderHashComputeCallees(uint64_t code_addr, const std::vector<ShaderComputeCallee>& callees)
+{
+	std::vector<uint64_t> state {code_addr};
+	std::vector<uint32_t> words;
+	for (const auto& callee: callees)
+	{
+		if (!ShaderTryCopyGuestWords(callee.address, callee.bytes, &words))
+		{
+			EXIT("compute subroutine became unreadable: address=0x%016" PRIx64 " size=0x%08" PRIx32 "\n", callee.address, callee.bytes);
+		}
+		state.push_back(callee.address);
+		state.push_back(XXH3_64bits(words.data(), words.size() * sizeof(uint32_t)));
+	}
+	return XXH3_64bits(state.data(), state.size() * sizeof(uint64_t)) | 1u;
+}
+
+// Decodes the subroutine at `address` behind two S_MOV_B32 that load the
+// return address into the call's link pair, as S_SWAPPC_B64 does (D = PC + 4).
+// The prefix keeps the callee's own relative branches valid.
+static uint32_t ShaderParseComputeCallee(uint64_t address, uint64_t return_address, int link_sgpr, ShaderCode* callee)
+{
+	constexpr uint32_t kPrefixWords = 4u;
+	for (uint32_t window = 1024u; window <= 65536u; window *= 4u)
+	{
+		std::vector<uint32_t> words;
+		if (!ShaderTryCopyGuestWords(address, window, &words))
+		{
+			break;
+		}
+		std::vector<uint32_t> source {0xbe8003ffu | (static_cast<uint32_t>(link_sgpr) << 16u), static_cast<uint32_t>(return_address),
+		                              0xbe8003ffu | (static_cast<uint32_t>(link_sgpr + 1) << 16u),
+		                              static_cast<uint32_t>(return_address >> 32u)};
+		source.insert(source.end(), words.begin(), words.end());
+		if (ShaderTryParseBounded(source.data(), static_cast<uint32_t>(source.size() * sizeof(uint32_t)), callee,
+		                          ShaderParseBoundary::Subroutine))
+		{
+			const auto& last = callee->GetInstructions().At(callee->GetInstructions().Size() - 1u);
+			// The return is one SOP1 word.
+			return last.pc + 4u - kPrefixWords * 4u;
+		}
+	}
+	EXIT("compute subroutine at 0x%016" PRIx64 " has no bounded return\n", address);
+	return 0;
+}
+
+// A linked subroutine is a leaf that returns once, through the unchanged
+// link pair, and never ends the program.
+static void ShaderCheckComputeCallee(const ShaderCode& callee, uint64_t address, int link_sgpr)
+{
+	const auto&    instructions = callee.GetInstructions();
+	const uint32_t count        = instructions.Size();
+	const auto&    ret          = instructions.At(count - 1u);
+	EXIT_IF(count < 3u || instructions.At(0).type != ShaderInstructionType::SMovB32 ||
+	        instructions.At(1).type != ShaderInstructionType::SMovB32);
+	if (!ShaderIsPlainSgpr(ret.src[0], 2) || ret.src[0].register_id != link_sgpr)
+	{
+		EXIT("compute subroutine at 0x%016" PRIx64 " does not return through its link pair\n", address);
+	}
+	for (uint32_t index = 2; index + 1u < count; index++)
+	{
+		const auto& inst = instructions.At(index);
+		if (inst.type == ShaderInstructionType::SSwappcB64 || inst.type == ShaderInstructionType::SSetpcB64 ||
+		    inst.type == ShaderInstructionType::SGetpcB64 || inst.type == ShaderInstructionType::SEndpgm ||
+		    ShaderWritesSgpr(inst, link_sgpr) || ShaderWritesSgpr(inst, link_sgpr + 1))
+		{
+			EXIT("compute subroutine at 0x%016" PRIx64 " is not a leaf: pc 0x%08" PRIx32 "\n", address, inst.pc);
+		}
+	}
+	for (const auto& label: callee.GetLabels())
+	{
+		if (label.GetDst() < instructions.At(2).pc || label.GetDst() > ret.pc)
+		{
+			EXIT("compute subroutine at 0x%016" PRIx64 " branches outside itself: pc 0x%08" PRIx32 "\n", address, label.GetSrc());
+		}
+	}
+}
+
+static void ShaderMakeStaticBranchOperand(ShaderInstruction* inst, uint32_t target_pc)
+{
+	const int64_t rel = static_cast<int64_t>(target_pc) - inst->pc - 4;
+	EXIT_IF(rel < INT32_MIN || rel > INT32_MAX);
+	inst->src[0].constant.i = static_cast<int32_t>(rel);
+}
+
+static void ShaderMakeStaticBranch(ShaderInstruction* inst, uint32_t target_pc)
+{
+	inst->type        = ShaderInstructionType::SBranch;
+	inst->format      = ShaderInstructionFormat::Label;
+	inst->src_num     = 1;
+	inst->src[0]      = {};
+	inst->src[0].type = ShaderOperandType::LiteralConstant;
+	inst->dst         = {};
+	ShaderMakeStaticBranchOperand(inst, target_pc);
+}
+
+// Replaces the call at `index` with the subroutine's code, the return-address
+// load first, and moves every later PC past it. The return falls through to
+// the instruction after the call.
+static void ShaderSpliceComputeCallee(ShaderCode* code, uint32_t index, const ShaderCode& callee)
+{
+	const auto     old       = code->GetInstructions();
+	const uint32_t call_pc   = old.At(index).pc;
+	const uint32_t shift     = callee.GetInstructions().At(callee.GetInstructions().Size() - 1u).pc;
+	const auto     moved     = [call_pc, shift](uint32_t pc) { return pc > call_pc ? pc + shift : pc; };
+	EXIT_IF(old.At(old.Size() - 1u).pc > UINT32_MAX / 2u - shift);
+	Vector<ShaderInstruction> instructions;
+	for (uint32_t i = 0; i < old.Size(); i++)
+	{
+		if (i == index)
+		{
+			for (auto inst: callee.GetInstructions())
+			{
+				inst.pc += call_pc;
+				instructions.Add(inst);
+			}
+			continue;
+		}
+		auto inst = old.At(i);
+		if (!ShaderInstructionHasStaticBranchTarget(inst.type))
+		{
+			inst.pc = moved(inst.pc);
+			instructions.Add(inst);
+			continue;
+		}
+		const auto target = static_cast<uint32_t>(static_cast<int64_t>(inst.pc) + 4 + inst.src[0].constant.i);
+		inst.pc           = moved(inst.pc);
+		ShaderMakeStaticBranchOperand(&inst, moved(target));
+		instructions.Add(inst);
+	}
+	auto& ret = instructions[index + callee.GetInstructions().Size() - 1u];
+	ShaderMakeStaticBranch(&ret, ret.pc + 4u);
+
+	Vector<ShaderLabel> labels;
+	Vector<ShaderLabel> indirect_labels;
+	for (const auto& label: code->GetLabels())
+	{
+		labels.Add(ShaderLabel(moved(label.GetDst()), moved(label.GetSrc())));
+	}
+	for (const auto& label: code->GetIndirectLabels())
+	{
+		indirect_labels.Add(ShaderLabel(moved(label.GetDst()), moved(label.GetSrc())));
+	}
+	for (const auto& label: callee.GetLabels())
+	{
+		labels.Add(ShaderLabel(label.GetDst() + call_pc, label.GetSrc() + call_pc));
+	}
+	for (const auto& label: callee.GetIndirectLabels())
+	{
+		indirect_labels.Add(ShaderLabel(label.GetDst() + call_pc, label.GetSrc() + call_pc));
+	}
+	labels.Add(ShaderLabel(ret.pc + 4u, ret.pc));
+	code->GetInstructions()   = instructions;
+	code->GetLabels()         = labels;
+	code->GetIndirectLabels() = indirect_labels;
+}
+
+// Links every compute call (depth one) in place, so the program keeps the
+// forward order structured control flow expects.
+static void ShaderLinkComputeCalls(ShaderCode* code, const HW::ComputeShaderInfo& regs, ShaderComputeCallLink* link)
+{
+	EXIT_IF(code == nullptr || link == nullptr);
+	const auto sites = ShaderFindComputeCallSites(*code);
+	if (sites.empty())
+	{
+		return;
+	}
+	// Linked code moves PCs, which a PC read would observe.
+	if (code->HasAnyOf({ShaderInstructionType::SGetpcB64}))
+	{
+		EXIT("compute program 0x%016" PRIx64 " reads its PC and makes calls\n", regs.cs_regs.data_addr);
+	}
+	const auto user_sgpr_count = std::min<uint32_t>(regs.cs_regs.user_sgpr, regs.cs_user_sgpr.count);
+	code->SetGuestSourceSnapshotStatus(ShaderGuestSourceSnapshotStatus::UnsupportedContinuation);
+	// Later calls first: every earlier call keeps its guest PC.
+	for (auto site = sites.rbegin(); site != sites.rend(); ++site)
+	{
+		const auto call = code->GetInstructions().At(site->index);
+		if (static_cast<uint32_t>(site->target_sgpr) + 1u >= user_sgpr_count)
+		{
+			EXIT("compute call at pc 0x%08" PRIx32 " targets s%d past the %u user SGPRs\n", call.pc, site->target_sgpr, user_sgpr_count);
+		}
+		const uint64_t address = (static_cast<uint64_t>(regs.cs_user_sgpr.value[site->target_sgpr + 1]) << 32u) |
+		                         regs.cs_user_sgpr.value[site->target_sgpr];
+		if (address == 0u || (address & 3u) != 0u)
+		{
+			EXIT("compute call at pc 0x%08" PRIx32 " has an invalid target 0x%016" PRIx64 "\n", call.pc, address);
+		}
+		ShaderCode callee;
+		callee.SetType(code->GetType());
+		const int      link_sgpr = call.dst.register_id;
+		const uint32_t bytes     = ShaderParseComputeCallee(address, regs.cs_regs.data_addr + call.pc + 4u, link_sgpr, &callee);
+		ShaderCheckComputeCallee(callee, address, link_sgpr);
+		// A subroutine that redefined a target would send a later call elsewhere.
+		for (const auto& target: sites)
+		{
+			for (const auto& inst: callee.GetInstructions())
+			{
+				if (ShaderWritesSgpr(inst, target.target_sgpr) || ShaderWritesSgpr(inst, target.target_sgpr + 1))
+				{
+					EXIT("compute callee 0x%016" PRIx64 " redefines call target s%d at pc 0x%08" PRIx32 "\n", address, target.target_sgpr,
+					     inst.pc);
+				}
+			}
+		}
+		ShaderSpliceComputeCallee(code, site->index, callee);
+		link->callees.insert(link->callees.begin(), {address, bytes});
+	}
+	link->hash = ShaderHashComputeCallees(regs.cs_regs.data_addr, link->callees);
 }
 
 static std::array<uint32_t, 4> ShaderVertexProgramFingerprint(const ShaderVertexProgram& program,
@@ -2121,8 +2567,9 @@ static std::shared_ptr<const ShaderVertexProgram> GetCachedVertexProgramLocked(c
 		     shader_addr, data.code_size_bytes);
 	}
 	program->front_scalar_flow = ShaderScalarFlowOf(program->front_code);
-	program->front_has_getpc              = program->front_code.HasAnyOf({ShaderInstructionType::SGetpcB64});
-	program->front_has_global_memory_load = ShaderHasGlobalMemoryLoad(program->front_code);
+	program->front_has_getpc                       = program->front_code.HasAnyOf({ShaderInstructionType::SGetpcB64});
+	program->front_program_window_required_bytes   = program->front_has_getpc ? ShaderProgramWindowRequiredBytes(program->front_code) : 0u;
+	program->front_has_global_memory_load          = ShaderHasGlobalMemoryLoad(program->front_code);
 	program->front_sbuffer_base_sgprs     = ShaderScalarBufferBaseSgprs(program->front_code);
 	for (uint32_t index = 0; index < program->front_code.GetInstructions().Size(); ++index)
 	{
@@ -2738,17 +3185,45 @@ namespace {
 
 std::atomic<bool> g_storage_address_reads {false};
 
-// A read-only V# from user data whose every consumer is a raw dword load the
-// translator can issue from a device address; anything the slot path or the
-// SGPR words carry beyond that keeps the slot.
-bool ShaderStorageBufferReadsByAddress(const ShaderStorageResources& storage, int i)
+// A read-only V# whose every consumer is a raw dword load the translator can
+// issue from a device address; anything the slot path or the SGPR words carry
+// beyond that keeps the slot. Dynamic V# loads qualify only when every mapping
+// for the slot is a guest-load vector buffer (e.g. GS user-data tables).
+bool ShaderStorageBufferReadsByAddress(const ShaderBindResources& bind, int i)
 {
+	const auto& storage = bind.storage_buffers;
+	bool        dynamic_guest_vector = false;
+	if (storage.sources[i] == ShaderStorageBindingSource::DynamicScalarLoad || storage.dynamic_sload[i])
+	{
+		if (storage.sources[i] != ShaderStorageBindingSource::DynamicScalarLoad || !storage.dynamic_sload[i])
+		{
+			return false;
+		}
+		bool any_record = false;
+		for (const auto& record: bind.dynamic_sloads.records)
+		{
+			if (record.kind == ShaderDynamicSLoadResourceKind::StorageBuffer && record.resource_index == i)
+			{
+				if (!record.guest_load)
+				{
+					return false;
+				}
+				any_record = true;
+			}
+		}
+		if (!any_record)
+		{
+			return false;
+		}
+		dynamic_guest_vector = true;
+	}
 	return Config::IsNextGen() && g_storage_address_reads.load(std::memory_order_relaxed) && storage.dword_loads_only[i] &&
-	       storage.start_register[i] >= 0 && storage.sources[i] != ShaderStorageBindingSource::DynamicScalarLoad &&
+	       storage.start_register[i] >= 0 &&
+	       (dynamic_guest_vector || storage.sources[i] != ShaderStorageBindingSource::DynamicScalarLoad) &&
 	       storage.accesses[i] == ShaderStorageAccess::Raw && ShaderStorageUsageIsReadOnly(storage.usages[i]) &&
 	       storage.exact_matches[i] && !storage.decoded_unknown[i] && !storage.indirect_descriptor_use[i] &&
-	       !storage.dynamic_sload[i] && !storage.unread_stream[i] && !storage.extended[i] && !storage.raw_tbuffer_use[i] &&
-	       !storage.row_redefined[i];
+	       (dynamic_guest_vector || !storage.dynamic_sload[i]) && !storage.unread_stream[i] && !storage.extended[i] &&
+	       !storage.raw_tbuffer_use[i] && !storage.row_redefined[i];
 }
 
 } // namespace
@@ -2823,7 +3298,7 @@ void ShaderCalcBindingIndices(ShaderBindResources* bind)
 	for (int i = 0; i < bind->storage_buffers.buffers_num; i++)
 	{
 		bind->storage_buffers.by_address[i] =
-		    bind->descriptor_flow_proven && ShaderStorageBufferReadsByAddress(bind->storage_buffers, i);
+		    bind->descriptor_flow_proven && ShaderStorageBufferReadsByAddress(*bind, i);
 		bind->storage_address_used          = bind->storage_address_used || bind->storage_buffers.by_address[i];
 	}
 	KYTY_PROFILER_FUNCTION();
@@ -2928,7 +3403,7 @@ void ShaderCalcBindingIndices(ShaderBindResources* bind)
 	if (bind->device_address_used)
 	{
 		bind->device_address_offset_dw = bind->push_constant_size / 4u;
-		bind->push_constant_size += 16u;
+		bind->push_constant_size += bind->device_store_used ? 32u : 16u;
 	}
 	bind->thread_limits_offset_dw = 0;
 	if (bind->thread_limits_used)
@@ -2967,6 +3442,9 @@ ShaderStorageUsage ShaderGetDirectStorageUsage(const ShaderCode& code, int start
 		switch (inst.type)
 		{
 			case ShaderInstructionType::BufferLoadUbyte:
+			case ShaderInstructionType::BufferLoadUshort:
+			case ShaderInstructionType::BufferLoadSbyte:
+			case ShaderInstructionType::BufferLoadSshort:
 			case ShaderInstructionType::BufferLoadDword:
 			case ShaderInstructionType::BufferLoadDwordx2:
 			case ShaderInstructionType::BufferLoadDwordx3:
@@ -2974,7 +3452,14 @@ ShaderStorageUsage ShaderGetDirectStorageUsage(const ShaderCode& code, int start
 			case ShaderInstructionType::BufferLoadFormatX:
 			case ShaderInstructionType::BufferLoadFormatXy:
 			case ShaderInstructionType::BufferLoadFormatXyz:
-			case ShaderInstructionType::BufferLoadFormatXyzw: is_load = true; break;
+			case ShaderInstructionType::BufferLoadFormatXyzw:
+			case ShaderInstructionType::BufferLoadFormatD16X:
+			case ShaderInstructionType::BufferLoadFormatD16HiX:
+			case ShaderInstructionType::BufferLoadFormatD16Xy:
+			case ShaderInstructionType::BufferLoadFormatD16Xyz:
+			case ShaderInstructionType::BufferLoadFormatD16Xyzw: is_load = true; break;
+			case ShaderInstructionType::BufferStoreByte:
+			case ShaderInstructionType::BufferStoreShort:
 			case ShaderInstructionType::BufferStoreDword:
 			case ShaderInstructionType::BufferStoreDwordx2:
 			case ShaderInstructionType::BufferStoreDwordx3:
@@ -2982,8 +3467,34 @@ ShaderStorageUsage ShaderGetDirectStorageUsage(const ShaderCode& code, int start
 		case ShaderInstructionType::BufferStoreFormatX:
 		case ShaderInstructionType::BufferStoreFormatXy:
 		case ShaderInstructionType::BufferStoreFormatXyzw:
+		case ShaderInstructionType::BufferStoreFormatD16X:
+		case ShaderInstructionType::BufferStoreFormatD16HiX:
+		case ShaderInstructionType::BufferStoreFormatD16Xy:
+		case ShaderInstructionType::BufferStoreFormatD16Xyz:
+		case ShaderInstructionType::BufferStoreFormatD16Xyzw:
 		case ShaderInstructionType::BufferAtomicAdd:
-		case ShaderInstructionType::BufferAtomicUmax: is_store = true; break;
+		case ShaderInstructionType::BufferAtomicAnd:
+		case ShaderInstructionType::BufferAtomicCmpswap:
+		case ShaderInstructionType::BufferAtomicOr:
+		case ShaderInstructionType::BufferAtomicSmax:
+		case ShaderInstructionType::BufferAtomicSmin:
+		case ShaderInstructionType::BufferAtomicSub:
+		case ShaderInstructionType::BufferAtomicSwap:
+		case ShaderInstructionType::BufferAtomicUmax:
+		case ShaderInstructionType::BufferAtomicUmin:
+		case ShaderInstructionType::BufferAtomicFmin:
+		case ShaderInstructionType::BufferAtomicFmax:
+		case ShaderInstructionType::BufferAtomicXor:
+		case ShaderInstructionType::BufferAtomicAndX2:
+		case ShaderInstructionType::BufferAtomicOrX2:
+		case ShaderInstructionType::BufferAtomicSwapX2:
+		case ShaderInstructionType::BufferAtomicAddX2:
+		case ShaderInstructionType::BufferAtomicSubX2:
+		case ShaderInstructionType::BufferAtomicSminX2:
+		case ShaderInstructionType::BufferAtomicUminX2:
+		case ShaderInstructionType::BufferAtomicSmaxX2:
+		case ShaderInstructionType::BufferAtomicUmaxX2:
+		case ShaderInstructionType::BufferAtomicXorX2: is_store = true; break;
 			default: break;
 		}
 
@@ -3038,17 +3549,25 @@ bool ShaderPreventsNoopPixelElision(const ShaderCode& code)
 	                      ShaderInstructionType::BufferAtomicOr, ShaderInstructionType::BufferAtomicSmax,
 	                      ShaderInstructionType::BufferAtomicSmin, ShaderInstructionType::BufferAtomicSub,
 	                      ShaderInstructionType::BufferAtomicUmax, ShaderInstructionType::BufferAtomicUmin,
+	                      ShaderInstructionType::BufferAtomicFmin, ShaderInstructionType::BufferAtomicFmax,
 	                      ShaderInstructionType::BufferAtomicXor, ShaderInstructionType::BufferAtomicSwap,
+	                      ShaderInstructionType::BufferAtomicCmpswap, ShaderInstructionType::BufferAtomicAndX2,
+	                      ShaderInstructionType::BufferAtomicOrX2, ShaderInstructionType::BufferAtomicXorX2,
+	                      ShaderInstructionType::BufferAtomicSwapX2, ShaderInstructionType::BufferAtomicAddX2, ShaderInstructionType::BufferAtomicSubX2, ShaderInstructionType::BufferAtomicSminX2,
+	                      ShaderInstructionType::BufferAtomicUminX2, ShaderInstructionType::BufferAtomicSmaxX2, ShaderInstructionType::BufferAtomicUmaxX2,
+	                      ShaderInstructionType::BufferStoreByte, ShaderInstructionType::BufferStoreShort,
 	                      ShaderInstructionType::BufferStoreDword,
 	                      ShaderInstructionType::BufferStoreDwordx2, ShaderInstructionType::BufferStoreDwordx3,
 	                      ShaderInstructionType::BufferStoreDwordx4, ShaderInstructionType::BufferStoreFormatX,
 	                      ShaderInstructionType::BufferStoreFormatXy, ShaderInstructionType::BufferStoreFormatXyzw,
-	                      ShaderInstructionType::DsAppend, ShaderInstructionType::DsConsume, ShaderInstructionType::DsAddU32,
+	                      ShaderInstructionType::BufferStoreFormatD16X, ShaderInstructionType::BufferStoreFormatD16HiX, ShaderInstructionType::BufferStoreFormatD16Xy, ShaderInstructionType::BufferStoreFormatD16Xyz, ShaderInstructionType::BufferStoreFormatD16Xyzw, ShaderInstructionType::DsAppend, ShaderInstructionType::DsConsume, ShaderInstructionType::DsAddU32,
 	                      ShaderInstructionType::DsAddRtnU32, ShaderInstructionType::DsCmpstB32, ShaderInstructionType::DsCmpstRtnB32,
 	                      ShaderInstructionType::DsAndB32, ShaderInstructionType::DsDecU32, ShaderInstructionType::DsIncU32,
 	                      ShaderInstructionType::DsMaxI32, ShaderInstructionType::DsMaxU32, ShaderInstructionType::DsMinI32,
-	                      ShaderInstructionType::DsMinU32, ShaderInstructionType::DsOrB32, ShaderInstructionType::DsRsubU32,
+	                      ShaderInstructionType::DsMinU32, ShaderInstructionType::DsMinF32, ShaderInstructionType::DsMaxF32,
+	                      ShaderInstructionType::DsOrB32, ShaderInstructionType::DsRsubU32,
 	                      ShaderInstructionType::DsSubU32, ShaderInstructionType::DsXorB32, ShaderInstructionType::DsWriteB32,
+	                      ShaderInstructionType::DsWriteB8, ShaderInstructionType::DsWriteB16, ShaderInstructionType::DsWriteB16D16Hi,
 	                      ShaderInstructionType::DsWrite2B32, ShaderInstructionType::DsWrite2St64B32,
 	                      ShaderInstructionType::DsWrite2B64, ShaderInstructionType::DsWrite2St64B64,
 	                      ShaderInstructionType::ImageStore, ShaderInstructionType::ImageStoreMip}) ||
@@ -3228,10 +3747,9 @@ static bool ShaderReadGuestDescriptorWords(uint64_t guest_address, uint32_t dwor
 	return Core::VirtualMemory::CopyFromGuestOrLent(words, guest_address, static_cast<uint64_t>(dwords) * sizeof(uint32_t));
 }
 
-bool ShaderSnapshotGuestDescriptorTable(uint64_t guest_address, uint32_t dwords, std::vector<uint32_t>* snapshot)
+bool ShaderSnapshotGuestDescriptorTable(uint64_t guest_address, uint32_t dwords, uint32_t* snapshot)
 {
-	if (snapshot == nullptr || guest_address == 0u || dwords == 0u || dwords > SHADER_GEN5_EUD_MAX_DWORDS ||
-	    snapshot->size() != static_cast<size_t>(dwords))
+	if (snapshot == nullptr || guest_address == 0u || dwords == 0u || dwords > SHADER_GEN5_EUD_MAX_DWORDS)
 	{
 		return false;
 	}
@@ -3241,25 +3759,42 @@ bool ShaderSnapshotGuestDescriptorTable(uint64_t guest_address, uint32_t dwords,
 		return false;
 	}
 
-	std::vector<uint32_t> verification(dwords);
+	constexpr uint32_t k_inline_dwords = 256u;
+	std::array<uint32_t, k_inline_dwords> stack_verification {};
+	std::vector<uint32_t>                 heap_verification;
+	uint32_t*                             verification = stack_verification.data();
+	if (dwords > k_inline_dwords)
+	{
+		heap_verification.resize(dwords);
+		verification = heap_verification.data();
+	}
 	constexpr uint32_t attempts = 2u;
 	for (uint32_t attempt = 0; attempt < attempts; ++attempt)
 	{
-		if (!ShaderReadGuestDescriptorWords(guest_address, dwords, snapshot->data()))
+		if (!ShaderReadGuestDescriptorWords(guest_address, dwords, snapshot))
 		{
 			return false;
 		}
 		ShaderNotifyGen5EudSnapshotTestHook();
-		if (!ShaderReadGuestDescriptorWords(guest_address, dwords, verification.data()))
+		if (!ShaderReadGuestDescriptorWords(guest_address, dwords, verification))
 		{
 			return false;
 		}
-		if (std::memcmp(snapshot->data(), verification.data(), static_cast<size_t>(bytes)) == 0)
+		if (std::memcmp(snapshot, verification, static_cast<size_t>(bytes)) == 0)
 		{
 			return true;
 		}
 	}
 	return false;
+}
+
+bool ShaderSnapshotGuestDescriptorTable(uint64_t guest_address, uint32_t dwords, std::vector<uint32_t>* snapshot)
+{
+	if (snapshot == nullptr || snapshot->size() != static_cast<size_t>(dwords))
+	{
+		return false;
+	}
+	return ShaderSnapshotGuestDescriptorTable(guest_address, dwords, snapshot->data());
 }
 
 // Gen5 direct-resource type 5 is the EUD pointer when eud_size_dw != 0,
@@ -3530,7 +4065,8 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 					{
 						break;
 					}
-					usage = ShaderGetDirectStorageUsage(*code, reg + user_data_register_base);
+					usage = (code_memo != nullptr) ? code_memo->DirectStorageUsage(*code, reg + user_data_register_base)
+					                               : ShaderGetDirectStorageUsage(*code, reg + user_data_register_base);
 					if (usage == ShaderStorageUsage::Unknown)
 					{
 						usage = ShaderStorageUsage::ReadOnly;
@@ -3556,7 +4092,10 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 	// Every resource in this draw/dispatch must come from one observed EUD
 	// table version. Reading descriptor words directly from guest memory lets a
 	// concurrent table update combine two versions into a valid-looking V#/T#.
-	std::vector<uint32_t> eud_snapshot;
+	constexpr uint32_t                        k_eud_inline_dwords = 256u;
+	std::array<uint32_t, k_eud_inline_dwords> eud_stack {};
+	std::vector<uint32_t>                     eud_heap;
+	uint32_t*                                 eud_words = nullptr;
 	if (eud_pointer_valid)
 	{
 		uint32_t required_end_dw = 0u;
@@ -3573,10 +4112,17 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 			{
 				EXIT("invalid Gen5 EUD snapshot size: dwords=%u\n", static_cast<unsigned>(required_end_dw));
 			}
-			eud_snapshot.resize(required_end_dw);
-			if (!ShaderSnapshotGuestDescriptorTable(eud_guest_address, required_end_dw, &eud_snapshot))
+			if (required_end_dw <= k_eud_inline_dwords)
 			{
-				const bool readable = ShaderReadGuestDescriptorWords(eud_guest_address, required_end_dw, eud_snapshot.data());
+				eud_words = eud_stack.data();
+			} else
+			{
+				eud_heap.resize(required_end_dw);
+				eud_words = eud_heap.data();
+			}
+			if (!ShaderSnapshotGuestDescriptorTable(eud_guest_address, required_end_dw, eud_words))
+			{
+				const bool readable = ShaderReadGuestDescriptorWords(eud_guest_address, required_end_dw, eud_words);
 				// An owned but unreadable table was protected or decommitted; an unowned one was unmapped.
 				const bool guest_owned =
 				    Core::VirtualMemory::IsRangeGuestOwned(eud_guest_address, static_cast<uint64_t>(required_end_dw) * sizeof(uint32_t));
@@ -3585,7 +4131,7 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 				     bind->extended.start_register, guest_owned ? 1 : 0);
 			}
 			uint32_t expanded_end_dw = required_end_dw;
-			if (!ShaderGen5EudExpandEndDwordsForSharpImages(user_data, user_sgpr_num, eud_snapshot.data(), required_end_dw,
+			if (!ShaderGen5EudExpandEndDwordsForSharpImages(user_data, user_sgpr_num, eud_words, required_end_dw,
 			                                                &expanded_end_dw))
 			{
 				EXIT("invalid Gen5 EUD image sharp span: dwords=%u\n", static_cast<unsigned>(required_end_dw));
@@ -3601,7 +4147,7 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 		{
 			EXIT("unstable Gen5 EUD image sharp classification\n");
 		}
-		extended_buffer       = eud_snapshot.data();
+		extended_buffer       = eud_words;
 		info->extended_buffer = true;
 	}
 
@@ -3801,11 +4347,29 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 		ShaderCollectDynamicScalarResources(*eud_code, bind, user_sgpr, info, extended_buffer, user_data->eud_size_dw,
 		                                    user_data_register_base, *eud_flow, eud_memo);
 	}
+	if (code != nullptr)
+	{
+		for (const auto& inst: code->GetInstructions())
+		{
+			if (inst.type == ShaderInstructionType::ImageGather4 && inst.mimg_explicit_lod)
+			{
+				bind->explicit_lod_gather_used = true;
+				break;
+			}
+		}
+	}
 	if (code != nullptr && !vertex_resource_types)
 	{
-		ShaderCollectPointerTableResources(*code, bind, user_sgpr, info, user_data->srt_size_dw, user_data_register_base, *code_flow,
+		ShaderCollectPointerTableResources(*code, bind, user_sgpr, user_sgpr_num, info, user_data->srt_size_dw, user_data_register_base, *code_flow,
 		                                   code_memo);
 		ShaderCollectConstantSamplers(*code, bind, info, user_data_register_base, code_memo);
+		ShaderCollectTableSamplers(*code, bind, info, user_sgpr, user_data->srt_size_dw, user_data_register_base, *code_flow,
+		                           code_memo);
+		ShaderCollectHeapDescriptors(*code, bind, info, user_sgpr, user_data->srt_size_dw, user_data_register_base, *code_flow,
+		                             code_memo);
+		ShaderCollectBindlessHeapResources(*code, bind, user_sgpr,
+		                                   std::max<uint16_t>(user_data->srt_size_dw, static_cast<uint16_t>(user_sgpr_num)),
+		                                   user_data_register_base, *code_flow, code_memo);
 	}
 
 	// Gen5 metadata is advisory: some shaders address an S# descriptor directly
@@ -3817,8 +4381,9 @@ void ShaderParseUsage2(const ShaderUserData* user_data, ShaderParsedUsage* info,
 		for (const uint32_t current: code_indices.buffer_accesses)
 		{
 			const auto& inst = code->GetInstructions().At(current);
+			const auto* bl_load = ShaderFindBindlessHeapLoad(*bind, inst.pc);
 			if (!ShaderInstructionIsScalarBufferLoad(inst) || inst.src_num == 0 || inst.src[0].type != ShaderOperandType::Sgpr ||
-			    inst.src[0].size != 4 || ShaderIsDynamicScalarStorageConsumer(*bind, inst))
+			    inst.src[0].size != 4 || ShaderIsDynamicScalarStorageConsumer(*bind, inst) || (bl_load != nullptr && bl_load->skip_raw_load))
 			{
 				continue;
 			}
@@ -4079,7 +4644,8 @@ int32_t ShaderDetectVertexOffsetSgpr(const ShaderCode& code, uint32_t user_data_
 	for (const auto& inst: code.GetInstructions())
 	{
 		if (inst.type == ShaderInstructionType::BufferLoadFormatX || inst.type == ShaderInstructionType::BufferLoadFormatXy ||
-		    inst.type == ShaderInstructionType::BufferLoadFormatXyz || inst.type == ShaderInstructionType::BufferLoadFormatXyzw)
+		    inst.type == ShaderInstructionType::BufferLoadFormatXyz || inst.type == ShaderInstructionType::BufferLoadFormatXyzw ||
+		    inst.type == ShaderInstructionType::BufferLoadFormatD16X || inst.type == ShaderInstructionType::BufferLoadFormatD16HiX || inst.type == ShaderInstructionType::BufferLoadFormatD16Xy || inst.type == ShaderInstructionType::BufferLoadFormatD16Xyz || inst.type == ShaderInstructionType::BufferLoadFormatD16Xyzw)
 		{
 			break;
 		}
@@ -4326,6 +4892,23 @@ void ShaderGetInputInfoVS(const HW::VertexShaderInfo* regs, const HW::ShaderRegi
 		ShaderCollectRedefinedBufferDescriptors(info->program->code, &info->bind, kGen5GsFrontUserDataBase, *info->program->scalar_flow,
 		                                        &info->program->resource_memo);
 		ShaderProveFrontStorageReads(*info->program, &info->bind, kGen5GsFrontUserDataBase);
+		// T# and S# read through an SRT pointer table, or an S# built from
+		// constants, bind like the other stages'; buffers keep the paths above.
+		if (data.user_data != nullptr)
+		{
+			ShaderCollectPointerTableResources(info->program->code, &info->bind, user_sgpr, static_cast<int>(user_sgpr_num), &usage,
+			                                   data.user_data->srt_size_dw, kGen5GsFrontUserDataBase, *info->program->scalar_flow,
+			                                   &info->program->resource_memo, true);
+			ShaderCollectConstantSamplers(info->program->code, &info->bind, &usage, kGen5GsFrontUserDataBase,
+			                              &info->program->resource_memo);
+			ShaderCollectTableSamplers(info->program->code, &info->bind, &usage, user_sgpr, data.user_data->srt_size_dw,
+			                           kGen5GsFrontUserDataBase, *info->program->scalar_flow, &info->program->resource_memo);
+			ShaderCollectHeapDescriptors(info->program->code, &info->bind, &usage, user_sgpr, data.user_data->srt_size_dw,
+			                             kGen5GsFrontUserDataBase, *info->program->scalar_flow, &info->program->resource_memo);
+			ShaderCollectBindlessHeapResources(info->program->code, &info->bind, user_sgpr,
+			                                   std::max<uint16_t>(data.user_data->srt_size_dw, static_cast<uint16_t>(user_sgpr_num)),
+			                                   kGen5GsFrontUserDataBase, *info->program->scalar_flow, &info->program->resource_memo);
+		}
 		ShaderBindGsUserDataDescriptors(info->program->code, info->program->gs_user_data_loads, regs->gs_user_data_addr, user_sgpr,
 		                                &info->bind, &usage, &info->program->resource_memo);
 		if (vs_isa != nullptr)
@@ -4339,8 +4922,9 @@ void ShaderGetInputInfoVS(const HW::VertexShaderInfo* regs, const HW::ShaderRegi
 			                                      &info->program->resource_memo);
 			// Constant tables embedded after the code are addressed from GETPC;
 			// the base stays runtime data so a cached pipeline can relocate.
-			info->bind.program_base_used   = info->program->front_has_getpc;
-			info->bind.program_base        = info->bind.program_base_used ? shader_addr : 0u;
+			info->bind.program_base_used             = info->program->front_has_getpc;
+			info->bind.program_base                  = info->bind.program_base_used ? shader_addr : 0u;
+			info->bind.program_window_required_bytes = info->bind.program_base_used ? info->program->front_program_window_required_bytes : 0u;
 			info->bind.device_address_used =
 			    info->program->front_has_global_memory_load || !info->bind.redefined_descriptor_consumers.IsEmpty() ||
 			    VertexFrontReadsGuestMemory(*info->program, info->bind, kGen5GsFrontUserDataBase, static_cast<int>(user_sgpr_num));
@@ -4526,6 +5110,17 @@ static bool ShaderScalarLoadNeedsGuestAddress(const ShaderInstruction& inst, con
 	{
 		return false;
 	}
+	if (const auto* bindless = ShaderFindBindlessHeapLoad(bind, inst.pc); bindless != nullptr && bindless->skip_raw_load)
+	{
+		return false;
+	}
+	for (const auto& record: bind.dynamic_sloads.records)
+	{
+		if (record.instruction_pc == inst.pc && record.guest_load)
+		{
+			return true;
+		}
+	}
 	if (inst.src[0].type == ShaderOperandType::Sgpr && bind.extended.used && inst.src[0].register_id == bind.extended.start_register &&
 	    !ShaderEudDescriptorLoadIsUnmapped(bind, inst))
 	{
@@ -4560,13 +5155,6 @@ static bool ShaderHasRuntimeDescriptorLoad(const ShaderCode& code, const ShaderB
 bool ShaderHasUnboundBufferLoad(const ShaderCode& code, const ShaderBindResources& bind, int user_data_register_base)
 {
 	return ShaderHasRuntimeDescriptorLoad(code, bind, user_data_register_base, ShaderInstructionIsBufferLoad);
-}
-
-// Typed loads count outside the vertex stage only: there the stream resolver
-// owns the fetched stream V#s, whose base is a guest address by design.
-static bool ShaderHasUnboundTypedBufferLoad(const ShaderCode& code, const ShaderBindResources& bind)
-{
-	return ShaderHasRuntimeDescriptorLoad(code, bind, 0, ShaderInstructionIsTypedBufferLoad);
 }
 
 static std::vector<uint32_t> ShaderFindDescriptorLoadIndices(const ShaderCode& code)
@@ -4612,9 +5200,31 @@ bool ShaderImageReadReturnsDmaskComponents(ShaderInstructionType type)
 	}
 }
 
+bool ShaderImageWriteTargetsZeroResource(const ShaderBindResources& bind, const ShaderInstruction& inst)
+{
+	const bool write = inst.type == ShaderInstructionType::ImageStore || inst.type == ShaderInstructionType::ImageStoreMip ||
+	                   ShaderIsImageAtomic(inst.type);
+	if (!write || inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr)
+	{
+		return false;
+	}
+	// Only a loaded descriptor is recorded for a write (ShaderAddDynamicTextureResource, ShaderBindSplitPointerTexture).
+	const auto& zero = bind.zero_image_resources;
+	for (int i = 0; i < zero.images_num; ++i)
+	{
+		if (zero.loaded[i] && zero.start_register[i] == inst.src[1].register_id && inst.pc > zero.load_pc[i] && inst.pc <= zero.last_pc[i])
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 bool ShaderImageReadsZeroResource(const ShaderBindResources& bind, const ShaderInstruction& inst)
 {
-	if (!ShaderImageReadReturnsDmaskComponents(inst.type) || inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr)
+	// An unbound resource returns zeros to every read, so a gather's four texels are zero too.
+	const bool gather = inst.type == ShaderInstructionType::ImageGather4 || inst.type == ShaderInstructionType::ImageGather4C;
+	if ((!ShaderImageReadReturnsDmaskComponents(inst.type) && !gather) || inst.src_num < 2 || inst.src[1].type != ShaderOperandType::Sgpr)
 	{
 		return false;
 	}
@@ -4860,8 +5470,10 @@ void ShaderGetInputInfoPS(const HW::PixelShaderInfo* regs, const HW::ShaderRegis
 			    pixel_analysis->color_exports                = ShaderSummarizePixelColorExports(*code);
 			    pixel_analysis->interpolation                = ShaderSummarizePixelInterpolation(*code);
 			    pixel_analysis->uses_native_wave_state      = ShaderUsesNativeWaveState(*code);
-			    pixel_analysis->has_getpc                   = code->HasAnyOf({ShaderInstructionType::SGetpcB64});
-			    pixel_analysis->has_global_memory_load      = ShaderHasGlobalMemoryLoad(*code);
+			    pixel_analysis->has_getpc                     = code->HasAnyOf({ShaderInstructionType::SGetpcB64});
+			    pixel_analysis->program_window_required_bytes =
+			        pixel_analysis->has_getpc ? ShaderProgramWindowRequiredBytes(*code) : 0u;
+			    pixel_analysis->has_global_memory_load        = ShaderHasGlobalMemoryLoad(*code);
 			    pixel_analysis->descriptor_load_indices     = ShaderFindDescriptorLoadIndices(*code);
 			    return RenderResolutionShaderAnalysis {AnalyzeResolutionShaderUsage(*code), code,
 			                                           std::make_shared<ShaderNativeWaveVerdict>(),
@@ -4891,8 +5503,10 @@ void ShaderGetInputInfoPS(const HW::PixelShaderInfo* regs, const HW::ShaderRegis
 		// GETPC uses runtime metadata so relocated pixel programs keep their
 		// inline tables. A constructed V# must read guest bytes, not index the
 		// descriptor array using its base address.
-		ps_info->bind.program_base_used = analysis.pixel_analysis->has_getpc;
-		ps_info->bind.program_base = ps_info->bind.program_base_used ? regs->ps_regs.data_addr : 0u;
+		ps_info->bind.program_base_used             = analysis.pixel_analysis->has_getpc;
+		ps_info->bind.program_base                  = ps_info->bind.program_base_used ? regs->ps_regs.data_addr : 0u;
+		ps_info->bind.program_window_required_bytes =
+		    ps_info->bind.program_base_used ? analysis.pixel_analysis->program_window_required_bytes : 0u;
 		const auto& instructions = analysis.code->GetInstructions();
 		const auto& loads        = analysis.pixel_analysis->descriptor_load_indices;
 		ps_info->bind.device_address_used =
@@ -4900,6 +5514,21 @@ void ShaderGetInputInfoPS(const HW::PixelShaderInfo* regs, const HW::ShaderRegis
 		    std::any_of(loads.begin(), loads.end(), [&instructions, &bind = ps_info->bind](uint32_t index) {
 			    return ShaderPixelLoadNeedsGuestAddress(instructions.At(index), bind);
 		    });
+		if (ShaderHasImageAtomic64(*analysis.code))
+		{
+			for (uint32_t idx = 0; idx < instructions.Size(); ++idx)
+			{
+				const auto& inst = instructions.At(idx);
+				if (ShaderIsImageAtomic(inst.type) && inst.mimg_dmask == 3u)
+				{
+					const int descriptor = ShaderFindImageStorageTextureDescriptor(*analysis.code, idx, ps_info->bind, 0);
+					if (descriptor >= 0 && descriptor < ps_info->bind.textures2D.textures_num)
+					{
+						ps_info->bind.textures2D.desc[descriptor].atomic_64bit = true;
+					}
+				}
+			}
+		}
 	} else
 	{
 		ShaderParseUsage(regs->ps_regs.data_addr, &usage, &ps_info->bind, regs->ps_user_sgpr, regs->ps_regs.rsrc2.user_sgpr);
@@ -4930,26 +5559,6 @@ bool ShaderHasGlobalMemoryLoad(const ShaderCode& code)
 	                      ShaderInstructionType::GlobalLoadUbyteD16Hi, ShaderInstructionType::GlobalLoadSbyteD16Hi});
 }
 
-static bool ShaderUsesGuestDeviceAddress(const ShaderCode& code, const ShaderBindResources& bind)
-{
-	if (ShaderHasUnboundBufferLoad(code, bind) || ShaderHasUnboundTypedBufferLoad(code, bind) || ShaderHasGlobalMemoryLoad(code))
-	{
-		return true;
-	}
-	for (const auto& inst: code.GetInstructions())
-	{
-		if (inst.type == ShaderInstructionType::ImageBvhIntersectRay)
-		{
-			return true;
-		}
-		if (ShaderScalarLoadNeedsGuestAddress(inst, bind) || ShaderScalarBufferUsesRuntimeDescriptor(bind, inst))
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
 namespace {
 
 // Code-only analyses of one compute program, shared by every dispatch of it.
@@ -4959,6 +5568,18 @@ struct ComputeProgramAnalysis
 	std::shared_ptr<const ShaderCode>             code;
 	std::shared_ptr<const ShaderScalarFlow>       scalar_flow;
 	std::shared_ptr<const ShaderCodeResourceMemo> resource_memo;
+	bool                                          uses_native_wave_state           = false;
+	bool                                          has_lane_private_blockers        = false;
+	bool                                          has_getpc                        = false;
+	bool                                          has_unconditional_device_address = false;
+	std::vector<uint32_t>                         descriptor_load_indices;
+	ShaderComputeUniformBufferFillEvidence        uniform_buffer_fill;
+	ShaderComputeMetaFillEvidence                 meta_fill;
+	ShaderComputeTileCoverageHints                tile_coverage_hints;
+	std::vector<ShaderComputeEmptyGateCandidate>  empty_gate_candidates;
+	// Calls of the program as decoded; a linked analysis has none left.
+	std::vector<ShaderComputeCallSite>            call_sites;
+	ShaderComputeCallLink                         call_link;
 	mutable std::once_flag                        native_equivalence_once;
 	mutable ShaderComputeWaveAnalysisResult       native_equivalence;
 
@@ -4974,10 +5595,42 @@ class ComputeProgramAnalysisCache
 public:
 	explicit ComputeProgramAnalysisCache(size_t max_entries): m_max_entries(max_entries) {}
 
-	[[nodiscard]] std::shared_ptr<const ComputeProgramAnalysis> GetOrAnalyze(const HW::CsStageRegisters& regs, uint32_t guest_wave_size)
+	// A program that calls subroutines is analyzed once more per distinct set of
+	// call targets, linked; its entry is rebuilt when a subroutine's words change.
+	[[nodiscard]] std::shared_ptr<const ComputeProgramAnalysis> GetOrAnalyze(const HW::ComputeShaderInfo& regs, uint32_t guest_wave_size)
 	{
-		const Key                   key {regs.data_addr, regs.chksum, guest_wave_size};
 		std::lock_guard<std::mutex> lock(m_mutex);
+		auto program = FindOrAnalyze({regs.cs_regs.data_addr, regs.cs_regs.chksum, guest_wave_size, 0u}, regs);
+		if (program->call_sites.empty())
+		{
+			return program;
+		}
+		std::vector<uint32_t> targets;
+		for (const auto& site: program->call_sites)
+		{
+			targets.push_back(regs.cs_user_sgpr.value[site.target_sgpr]);
+			targets.push_back(regs.cs_user_sgpr.value[site.target_sgpr + 1]);
+		}
+		const Key key {regs.cs_regs.data_addr, regs.cs_regs.chksum, guest_wave_size,
+		               XXH3_64bits(targets.data(), targets.size() * sizeof(uint32_t)) | 1u};
+		if (auto found = m_entries.find(key); found != m_entries.end())
+		{
+			const auto& link = found->second.analysis->call_link;
+			if (ShaderHashComputeCallees(regs.cs_regs.data_addr, link.callees) == link.hash)
+			{
+				found->second.last_use = ++m_use_seq;
+				return found->second.analysis;
+			}
+			m_entries.erase(found);
+		}
+		return FindOrAnalyze(key, regs);
+	}
+
+private:
+	using Key = std::tuple<uint64_t, uint64_t, uint32_t, uint64_t>;
+
+	std::shared_ptr<const ComputeProgramAnalysis> FindOrAnalyze(const Key& key, const HW::ComputeShaderInfo& regs)
+	{
 		if (auto found = m_entries.find(key); found != m_entries.end())
 		{
 			found->second.last_use = ++m_use_seq;
@@ -4995,27 +5648,53 @@ public:
 			}
 			m_entries.erase(oldest);
 		}
-		auto code = std::make_shared<ShaderCode>();
+		const uint32_t guest_wave_size = std::get<2>(key);
+		const bool     linked          = std::get<3>(key) != 0u;
+		const Kernel::TimePort::GuestClockHold clock_hold;
+		auto           code            = std::make_shared<ShaderCode>();
 		code->SetType(ShaderType::Compute);
+		auto analysis = std::make_shared<ComputeProgramAnalysis>();
 		{
 			DebugStatsScopedTimer timer(RecordShaderInputAnalysis);
-			ShaderParseMapped(regs.data_addr, code.get(), ShaderContinuationMode::None, true);
+			ShaderParseMapped(regs.cs_regs.data_addr, code.get(), ShaderContinuationMode::None, true);
+			if (linked)
+			{
+				ShaderLinkComputeCalls(code.get(), regs, &analysis->call_link);
+			} else
+			{
+				analysis->call_sites = ShaderFindComputeCallSites(*code);
+			}
 		}
-		auto analysis           = std::make_shared<ComputeProgramAnalysis>();
-		analysis->scalar_flow   = ShaderScalarFlowOf(*code, guest_wave_size);
-		analysis->resource_memo = std::make_shared<ShaderCodeResourceMemo>();
-		analysis->code          = std::move(code);
+		if (guest_wave_size == 32u)
+		{
+			code->SetWave32Masks();
+		}
+		analysis->scalar_flow                      = ShaderScalarFlowOf(*code, guest_wave_size);
+		analysis->resource_memo                    = std::make_shared<ShaderCodeResourceMemo>();
+		analysis->uses_native_wave_state           = ShaderUsesNativeWaveState(*code);
+		analysis->has_lane_private_blockers =
+		    code->HasAnyOf({ShaderInstructionType::VReadfirstlaneB32, ShaderInstructionType::SBarrier});
+		analysis->has_getpc                        = code->HasAnyOf({ShaderInstructionType::SGetpcB64});
+		analysis->has_unconditional_device_address =
+		    ShaderHasGlobalMemoryLoad(*code) || code->HasAnyOf({ShaderInstructionType::ImageBvhIntersectRay});
+		if (!analysis->has_unconditional_device_address)
+		{
+			analysis->descriptor_load_indices = ShaderFindDescriptorLoadIndices(*code);
+		}
+		analysis->uniform_buffer_fill   = AnalyzeShaderComputeUniformBufferFill(*code);
+		analysis->meta_fill             = AnalyzeShaderComputeMetaFillCode(*code);
+		analysis->tile_coverage_hints   = AnalyzeShaderComputeTileCoverageHints(*code);
+		analysis->empty_gate_candidates = AnalyzeShaderComputeEmptyGateCandidates(*code);
+		analysis->code                  = std::move(code);
 		m_entries.emplace(key, Entry {analysis, ++m_use_seq});
 		return analysis;
 	}
 
-private:
-	using Key = std::tuple<uint64_t, uint64_t, uint32_t>;
 	struct KeyHash
 	{
 		size_t operator()(const Key& key) const
 		{
-			const uint64_t words[3] = {std::get<0>(key), std::get<1>(key), std::get<2>(key)};
+			const uint64_t words[4] = {std::get<0>(key), std::get<1>(key), std::get<2>(key), std::get<3>(key)};
 			return static_cast<size_t>(XXH3_64bits(words, sizeof(words)));
 		}
 	};
@@ -5040,7 +5719,9 @@ static ComputeProgramAnalysisCache g_compute_program_analysis_cache(512);
 static bool NativeEquivalenceFitsWorkgroup(const ShaderComputeWaveAnalysisResult& native, const ShaderComputeInputInfo& info)
 {
 	const uint64_t invocations = static_cast<uint64_t>(info.threads_num[0]) * info.threads_num[1] * info.threads_num[2];
-	return native.supported && (!native.reads_quad_lanes || invocations % 4u == 0u);
+	// A host barrier must be reached by every invocation: no lane may be launched with EXEC clear.
+	const bool barriers_reached = native.lds_order_barriers.empty() || !info.thread_limits_used;
+	return native.supported && barriers_reached && (!native.reads_quad_lanes || invocations % 4u == 0u);
 }
 
 void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderRegisters* /*sh*/, uint32_t dispatch_mode,
@@ -5060,6 +5741,8 @@ void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderReg
 	info->meta_fill           = {};
 	info->uniform_buffer_fill = {};
 	info->native_wave_sensitive = false;
+	info->lane_private_masks    = false;
+	info->lds_order_barriers.clear();
 	info->required_subgroup_size = 0;
 	info->threads_num[0] = regs->cs_regs.num_thread_x;
 	info->threads_num[1] = regs->cs_regs.num_thread_y;
@@ -5093,16 +5776,27 @@ void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderReg
 		(void)ShaderGetMappedData(regs->cs_regs.data_addr, &data);
 		if (data.user_data == nullptr) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: data.user_data == nullptr condition ignored (continuing)\n"); }
 		// The dispatch plan fixed the guest wave size; lane masks follow it.
-		const auto        program = g_compute_program_analysis_cache.GetOrAnalyze(regs->cs_regs, info->wave_layout.guest_wave_size);
+		const auto        program = g_compute_program_analysis_cache.GetOrAnalyze(*regs, info->wave_layout.guest_wave_size);
+		info->call_link_hash      = program->call_link.hash;
 		const ShaderCode& code    = *program->code;
 		const auto*       memo    = program->resource_memo.get();
+		info->scratch_dwords      = code.HasAnyOf({ShaderInstructionType::ScratchLoadDword, ShaderInstructionType::FlatStoreDword})
+		                                ? data.scratch_dwords_per_lane
+		                                : 0u;
 		const auto user_sgpr_num =
 		    ShaderResolveGen5UserSgprCount(regs->cs_regs.user_sgpr, regs->cs_user_sgpr.count, data.user_data->eud_size_dw);
-		ShaderParseUsage2(data.user_data, &usage, &info->bind, regs->cs_user_sgpr, static_cast<int>(user_sgpr_num), &code, 0, false,
-		                  nullptr, program->scalar_flow.get(), nullptr, memo);
+		{
+			std::optional<Kernel::TimePort::GuestClockHold> usage_clock_hold;
+			if (code.GetInstructions().Size() >= 512u)
+			{
+				usage_clock_hold.emplace();
+			}
+			ShaderParseUsage2(data.user_data, &usage, &info->bind, regs->cs_user_sgpr, static_cast<int>(user_sgpr_num), &code, 0, false,
+			                  nullptr, program->scalar_flow.get(), nullptr, memo);
+		}
 		if (info->wave_layout.strategy == ShaderComputeWaveStrategy::Native && info->wave_layout.guest_wave_size == 32u)
 		{
-			info->native_wave_sensitive = ShaderUsesNativeWaveState(code);
+			info->native_wave_sensitive  = program->uses_native_wave_state;
 			info->required_subgroup_size = info->native_wave_sensitive ? 32u : 0u;
 			if (info->native_wave_sensitive && info->wave32_split_valid)
 			{
@@ -5124,17 +5818,22 @@ void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderReg
 			}
 			if (!NativeEquivalenceFitsWorkgroup(native, *info))
 			{
-				EXIT("wave64 dispatch reads DPP quads across a partial quad: local=%ux%ux%u\n", info->threads_num[0],
-				     info->threads_num[1], info->threads_num[2]);
+				EXIT("wave64 dispatch reads DPP quads across a partial quad or needs host barriers with thread limits: local=%ux%ux%u\n",
+				     info->threads_num[0], info->threads_num[1], info->threads_num[2]);
 			}
+			info->lds_order_barriers = native.lds_order_barriers;
+			info->lane_private_masks =
+			    !native.reads_quad_lanes && !program->has_lane_private_blockers && native.lds_order_barriers.empty();
 		} else if (info->wave_layout.strategy == ShaderComputeWaveStrategy::Split64On32 && info->wave_layout.guest_wave_size == 64u)
 		{
 			// A program proven wave-width independent runs one guest lane per
 			// invocation without exchanges between the halves of a guest wave.
 			const auto native = info->native_equivalent_valid ? program->NativeEquivalence() : ShaderComputeWaveAnalysisResult {};
-			if (NativeEquivalenceFitsWorkgroup(native, *info))
+			// The split layout already orders the LDS accesses a native layout would need host barriers for.
+			if (NativeEquivalenceFitsWorkgroup(native, *info) && native.lds_order_barriers.empty())
 			{
-				info->wave_layout = info->native_equivalent_layout;
+				info->wave_layout        = info->native_equivalent_layout;
+				info->lane_private_masks = !native.reads_quad_lanes && !program->has_lane_private_blockers;
 			} else
 			{
 				info->native_wave_sensitive  = true;
@@ -5143,51 +5842,54 @@ void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderReg
 		}
 		// Compute parsing preserves byte PCs relative to this dispatch's start.
 		// The base must remain runtime data when a cached pipeline is relocated.
-		info->bind.program_base_used = code.HasAnyOf({ShaderInstructionType::SGetpcB64});
+		info->bind.program_base_used = program->has_getpc;
 		info->bind.program_base      = info->bind.program_base_used ? regs->cs_regs.data_addr : 0u;
-		info->bind.device_address_used = ShaderUsesGuestDeviceAddress(code, info->bind);
+		const auto& instructions     = code.GetInstructions();
+		info->bind.device_store_used = false;
+		for (const auto& inst: instructions)
+		{
+			info->bind.device_store_used = info->bind.device_store_used || ShaderBufferStoreUsesGuestAddress(info->bind, inst);
+		}
+		info->bind.device_address_used =
+		    info->bind.device_store_used || program->has_unconditional_device_address ||
+		    std::any_of(program->descriptor_load_indices.begin(), program->descriptor_load_indices.end(),
+		                [&](uint32_t index) { return ShaderPixelLoadNeedsGuestAddress(instructions.At(index), info->bind); });
 		info->bind.thread_limits_used = info->thread_limits_used;
 		for (int axis = 0; axis < 3; axis++)
 		{
 			info->bind.thread_limits[axis] = info->thread_limits[axis];
 		}
-		info->uniform_buffer_fill = AnalyzeShaderComputeUniformBufferFill(code);
-		if (code.HasAnyOf({ShaderInstructionType::VLshlAddU32, ShaderInstructionType::VCmpxGtU32,
-		                   ShaderInstructionType::BufferLoadFormatX, ShaderInstructionType::BufferStoreFormatX}))
+		info->uniform_buffer_fill = program->uniform_buffer_fill;
+		if (program->meta_fill.valid)
 		{
-			for (int destination = 0; destination < info->bind.storage_buffers.buffers_num && !info->meta_fill.valid; ++destination)
+			int destination = -1;
+			int source      = -1;
+			int parameters  = -1;
+			for (int i = 0; i < info->bind.storage_buffers.buffers_num; ++i)
 			{
-				if (info->bind.storage_buffers.usages[destination] != ShaderStorageUsage::ReadWrite ||
-				    info->bind.storage_buffers.accesses[destination] != ShaderStorageAccess::Typed)
+				const int  reg    = info->bind.storage_buffers.start_register[i];
+				const auto u      = info->bind.storage_buffers.usages[i];
+				const auto access = info->bind.storage_buffers.accesses[i];
+				if (destination < 0 && reg == program->meta_fill.destination_start_register &&
+				    u == ShaderStorageUsage::ReadWrite && access == ShaderStorageAccess::Typed)
 				{
-					continue;
+					destination = i;
 				}
-				for (int source = 0; source < info->bind.storage_buffers.buffers_num && !info->meta_fill.valid; ++source)
+				if (source < 0 && reg == program->meta_fill.source_start_register &&
+				    ShaderStorageUsageIsReadOnly(u) && access == ShaderStorageAccess::Typed)
 				{
-					if (source == destination || !ShaderStorageUsageIsReadOnly(info->bind.storage_buffers.usages[source]) ||
-					    info->bind.storage_buffers.accesses[source] != ShaderStorageAccess::Typed)
-					{
-						continue;
-					}
-					for (int parameters = 0; parameters < info->bind.storage_buffers.buffers_num; ++parameters)
-					{
-						if (parameters == source || parameters == destination ||
-						    !ShaderStorageUsageIsReadOnly(info->bind.storage_buffers.usages[parameters]) ||
-						    info->bind.storage_buffers.accesses[parameters] != ShaderStorageAccess::Raw)
-						{
-							continue;
-						}
-						auto evidence = AnalyzeShaderComputeMetaFill(
-						    code, info->bind.storage_buffers.start_register[source],
-						    info->bind.storage_buffers.start_register[destination],
-						    info->bind.storage_buffers.start_register[parameters]);
-						if (evidence.valid)
-						{
-							info->meta_fill = evidence;
-							break;
-						}
-					}
+					source = i;
 				}
+				if (parameters < 0 && reg == program->meta_fill.parameter_start_register &&
+				    ShaderStorageUsageIsReadOnly(u) && access == ShaderStorageAccess::Raw)
+				{
+					parameters = i;
+				}
+			}
+			if (destination >= 0 && source >= 0 && parameters >= 0 && destination != source && parameters != source &&
+			    parameters != destination)
+			{
+				info->meta_fill = program->meta_fill;
 			}
 		}
 		for (int i = 0; i < info->bind.textures2D.textures_num; ++i)
@@ -5202,20 +5904,22 @@ void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderReg
 			    info->thread_ids_num >= 2;
 			const bool paired_xy_thread_ids = info->wave_layout.strategy == ShaderComputeWaveStrategy::Split64On32 &&
 			                                  info->wave_layout.guest_wave_size == 64u && info->thread_ids_num >= 2;
-			auto coverage = AnalyzeShaderStorageImageTileCoverage(code, info->bind, i, info->workgroup_register, info->threads_num,
-			                                                       native_xy_thread_ids, info->group_id[0] && info->group_id[1],
-			                                                       paired_xy_thread_ids);
+			auto coverage = AnalyzeShaderStorageImageTileCoverageWithContext(
+			    code, info->bind, i, info->workgroup_register, info->threads_num, native_xy_thread_ids,
+			    info->group_id[0] && info->group_id[1], paired_xy_thread_ids, program->scalar_flow.get(),
+			    &program->tile_coverage_hints);
 			// The paired proofs model the lanes of one 64-thread guest wave, which a
 			// native-equivalent wave64 layout keeps unchanged.
 			if (coverage.width == 0 && native_xy_thread_ids && info->wave_layout.guest_wave_size == 64u)
 			{
-				coverage = AnalyzeShaderStorageImageTileCoverage(code, info->bind, i, info->workgroup_register, info->threads_num, false,
-				                                                 info->group_id[0] && info->group_id[1], true);
+				coverage = AnalyzeShaderStorageImageTileCoverageWithContext(
+				    code, info->bind, i, info->workgroup_register, info->threads_num, false,
+				    info->group_id[0] && info->group_id[1], true, program->scalar_flow.get(), &program->tile_coverage_hints);
 			}
 			if (coverage.width != 0)
 			{
 				info->storage_image_tile_coverage[i] = coverage;
-				descriptor.storage_image_write_only = true;
+				descriptor.storage_image_write_only  = true;
 				info->storage_image_write_only_mask |= uint64_t {1} << static_cast<uint32_t>(i);
 				continue;
 			}
@@ -5230,7 +5934,22 @@ void ShaderGetInputInfoCS(const HW::ComputeShaderInfo* regs, const HW::ShaderReg
 				info->storage_image_write_only_mask |= uint64_t {1} << static_cast<uint32_t>(i);
 			}
 		}
-		info->empty_gate = AnalyzeShaderComputeEmptyGate(code, info->bind);
+		info->empty_gate = ResolveShaderComputeEmptyGate(program->empty_gate_candidates, info->bind);
+		if (ShaderHasImageAtomic64(code))
+		{
+			for (uint32_t idx = 0; idx < code.GetInstructions().Size(); ++idx)
+			{
+				const auto& inst = code.GetInstructions().At(idx);
+				if (ShaderIsImageAtomic(inst.type) && inst.mimg_dmask == 3u)
+				{
+					const int descriptor = ShaderFindImageStorageTextureDescriptor(code, idx, info->bind, 0);
+					if (descriptor >= 0 && descriptor < info->bind.textures2D.textures_num)
+					{
+						info->bind.textures2D.desc[descriptor].atomic_64bit = true;
+					}
+				}
+			}
+		}
 	} else
 	{
 		ShaderParseUsage(regs->cs_regs.data_addr, &usage, &info->bind, regs->cs_user_sgpr, regs->cs_regs.user_sgpr);
@@ -5898,6 +6617,8 @@ ShaderCode ShaderParseCS(const HW::ComputeShaderInfo* regs, const HW::ShaderRegi
 	{
 		DebugStatsScopedTimer timer(RecordShaderPipelineMissParse);
 		ShaderParseMapped(regs->cs_regs.data_addr, &code, ShaderContinuationMode::None, true);
+		ShaderComputeCallLink link;
+		ShaderLinkComputeCalls(&code, *regs, &link);
 	}
 
 	ShaderCopyDebugPrintfs(&code);
@@ -5914,11 +6635,20 @@ Vector<uint32_t> ShaderRecompileCS(const ShaderCode& code, const ShaderComputeIn
 	Vector<uint32_t> ret;
 
 	log.DumpOriginalShader(code);
+	ShaderProbeWrite("cs", code, nullptr, nullptr);
 
 	String8 source;
 	{
 		DebugStatsScopedTimer timer(DebugStatsRecordSpirvSource);
-		source = SpirvGenerateSource(code, nullptr, nullptr, input_info);
+		if (input_info != nullptr && input_info->wave_layout.guest_wave_size == 32u && !code.UsesWave32Masks())
+		{
+			ShaderCode wave32_code = code;
+			wave32_code.SetWave32Masks();
+			source = SpirvGenerateSource(wave32_code, nullptr, nullptr, input_info);
+		} else
+		{
+			source = SpirvGenerateSource(code, nullptr, nullptr, input_info);
+		}
 	}
 
 	log.DumpRecompiledShader(source);
@@ -5930,6 +6660,13 @@ Vector<uint32_t> ShaderRecompileCS(const ShaderCode& code, const ShaderComputeIn
 	if (!spirv_ok)
 	{
 		KYTY_LOG_WARN("WARNING: compute SpirvRun failed: id=%016" PRIx64 " %s\n", ShaderCodeId(code), err_msg.c_str());
+		// A failed translation never reaches the cache; its source is the only record to reproduce it from.
+		if (const char* dump_dir = std::getenv("KYTY_PIPELINE_FAIL_DUMP"))
+		{
+			const auto name   = String8::FromPrintf("fail_cs_%016" PRIx64 ".spvasm", ShaderCodeId(code));
+			const auto status = DiagnosticDumpProcessWriter().Write(dump_dir, name.c_str(), source.GetDataConst(), source.Size());
+			KYTY_LOG_DEBUG("KYTY_PIPELINE_FAIL_DUMP %s status=%s\n", name.c_str(), DiagnosticDumpStatusName(status));
+		}
 		return {};
 	}
 
@@ -6089,6 +6826,7 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 	if (bind.device_address_used)
 	{
 		ids->Add(bind.device_address_offset_dw);
+		ids->Add(static_cast<uint32_t>(bind.device_store_used));
 	}
 	ids->Add(static_cast<uint32_t>(bind.storage_address_used));
 	if (bind.storage_address_used)
@@ -6166,6 +6904,45 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 		ids->Add(record.consumer_pc);
 		ids->Add(static_cast<uint32_t>(record.sampler_index));
 	}
+	// Hashed only when present, so binds without heap reads keep their ids.
+	if (bind.heap_textures.Size() > 0)
+	{
+		ids->Add(bind.heap_textures.Size());
+		for (const auto& heap: bind.heap_textures)
+		{
+			ids->Add(heap.consumer_pc);
+			ids->Add(heap.load_pc);
+			ids->Add(heap.slot_pc);
+			ids->Add(heap.record);
+			ids->Add(static_cast<uint32_t>(heap.texture_index));
+		}
+	}
+	if (bind.bindless_heap.used)
+	{
+		ids->Add(0x424c4850u); // distinct tag when bindless descriptor heap is active
+		ids->Add(bind.bindless_heap.descriptor_set_slot);
+		ids->Add(static_cast<uint32_t>(bind.bindless_heap.uses_texture_heap));
+		ids->Add(static_cast<uint32_t>(bind.bindless_heap.uses_sampler_heap));
+		if (bind.bindless_heap.uses_storage_write)
+		{
+			ids->Add(1u);
+		}
+		ids->Add(bind.bindless_heap.loads.Size());
+		for (const auto& load: bind.bindless_heap.loads)
+		{
+			ids->Add(load.load_pc);
+			ids->Add(static_cast<uint32_t>(load.dst_register));
+			ids->Add(static_cast<uint32_t>(load.sampler));
+			ids->Add(static_cast<uint32_t>(load.skip_raw_load));
+		}
+		ids->Add(bind.bindless_heap.consumers.Size());
+		for (const auto& consumer: bind.bindless_heap.consumers)
+		{
+			ids->Add(consumer.consumer_pc);
+			ids->Add(static_cast<uint32_t>(consumer.bindless_texture));
+			ids->Add(static_cast<uint32_t>(consumer.bindless_sampler));
+		}
+	}
 
 	ids->Add(bind.redefined_descriptor_consumers.Size());
 	for (const auto pc: bind.redefined_descriptor_consumers)
@@ -6224,14 +7001,20 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 		// Image type and format determine the SPIR-V image declaration. They
 		// must participate in the module key so a pipeline cannot reuse a
 		// shader specialized for a differently shaped or integer texture.
-		ids->Add(r.Type());
-		ids->Add(r.Format());
-		// Storage resinfo admission depends on the resource's mip view.
-		// A module admitted for one mip must not bypass that check on reuse.
+		// A sampled Gen5 image is declared by its numeric class alone; keying
+		// its exact format would split one program per bound texture format.
+		// Bit 16 keeps the class apart from every 16-bit format of older keys.
 		const bool storage = bind.textures2D.desc[i].usage == ShaderTextureUsage::ReadWrite;
-		ids->Add(storage ? r.BaseLevel() : 0u);
-		ids->Add(storage ? r.LastLevel() : 0u);
-		ids->Add(storage ? r.MaxMip() : 0u);
+		ids->Add(r.Type());
+		ids->Add(storage || !Config::IsNextGen() ? r.Format()
+		                                         : 0x10000u | static_cast<uint32_t>(VulkanGen5ImageNumericType(r.Format())));
+		// Storage resinfo derives every queried level from the storage view's
+		// base level and the T# level span. Which base level is bound selects
+		// data, not code, so single-level views at different mips share one
+		// module while different level spans get distinct modules.
+		const uint32_t storage_levels =
+		    storage ? (r.LastLevel() >= r.BaseLevel() ? (r.LastLevel() - r.BaseLevel() + 1u) : 1u) : 0u;
+		ids->Add(storage_levels);
 		// Image stores apply a channel selection the storage view cannot express.
 		ids->Add(storage && ShaderStorageTextureSwizzleInShader(r) ? r.DstSelXYZW() : 0u);
 		// ids->Add(r.Depth());
@@ -6246,7 +7029,8 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].extended));
 		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].dynamic_sload));
 		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].usage));
-		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].textures2d_without_sampler));
+		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].textures2d_without_sampler) |
+		         (bind.textures2D.desc[i].atomic_64bit ? 2u : 0u));
 		ids->Add(static_cast<uint32_t>(ShaderResolvedSampledTextureShape(bind.textures2D.desc[i])));
 		ids->Add(static_cast<uint32_t>(bind.textures2D.desc[i].sample_operation));
 	}
@@ -6289,6 +7073,14 @@ static void ShaderGetBindIds(ShaderIdWriter* ids, const ShaderBindResources& bin
 		ids->Add(r.FilterMode());
 		ids->Add(r.XyMagFilter());
 		ids->Add(r.XyMinFilter());
+		if (bind.explicit_lod_gather_used)
+		{
+			ids->Add(r.ClampX());
+			ids->Add(r.ClampY());
+			ids->Add(r.MipFilter());
+			ids->Add(r.MaxLod());
+			ids->Add(r.BorderColorType());
+		}
 		ids->Add(bind.samplers.slots[i]);
 		ids->Add(bind.samplers.start_register[i]);
 		ids->Add(static_cast<uint32_t>(bind.samplers.extended[i]));
@@ -6801,13 +7593,24 @@ ShaderId ShaderGetIdCS(const HW::ComputeShaderInfo* regs, const ShaderComputeInp
 	ids.Add(input_info->workgroup_register);
 	ids.Add(input_info->thread_ids_num);
 	ids.Add(input_info->lds_dwords);
+	ids.Add(input_info->scratch_dwords);
 	ids.Add(static_cast<uint32_t>(input_info->wave_layout.strategy));
 	ids.Add(input_info->wave_layout.guest_wave_size);
 	ids.Add(input_info->wave_layout.native_subgroup_size);
 	ids.Add(input_info->wave_layout.banks);
 	ids.Add(input_info->wave_layout.waves);
 	ids.Add(static_cast<uint32_t>(input_info->native_wave_sensitive));
+	ids.Add(static_cast<uint32_t>(input_info->lane_private_masks));
 	ids.Add(input_info->required_subgroup_size);
+	// Only programs that need host barriers carry them, so every other program keeps its id.
+	if (!input_info->lds_order_barriers.empty())
+	{
+		ids.Add(static_cast<uint32_t>(input_info->lds_order_barriers.size()));
+		for (const auto index: input_info->lds_order_barriers)
+		{
+			ids.Add(index);
+		}
+	}
 
 	for (int i = 0; i < 3; i++)
 	{
@@ -6815,6 +7618,12 @@ ShaderId ShaderGetIdCS(const HW::ComputeShaderInfo* regs, const ShaderComputeInp
 		ids.Add(static_cast<uint32_t>(input_info->group_id[i]));
 		ids.Add(input_info->wave_layout.guest_local[i]);
 		ids.Add(input_info->wave_layout.physical_local[i]);
+	}
+
+	if (input_info->call_link_hash != 0u)
+	{
+		ids.Add(static_cast<uint32_t>(input_info->call_link_hash));
+		ids.Add(static_cast<uint32_t>(input_info->call_link_hash >> 32u));
 	}
 
 	ShaderGetBindIds(&ids, input_info->bind);

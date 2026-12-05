@@ -4,6 +4,7 @@
 
 #include "Kyty/Core/DbgAssert.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <map>
 #include <tuple>
@@ -301,6 +302,18 @@ bool ScJoinIsProgramExitEdge(const ShaderCode& code, const ShaderInstruction& in
 		}
 	}
 	return true;
+}
+
+bool ScJoinExitPrecedesBarrier(const ShaderCode& code, const ShaderInstruction& inst)
+{
+	for (const auto& later: code.GetInstructions())
+	{
+		if (later.pc > inst.pc && later.type == ShaderInstructionType::SBarrier)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 bool ScJoinIsLoopMergeLabel(const ShaderCode& code, const ShaderLabel& label)
@@ -970,97 +983,188 @@ void ScJoinCollectSources(const ShaderCode& code, uint32_t join_pc, Vector<uint3
 	}
 }
 
-// True when no instruction from index first up to end_pc ends a block; the
-// PCs in that range that an enabled label targets go to targets.
-static bool StraightLine(const ShaderCode& code, uint32_t first, uint32_t end_pc,
-                         const std::unordered_map<uint32_t, std::vector<uint32_t>>& label_sources, std::vector<uint32_t>* targets)
+namespace {
+
+// A forward transfer, conditional or S_BRANCH, as the region [pc, end) it jumps over.
+struct ForwardRegion
 {
-	const auto& instructions = code.GetInstructions();
-	for (uint32_t i = first; i < instructions.Size() && instructions.At(i).pc < end_pc; i++)
+	uint32_t pc  = 0;
+	uint32_t end = 0;
+};
+
+} // namespace
+
+// Regions that close in a selection construct. Loop and program exits, and
+// terminating discard arms, are not selections and close nothing.
+static std::vector<ForwardRegion> CollectForwardRegions(const ShaderCode& code)
+{
+	std::vector<ForwardRegion> regions;
+	for (const auto& inst: code.GetInstructions())
 	{
-		const auto& inst = instructions.At(i);
-		if (instruction_is_block_terminator(inst))
+		if ((!instruction_is_conditional_branch(inst) && inst.type != ShaderInstructionType::SBranch) || !operand_is_constant(inst.src[0]))
+		{
+			continue;
+		}
+		const uint32_t end = ShaderLabel(inst).GetDst();
+		if (end <= inst.pc || code.ReadBlock(end).is_discard || ScJoinIsLoopExitEdge(code, inst) || ScJoinIsProgramExitEdge(code, inst))
+		{
+			continue;
+		}
+		regions.push_back({inst.pc, end});
+	}
+	return regions;
+}
+
+// The end of the innermost region around `branch_pc` that closes before
+// `target`, or 0 when no region does.
+static uint32_t CrossedRegionEnd(const std::vector<ForwardRegion>& regions, uint32_t branch_pc, uint32_t target)
+{
+	uint32_t join = 0;
+	for (const auto& region: regions)
+	{
+		if (region.pc < branch_pc && region.end > branch_pc && region.end < target && (join == 0 || region.end < join))
+		{
+			join = region.end;
+		}
+	}
+	return join;
+}
+
+// The branch must leave a region at the join and reach the target past it.
+// The arm (branch, join) and the head (join, target) must be entered only
+// from within, the arm must not reconverge at the join itself, and the
+// branch, the join and the target must sit in the same loops.
+static bool FindJoinSkip(const ShaderCode& code, const ShaderInstruction& branch, const std::vector<ForwardRegion>& regions,
+                         ScJoinSkip* skip)
+{
+	const uint32_t target = ShaderLabel(branch).GetDst();
+	if (target <= branch.pc || code.ReadBlock(target).is_discard || ScJoinIsLoopExitEdge(code, branch) ||
+	    ScJoinIsProgramExitEdge(code, branch))
+	{
+		return false;
+	}
+	const uint32_t join = CrossedRegionEnd(regions, branch.pc, target);
+	if (join == 0 || code.ReadBlock(join).is_discard)
+	{
+		return false;
+	}
+	const auto in_arm  = [&](uint32_t pc) { return pc > branch.pc && pc < join; };
+	const auto in_head = [&](uint32_t pc) { return pc >= join && pc < target; };
+	for (const auto& label: code.GetLabels())
+	{
+		if (label.IsDisabled())
+		{
+			continue;
+		}
+		const uint32_t src = label.GetSrc();
+		const uint32_t dst = label.GetDst();
+		if (src > dst)
+		{
+			const auto in_loop = [&](uint32_t pc) { return pc >= dst && pc <= src; };
+			if (in_loop(branch.pc) != in_loop(join) || in_loop(join) != in_loop(target))
+			{
+				return false;
+			}
+			continue;
+		}
+		if ((in_arm(dst) && !in_arm(src)) || (dst > join && dst < target && !in_head(src)) || (dst == join && in_arm(src)))
 		{
 			return false;
 		}
-		if (label_sources.count(inst.pc) != 0)
-		{
-			targets->push_back(inst.pc);
-		}
-	}
-	return true;
-}
-
-// The branch at index i must have a single-source target after a straight-line
-// range holding one label: the join, whose only source is an S_BRANCH ending
-// the other arm of a diamond whose straight-line taken arm leads to the branch.
-static bool FindJoinSkip(const ShaderCode& code, uint32_t i, const std::unordered_map<uint32_t, std::vector<uint32_t>>& label_sources,
-                         ScJoinSkip* skip)
-{
-	const auto& instructions = code.GetInstructions();
-	const auto& branch       = instructions.At(i);
-	const auto  target       = ShaderLabel(branch).GetDst();
-	const auto  target_found = label_sources.find(target);
-	if (target <= branch.pc || target_found == label_sources.end() || target_found->second.size() != 1)
-	{
-		return false;
-	}
-	std::vector<uint32_t> heads;
-	if (!StraightLine(code, i + 1, target, label_sources, &heads) || heads.size() != 1)
-	{
-		return false;
-	}
-	const uint32_t join         = heads[0];
-	const auto&    join_sources = label_sources.at(join);
-	if (join_sources.size() != 1 || join_sources[0] >= branch.pc)
-	{
-		return false;
-	}
-	const uint32_t else_end = instruction_index(code, join_sources[0]);
-	if (else_end + 1 >= instructions.Size() || instructions.At(else_end).type != ShaderInstructionType::SBranch)
-	{
-		return false;
-	}
-	const uint32_t arm       = instructions.At(else_end + 1).pc;
-	const auto     arm_found = label_sources.find(arm);
-	if (arm_found == label_sources.end() || arm_found->second.size() != 1 || arm_found->second[0] >= join_sources[0])
-	{
-		return false;
-	}
-	const uint32_t header = instruction_index(code, arm_found->second[0]);
-	if (header >= instructions.Size() || !instruction_is_conditional_branch(instructions.At(header)))
-	{
-		return false;
-	}
-	std::vector<uint32_t> arm_labels;
-	if (!StraightLine(code, else_end + 1, branch.pc, label_sources, &arm_labels) || arm_labels.size() != 1 ||
-	    code.ReadBlock(join).is_discard)
-	{
-		return false;
 	}
 	*skip = {branch.pc, join, target};
 	return true;
 }
 
-static void CollectJoinSkips(const ShaderCode& code, std::vector<ScJoinSkip>* skips)
+// A forward edge that leaves every selection for a loop's merge or the program end.
+static bool IsStructuredExit(const ShaderCode& code, uint32_t src_pc)
 {
-	std::unordered_map<uint32_t, std::vector<uint32_t>> label_sources;
+	const auto&    instructions = code.GetInstructions();
+	const uint32_t index        = instruction_index(code, src_pc);
+	if (index >= instructions.Size())
+	{
+		return false;
+	}
+	const auto&      inst = instructions.At(index);
+	SpirvSBranchLoop loop;
+	return ScJoinIsLoopExitEdge(code, inst) || ScJoinIsProgramExitEdge(code, inst) ||
+	       (inst.type == ShaderInstructionType::SBranch && ScJoinFindSBranchLoopExit(code, inst, &loop));
+}
+
+static const ScJoinSkip* SkipAt(const std::vector<ScJoinSkip>& skips, uint32_t branch_pc)
+{
+	const auto found = std::find_if(skips.begin(), skips.end(), [branch_pc](const ScJoinSkip& skip) { return skip.branch == branch_pc; });
+	return found == skips.end() ? nullptr : &*found;
+}
+
+// The arm closes at the join and the head guard at the target, so an edge
+// leaving either one must close with it:
+// - onto the target, skips that share the join, or a conditional branch inside
+//   the head (its sc_join merge closes before the head guard at the target);
+// - past the target, only loop or program exits, and from the head also
+//   skips whose arm closes at this target, before the guard.
+static bool SkipEdgesNest(const ShaderCode& code, const std::vector<ScJoinSkip>& skips, const ScJoinSkip& skip)
+{
+	const auto& instructions = code.GetInstructions();
 	for (const auto& label: code.GetLabels())
 	{
-		if (!label.IsDisabled())
+		const uint32_t src = label.GetSrc();
+		const uint32_t dst = label.GetDst();
+		if (label.IsDisabled() || src <= skip.branch || src >= skip.target || dst < skip.target)
 		{
-			label_sources[label.GetDst()].push_back(label.GetSrc());
+			continue;
+		}
+		const auto* other   = SkipAt(skips, src);
+		const bool  in_head = src >= skip.join;
+		if (dst == skip.target)
+		{
+			if (other != nullptr)
+			{
+				if (!in_head && other->join != skip.join)
+				{
+					return false;
+				}
+				continue;
+			}
+			const uint32_t idx = instruction_index(code, src);
+			const bool     head_conditional =
+			    in_head && idx < instructions.Size() && instruction_is_conditional_branch(instructions.At(idx)) &&
+			    operand_is_constant(instructions.At(idx).src[0]) && !code.ReadBlock(dst).is_discard &&
+			    !IsStructuredExit(code, src);
+			if (!head_conditional)
+			{
+				return false;
+			}
+			continue;
+		}
+		if (!IsStructuredExit(code, src) && !(in_head && other != nullptr && other->join == skip.target))
+		{
+			return false;
 		}
 	}
-	const auto& instructions = code.GetInstructions();
-	for (uint32_t i = 0; i < instructions.Size(); i++)
+	return true;
+}
+
+// Dropping a skip turns its branch into a structured edge, hence the fixed point.
+static void CollectJoinSkips(const ShaderCode& code, std::vector<ScJoinSkip>* skips)
+{
+	const auto regions = CollectForwardRegions(code);
+	for (const auto& inst: code.GetInstructions())
 	{
-		const auto& branch = instructions.At(i);
-		ScJoinSkip  skip;
-		if (instruction_is_conditional_branch(branch) && operand_is_constant(branch.src[0]) &&
-		    FindJoinSkip(code, i, label_sources, &skip))
+		ScJoinSkip skip;
+		if (instruction_is_conditional_branch(inst) && operand_is_constant(inst.src[0]) && FindJoinSkip(code, inst, regions, &skip))
 		{
 			skips->push_back(skip);
+		}
+	}
+	for (bool changed = true; changed;)
+	{
+		const auto misnested =
+		    std::find_if(skips->begin(), skips->end(), [&](const ScJoinSkip& skip) { return !SkipEdgesNest(code, *skips, skip); });
+		changed = misnested != skips->end();
+		if (changed)
+		{
+			skips->erase(misnested);
 		}
 	}
 }

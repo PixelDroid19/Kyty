@@ -3,17 +3,20 @@
 
 #include "ShaderLaneFlow.h"
 #include "ShaderSpirvScJoin.h"
+#include "Emulator/Graphics/ShaderBufferFormat.h"
 #include "Emulator/Graphics/ShaderComputeWaveAnalysis.h"
 #include "Emulator/Graphics/ShaderComputeWaveSdwa.h"
 
 #include "ShaderSpirvEmitters.h"
 #include "ShaderSpirvTemplates.h"
 #include "ShaderNativeWaveInternal.h"
+#include "ShaderSpirvSelectionCut.h"
 #include "ShaderSpirvStorageWriteMask.h"
 #include "ShaderStorageAnalysis.h"
 
 #include "Emulator/Config.h"
 #include "Emulator/Graphics/GdsRange.h"
+#include "Emulator/Graphics/GraphicsState.h"
 #include "Emulator/Graphics/Objects/GpuWritebackPageCache.h"
 #include "Emulator/Graphics/Objects/VulkanImageFormat.h"
 #include "Emulator/Graphics/ShaderMetadataResourceIndex.h"
@@ -33,6 +36,7 @@
 KYTY_ENUM_RANGE(Kyty::Libs::Graphics::ShaderInstructionType, 0, static_cast<int>(Kyty::Libs::Graphics::ShaderInstructionType::ZMax));
 
 namespace Kyty::Libs::Graphics {
+
 
 bool FragmentTapSelection(const ShaderCode& code, const ShaderFragmentTapConfig& config, uint32_t* pc, int* first_register,
                           uint32_t* instruction_index)
@@ -154,7 +158,7 @@ static bool ShaderIsPixelDepthExport(const ShaderInstruction& inst)
 	                                                   inst.format == ShaderInstructionFormat::PixelZVsrc0VmDone);
 }
 
-static bool ShaderCodeHasPixelDepthExport(const ShaderCode& code)
+bool ShaderHasPixelDepthExport(const ShaderCode& code)
 {
 	if (code.GetType() != ShaderType::Pixel)
 	{
@@ -172,8 +176,8 @@ static bool ShaderCodeHasPixelDepthExport(const ShaderCode& code)
 
 // FragDepth requires an exact depth write on every exit that keeps an
 // invocation alive. Each S_ENDPGM must close a straight-line block that either
-// holds the exact Pixel-Z export or is a discard tail (EXEC cleared, then the
-// valid-mask-only export). A branch target may be entered from any branch, so it
+// holds the exact Pixel-Z export or is a discard tail (EXEC cleared, then a
+// done export with no components). A branch target may be entered from any branch, so it
 // starts a new block; a conditional branch's fall-through only continues its
 // own block. Indirect jumps have no static target and are rejected.
 static bool ShaderCodeHasSafePixelDepthExport(const ShaderCode& code, const ShaderPixelInputInfo* pixel_input)
@@ -236,8 +240,11 @@ static bool ShaderCodeHasSafePixelDepthExport(const ShaderCode& code, const Shad
 		}
 		if (inst.type == ShaderInstructionType::SEndpgm)
 		{
-			const bool discard_tail = exec_cleared && index > 0 && instructions.At(index - 1).type == ShaderInstructionType::Exp &&
-			                          instructions.At(index - 1).format == ShaderInstructionFormat::NullVmDone;
+			// With EXEC cleared, a done export of no components (null or an off-off
+			// MRT, as ShaderCodeCanDiscard reads it) keeps no lane alive.
+			const auto& previous     = instructions.At(index > 0 ? index - 1 : 0);
+			const bool  discard_tail = exec_cleared && index > 0 && previous.type == ShaderInstructionType::Exp &&
+			                          (previous.format == ShaderInstructionFormat::NullVmDone || ShaderIsNullMrtDoneFormat(previous.format));
 			if (inst.format != ShaderInstructionFormat::Empty || (!block_depth && !discard_tail))
 			{
 				return false;
@@ -350,6 +357,64 @@ bool Spirv::EmitImageReadHalves(const RecompilerFunc* func, uint32_t index, Stri
 	return true;
 }
 
+static bool ShaderDppHasPartialWriteMask(const ShaderInstruction& instruction)
+{
+	return instruction.src[0].dpp && (instruction.src[0].dpp_row_mask != 0xfu || instruction.src[0].dpp_bank_mask != 0xfu);
+}
+
+bool Spirv::EmitDppMaskedDestinationInstruction(const RecompilerFunc* func, const ShaderInstruction& instruction, uint32_t index,
+                                                String8* output)
+{
+	const bool single_vgpr = instruction.dst.type == ShaderOperandType::Vgpr && instruction.dst.size == 1 && instruction.dst2.size == 0 &&
+	                         (instruction.dst2.type == ShaderOperandType::Unknown || instruction.dst2.type == ShaderOperandType::Null);
+	if (output == nullptr || func == nullptr || func->type != instruction.type || func->format != instruction.format ||
+	    !ShaderDppHasPartialWriteMask(instruction))
+	{
+		return false;
+	}
+	if (!single_vgpr || instruction.vop_sdwa || !UsesNativeComputeWave())
+	{
+		// Unmasked, the instruction's own emitter refuses the partial masks with its reason.
+		return func->func(static_cast<int>(index), m_code, output, this, func->param, func->scc_check);
+	}
+	String8 whole;
+	m_dpp_write_mask_applied = true;
+	const bool emitted       = func->func(static_cast<int>(index), m_code, &whole, this, func->param, func->scc_check);
+	m_dpp_write_mask_applied = false;
+	if (!emitted)
+	{
+		return false;
+	}
+	// ISA DPP16 ROW_MASK/BANK_MASK: a lane of a disabled row (lane / 16) or bank (lane / 4 % 4) is not written.
+	// gl_SubgroupInvocationID is the guest lane in a native or split compute wave.
+	const int vgpr = instruction.dst.register_id;
+	*output += String8::FromPrintf("%%dppw_old_%u = OpLoad %%float %%v%d\n", index, vgpr);
+	*output += whole;
+	*output += String8(R"(%dppw_lane_<i> = OpLoad %uint %gl_SubgroupInvocationID
+%dppw_row_<i> = OpShiftRightLogical %uint %dppw_lane_<i> %<c4>
+%dppw_bank_shift_<i> = OpShiftRightLogical %uint %dppw_lane_<i> %<c2>
+%dppw_bank_<i> = OpBitwiseAnd %uint %dppw_bank_shift_<i> %<c3>
+%dppw_row_bit_<i> = OpShiftRightLogical %uint %<row_mask> %dppw_row_<i>
+%dppw_bank_bit_<i> = OpShiftRightLogical %uint %<bank_mask> %dppw_bank_<i>
+%dppw_bits_<i> = OpBitwiseAnd %uint %dppw_row_bit_<i> %dppw_bank_bit_<i>
+%dppw_bit_<i> = OpBitwiseAnd %uint %dppw_bits_<i> %<c1>
+%dppw_on_<i> = OpINotEqual %bool %dppw_bit_<i> %<c0>
+%dppw_new_<i> = OpLoad %float %v<vgpr>
+%dppw_value_<i> = OpSelect %float %dppw_on_<i> %dppw_new_<i> %dppw_old_<i>
+OpStore %v<vgpr> %dppw_value_<i>
+)")
+	               .ReplaceStr("<row_mask>", GetConstantUint(instruction.src[0].dpp_row_mask))
+	               .ReplaceStr("<bank_mask>", GetConstantUint(instruction.src[0].dpp_bank_mask))
+	               .ReplaceStr("<c0>", GetConstantUint(0u))
+	               .ReplaceStr("<c1>", GetConstantUint(1u))
+	               .ReplaceStr("<c2>", GetConstantUint(2u))
+	               .ReplaceStr("<c3>", GetConstantUint(3u))
+	               .ReplaceStr("<c4>", GetConstantUint(4u))
+	               .ReplaceStr("<vgpr>", String8::FromPrintf("%d", vgpr))
+	               .ReplaceStr("<i>", String8::FromPrintf("%u", index));
+	return true;
+}
+
 bool Spirv::EmitSdwaPartialDestinationInstruction(const RecompilerFunc* func, const ShaderInstruction& instruction, uint32_t index,
                                               String8* output)
 {
@@ -427,6 +492,7 @@ static String8 FmaErrorTermDecorations(const String8& body)
 void Spirv::GenerateSource()
 {
 	m_source.Clear();
+	m_nonuniform_ids.Clear();
 	// Validate fixed-array counts and represented controls before either
 	// strategy selection or discovery walks an instruction's operands. Do not
 	// format malformed operands through the debug instruction printer here.
@@ -445,7 +511,7 @@ void Spirv::GenerateSource()
 		EXIT("native-wave compute coordinate layout unsupported or inconsistent\n");
 	}
 
-	if (ShaderCodeHasPixelDepthExport(m_code) && !ShaderCodeHasSafePixelDepthExport(m_code, m_ps_input_info))
+	if (ShaderHasPixelDepthExport(m_code) && !ShaderCodeHasSafePixelDepthExport(m_code, m_ps_input_info))
 	{
 		KYTY_LOG_LIMIT(Log::Level::Warn, 8,
 		               "WARNING: pixel depth export rejected: control flow cannot prove a FragDepth write before every non-discard exit\n");
@@ -473,6 +539,7 @@ void Spirv::GenerateSource()
 		case ShaderType::Compute: m_bind = (m_cs_input_info != nullptr ? &m_cs_input_info->bind : nullptr); break;
 		default: m_bind = nullptr; break;
 	}
+	PlanGuestWalks();
 	if (UsesGraphicsProbeStorage())
 	{
 		// A selected diagnostic shader must never silently fall back to the
@@ -506,20 +573,38 @@ void Spirv::GenerateSource()
 	const uint32_t annotations_end = m_source.Size();
 	WriteTypes();
 	WriteConstants();
+	const uint32_t constants_end = m_source.Size();
 	WriteGlobalVariables();
-	const uint32_t main_begin = m_source.Size();
+	uint32_t main_begin = m_source.Size();
 	WriteMainProlog();
 	WriteLocalVariables();
+	m_source += GuestWalkEntryDefs();
 	WriteInstructions();
 	WriteMainEpilog();
+	if (m_code.GetType() == ShaderType::Compute && m_bind != nullptr && m_bind->device_address_used && m_bind->push_constant_size > 0)
+	{
+		String8                       lrc_constants;
+		String8                       lrc_body;
+		const SpirvSelectionCutConfig lrc_cfg {m_bind->device_address_offset_dw / 4u, m_bind->vsharp_uniform_buffer};
+		if (SpirvCutSelectionLiveRanges(m_source.Mid(main_begin), lrc_cfg, &lrc_constants, &lrc_body))
+		{
+			m_source   = m_source.Left(constants_end) + lrc_constants +
+			             m_source.Mid(constants_end, main_begin - constants_end) + lrc_body;
+			main_begin += lrc_constants.Size();
+		}
+	}
 	if (UsesSplitComputeWave())
 	{
 		CheckSplitWaveCollectives(m_source.Mid(main_begin));
 	}
 	WriteFunctions();
-	const String8 fma_error_terms = FmaErrorTermDecorations(m_source.Mid(main_begin));
-	m_source                      = m_source.InsertAt(annotations_end, fma_error_terms);
-	MarkStorageWrites(annotations_end + fma_error_terms.Size(), main_begin + fma_error_terms.Size());
+	String8 extra_annotations = FmaErrorTermDecorations(m_source.Mid(main_begin));
+	for (const auto& id: m_nonuniform_ids)
+	{
+		extra_annotations += "       OpDecorate %" + id + " NonUniform\n";
+	}
+	m_source = m_source.InsertAt(annotations_end, extra_annotations);
+	MarkStorageWrites(annotations_end + extra_annotations.Size(), main_begin + extra_annotations.Size());
 }
 
 // A completion write-back compares and copies only the pages flagged here. A
@@ -624,9 +709,25 @@ static bool spirv_uses_dpp_row(const ShaderCode& code)
 // Gen5 format stores merge partial dwords with atomics, through %buf_uint too.
 static bool spirv_uses_buffer_atomics(const ShaderCode& code)
 {
-	return (Config::IsNextGen() && code.HasAnyOf({ShaderInstructionType::BufferAtomicAdd,
-	                                            ShaderInstructionType::BufferAtomicUmax})) ||
+	return (Config::IsNextGen() &&
+	        code.HasAnyOf({ShaderInstructionType::BufferAtomicAdd, ShaderInstructionType::BufferAtomicSub, ShaderInstructionType::BufferAtomicSmin,
+	                       ShaderInstructionType::BufferAtomicUmin, ShaderInstructionType::BufferAtomicSmax, ShaderInstructionType::BufferAtomicUmax,
+	                       ShaderInstructionType::BufferAtomicAnd, ShaderInstructionType::BufferAtomicOr, ShaderInstructionType::BufferAtomicXor,
+	                       ShaderInstructionType::BufferAtomicSwap, ShaderInstructionType::BufferAtomicCmpswap,
+	                       ShaderInstructionType::BufferAtomicFmin, ShaderInstructionType::BufferAtomicFmax,
+	                       ShaderInstructionType::BufferAtomicAndX2, ShaderInstructionType::BufferAtomicOrX2,
+	                       ShaderInstructionType::BufferAtomicXorX2})) ||
 	       SpirvUsesGen5BufferFormatStores(code);
+}
+
+// The 64-bit MUBUF swap and arithmetic atomics go through %buf_ulong.
+static bool spirv_uses_buffer_atomics64(const ShaderCode& code)
+{
+	return Config::IsNextGen() &&
+	       code.HasAnyOf({ShaderInstructionType::BufferAtomicSwapX2, ShaderInstructionType::BufferAtomicAddX2,
+	                      ShaderInstructionType::BufferAtomicSubX2, ShaderInstructionType::BufferAtomicSminX2,
+	                      ShaderInstructionType::BufferAtomicUminX2, ShaderInstructionType::BufferAtomicSmaxX2,
+	                      ShaderInstructionType::BufferAtomicUmaxX2});
 }
 
 static bool spirv_uses_buffer_descriptor_addressing(const ShaderCode& code)
@@ -635,15 +736,15 @@ static bool spirv_uses_buffer_descriptor_addressing(const ShaderCode& code)
 	{
 		return false;
 	}
-	return spirv_uses_buffer_atomics(code) || code.HasAnyOf({ShaderInstructionType::BufferLoadUbyte, ShaderInstructionType::BufferLoadDword,
+	return spirv_uses_buffer_atomics(code) || spirv_uses_buffer_atomics64(code) || code.HasAnyOf({ShaderInstructionType::BufferLoadUbyte, ShaderInstructionType::BufferLoadUshort, ShaderInstructionType::BufferLoadSbyte, ShaderInstructionType::BufferLoadSshort, ShaderInstructionType::BufferLoadDword,
 	                      ShaderInstructionType::BufferLoadDwordx2, ShaderInstructionType::BufferLoadDwordx3,
 	                      ShaderInstructionType::BufferLoadDwordx4, ShaderInstructionType::BufferLoadFormatX,
 	                      ShaderInstructionType::BufferLoadFormatXy, ShaderInstructionType::BufferLoadFormatXyz,
-	                      ShaderInstructionType::BufferLoadFormatXyzw, ShaderInstructionType::BufferStoreDword,
+	                      ShaderInstructionType::BufferLoadFormatXyzw, ShaderInstructionType::BufferLoadFormatD16X, ShaderInstructionType::BufferLoadFormatD16HiX, ShaderInstructionType::BufferLoadFormatD16Xy, ShaderInstructionType::BufferLoadFormatD16Xyz, ShaderInstructionType::BufferLoadFormatD16Xyzw, ShaderInstructionType::BufferStoreDword,
 	                      ShaderInstructionType::BufferStoreDwordx2, ShaderInstructionType::BufferStoreDwordx3,
 	                      ShaderInstructionType::BufferStoreDwordx4, ShaderInstructionType::BufferStoreFormatX,
 	                      ShaderInstructionType::BufferStoreFormatXy, ShaderInstructionType::BufferStoreFormatXyzw,
-	                      ShaderInstructionType::TBufferLoadFormatX, ShaderInstructionType::TBufferLoadFormatXy,
+	                      ShaderInstructionType::BufferStoreFormatD16X, ShaderInstructionType::BufferStoreFormatD16HiX, ShaderInstructionType::BufferStoreFormatD16Xy, ShaderInstructionType::BufferStoreFormatD16Xyz, ShaderInstructionType::BufferStoreFormatD16Xyzw, ShaderInstructionType::TBufferLoadFormatX, ShaderInstructionType::TBufferLoadFormatXy,
 	                      ShaderInstructionType::TBufferLoadFormatXyz, ShaderInstructionType::TBufferLoadFormatXyzw});
 }
 
@@ -864,6 +965,27 @@ void Spirv::WriteHeader()
 		capabilities.Add("OpCapability PhysicalStorageBufferAddresses");
 		extensions.Add("OpExtension \"SPV_KHR_physical_storage_buffer\"");
 	}
+	if (spirv_uses_buffer_atomics64(m_code))
+	{
+		if (!spirv_uses_f64(m_code) && !UsesPhysicalStorageBuffer())
+		{
+			capabilities.Add("OpCapability Int64");
+		}
+		capabilities.Add("OpCapability Int64Atomics");
+	}
+	if (ShaderHasImageAtomic64(m_code))
+	{
+		if (!spirv_uses_f64(m_code) && !UsesPhysicalStorageBuffer() && !spirv_uses_buffer_atomics64(m_code))
+		{
+			capabilities.Add("OpCapability Int64");
+		}
+		if (!spirv_uses_buffer_atomics64(m_code))
+		{
+			capabilities.Add("OpCapability Int64Atomics");
+		}
+		capabilities.Add("OpCapability Int64ImageEXT");
+		extensions.Add("OpExtension \"SPV_EXT_shader_image_int64\"");
+	}
 	if (spirv_uses_f16(m_code) || native_half)
 	{
 		capabilities.Add("OpCapability Float16");
@@ -896,6 +1018,10 @@ void Spirv::WriteHeader()
 			if (spirv_uses_buffer_atomics(m_code))
 			{
 				vars.Add("%buf_uint");
+			}
+			if (spirv_uses_buffer_atomics64(m_code))
+			{
+				vars.Add("%buf_ulong");
 			}
 		}
 		if (m_bind->textures2D.textures2d_sampled_num > 0)
@@ -946,6 +1072,23 @@ void Spirv::WriteHeader()
 		if (m_bind->push_constant_size > 0)
 		{
 			vars.Add("%vsharp");
+		}
+		if (m_bind->bindless_heap.used)
+		{
+			capabilities.Add("OpCapability SampledImageArrayDynamicIndexing");
+			capabilities.Add("OpCapability ShaderNonUniform");
+			capabilities.Add("OpCapability SampledImageArrayNonUniformIndexing");
+			capabilities.Add("OpCapability RuntimeDescriptorArray");
+			if (SpirvBindlessUsesStorageWrite(m_code, m_bind))
+			{
+				capabilities.Add("OpCapability StorageImageArrayDynamicIndexing");
+				capabilities.Add("OpCapability StorageImageArrayNonUniformIndexing");
+				if (!UsesFormatlessStorageImages(m_code, m_bind))
+				{
+					capabilities.Add("OpCapability StorageImageWriteWithoutFormat");
+				}
+			}
+			SpirvBindlessAppendHeaderVars(m_code, m_bind, &vars);
 		}
 	}
 
@@ -1008,7 +1151,7 @@ void Spirv::WriteHeader()
 				// that can discard.
 				const bool safe_late_input_probe = UsesPixelInput0Probe() && !ShaderPreventsNoopPixelElision(m_code);
 				if (m_ps_input_info->ps_early_z && !m_ps_input_info->ps_pixel_kill_enable && !ShaderCodeCanDiscard(m_code) &&
-				    !ShaderCodeHasPixelDepthExport(m_code) && !safe_late_input_probe)
+				    !ShaderHasPixelDepthExport(m_code) && !safe_late_input_probe)
 				{
 					execution_modes.Add("OpExecutionMode %main EarlyFragmentTests\n");
 				}
@@ -1345,6 +1488,13 @@ void Spirv::WriteAnnotations()
        OpDecorate %buf_uint DescriptorSet <DescriptorSet>
        OpDecorate %buf_uint Binding <BindingIndex>
 )";
+	static const char* storage_buffer_ulong_annotations = R"(
+       OpDecorate %buffers_runtimearr_ulong ArrayStride 8
+       OpMemberDecorate %BufferObjectUlong 0 Offset 0
+       OpDecorate %BufferObjectUlong Block
+       OpDecorate %buf_ulong DescriptorSet <DescriptorSet>
+       OpDecorate %buf_ulong Binding <BindingIndex>
+)";
 
 	static const char* textures_annotations_s = R"(
        OpDecorate %textures2D_S DescriptorSet <DescriptorSet>
@@ -1414,9 +1564,27 @@ void Spirv::WriteAnnotations()
 			m_source += String8(storage_buffers_annotations)
 			                .ReplaceStr("<DescriptorSet>", String8::FromPrintf("%u", m_bind->descriptor_set_slot))
 			                .ReplaceStr("<BindingIndex>", String8::FromPrintf("%d", m_bind->storage_buffers.binding_index));
+			// A GLC or DLC buffer load misses the per-CU caches and rereads L2 (RDNA2 ISA 8.1.10). Every slot shares
+			// the one binding, so such a load makes all of them coherent.
+			const auto& instructions = m_code.GetInstructions();
+			if (std::any_of(instructions.begin(), instructions.end(),
+			                [](const ShaderInstruction& inst)
+			                {
+				                return (ShaderInstructionIsBufferLoad(inst.type) || ShaderInstructionIsTypedBufferLoad(inst.type)) &&
+				                       (inst.buffer_return_old_value || (inst.buffer_flags & 0x08u) != 0u);
+			                }))
+			{
+				m_source += "       OpMemberDecorate %BufferObject 0 Coherent\n";
+			}
 			if (spirv_uses_buffer_atomics(m_code))
 			{
 				m_source += String8(storage_buffer_uint_annotations)
+				                .ReplaceStr("<DescriptorSet>", String8::FromPrintf("%u", m_bind->descriptor_set_slot))
+				                .ReplaceStr("<BindingIndex>", String8::FromPrintf("%d", m_bind->storage_buffers.binding_index));
+			}
+			if (spirv_uses_buffer_atomics64(m_code))
+			{
+				m_source += String8(storage_buffer_ulong_annotations)
 				                .ReplaceStr("<DescriptorSet>", String8::FromPrintf("%u", m_bind->descriptor_set_slot))
 				                .ReplaceStr("<BindingIndex>", String8::FromPrintf("%d", m_bind->storage_buffers.binding_index));
 			}
@@ -1465,12 +1633,18 @@ void Spirv::WriteAnnotations()
 		}
 		if (m_bind->textures2D.textures2d_storage_num > 0)
 		{
-			// Every view aliases the one storage binding.
+			// Every view aliases the one storage binding, so one globally coherent guest access makes them all coherent.
+			bool coherent = false;
+			for (const auto& inst: m_code.GetInstructions())
+			{
+				coherent = coherent || inst.mimg_coherent;
+			}
 			for (const auto& view: ShaderStorageImageViews(m_code, m_bind))
 			{
 				m_source += String8(textures_annotations_l).ReplaceStr("textures2D_L", view.variable)
 				                .ReplaceStr("<DescriptorSet>", String8::FromPrintf("%u", m_bind->descriptor_set_slot))
 				                .ReplaceStr("<BindingIndex>", String8::FromPrintf("%d", m_bind->textures2D.binding_storage_index));
+				if (coherent) { m_source += String8("       OpDecorate %") + view.variable + " Coherent\n"; }
 			}
 		}
 		if (m_bind->samplers.samplers_num > 0)
@@ -1500,6 +1674,18 @@ void Spirv::WriteAnnotations()
 				                .ReplaceStr("<Offset>", String8::FromPrintf("%u", m_bind->push_constant_offset));
 			}
 		}
+		if (m_bind->bindless_heap.used)
+		{
+			m_source += SpirvBindlessAnnotations(m_code, m_bind);
+		}
+	}
+	if (UsesPhysicalStorageBuffer())
+	{
+		m_source += GuestDeviceAddressAnnotations();
+	}
+	if (UsesGuestDeviceAddress() && m_bind != nullptr && m_bind->program_base_used && ShaderProgramWindowRequiredBytes(m_code) > 0u)
+	{
+		m_source += "\n       OpDecorate %gda_pw_covers SpecId 0\n";
 	}
 }
 
@@ -1589,6 +1775,15 @@ void Spirv::WriteTypes()
             %gl_PerVertex = OpTypeStruct %v4float %float %_arr_float_uint_1 %_arr_float_uint_1
 %_ptr_Output_gl_PerVertex = OpTypePointer Output %gl_PerVertex
 )";
+	static const char* vertex_types_clip4 = R"(
+            %array_length = OpConstant %uint 1
+       %clip_array_length = OpConstant %uint 4
+        %int_per_vertex_0 = OpConstant %int 0
+       %_arr_float_uint_1 = OpTypeArray %float %array_length
+       %_arr_float_uint_4 = OpTypeArray %float %clip_array_length
+            %gl_PerVertex = OpTypeStruct %v4float %float %_arr_float_uint_4 %_arr_float_uint_1
+%_ptr_Output_gl_PerVertex = OpTypePointer Output %gl_PerVertex
+)";
 	static const char* vertex_clip_probe_types = R"(
 	               %VertexClipProbeRawStats = OpTypeStruct %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint
 %_ptr_StorageBuffer_VertexClipProbeRawStats = OpTypePointer StorageBuffer %VertexClipProbeRawStats
@@ -1615,7 +1810,7 @@ static const char* compute_types = R"(
 	{
 		optional_types += "\n %short = OpTypeInt 16 1\n %ushort = OpTypeInt 16 0\n";
 	}
-	if (spirv_uses_f64(m_code))
+	if (spirv_uses_f64(m_code) || spirv_uses_buffer_atomics64(m_code) || ShaderHasImageAtomic64(m_code))
 	{
 		optional_types += "\n %ulong = OpTypeInt 64 0\n %slong = OpTypeInt 64 1\n";
 	}
@@ -1624,12 +1819,13 @@ static const char* compute_types = R"(
 	// Guest addressing types build on %uint from the base types.
 	if (UsesPhysicalStorageBuffer())
 	{
-		m_source += GuestDeviceAddressTypes(spirv_uses_f64(m_code));
+		m_source += GuestDeviceAddressTypes(spirv_uses_f64(m_code) || spirv_uses_buffer_atomics64(m_code) ||
+		                                    ShaderHasImageAtomic64(m_code));
 	}
 
 	switch (HostType())
 	{
-		case ShaderType::Vertex: m_source += vertex_types; break;
+		case ShaderType::Vertex: m_source += (VertexClipDistanceCount() == 4u ? vertex_types_clip4 : vertex_types); break;
 		case ShaderType::Pixel:
 			m_source += pixel_types;
 			m_source += "%_ptr_Input_bool = OpTypePointer Input %bool\n";
@@ -1668,6 +1864,16 @@ static const char* compute_types = R"(
 		                .ReplaceStr("<lds_dwords>", String8::FromPrintf("%u", m_cs_input_info->lds_dwords));
 	}
 
+	if (UsesLaneScratch())
+	{
+		m_source += String8::FromPrintf(R"(
+            %%lane_scratch_length = OpConstant %%uint %u
+        %%lane_scratch_array = OpTypeArray %%uint %%lane_scratch_length
+  %%_ptr_Function_lane_scratch_array = OpTypePointer Function %%lane_scratch_array
+)",
+		                                m_cs_input_info->scratch_dwords);
+	}
+
 	if (UsesDsAddtid() && !UsesDsAddtidLds())
 	{
 		m_source += String8::FromPrintf(R"(
@@ -1691,6 +1897,13 @@ static const char* storage_buffers_types = R"(
                                        %BufferObjectUint = OpTypeStruct %buffers_runtimearr_uint
                %_arr_BufferObjectUint_uint_<buffers_num> = OpTypeArray %BufferObjectUint %buffers_num_uint_<buffers_num>
 %_ptr_StorageBuffer__arr_BufferObjectUint_uint_<buffers_num> = OpTypePointer StorageBuffer %_arr_BufferObjectUint_uint_<buffers_num>
+)";
+	static const char* storage_buffer_ulong_types = R"(
+                              %buffers_runtimearr_ulong = OpTypeRuntimeArray %ulong
+                                      %BufferObjectUlong = OpTypeStruct %buffers_runtimearr_ulong
+              %_arr_BufferObjectUlong_uint_<buffers_num> = OpTypeArray %BufferObjectUlong %buffers_num_uint_<buffers_num>
+%_ptr_StorageBuffer__arr_BufferObjectUlong_uint_<buffers_num> = OpTypePointer StorageBuffer %_arr_BufferObjectUlong_uint_<buffers_num>
+     %_ptr_StorageBuffer_ulong = OpTypePointer StorageBuffer %ulong
 )";
 
 static const char* textures_sampled_types = R"(
@@ -1824,6 +2037,11 @@ static const char* textures_loaded_types = R"(
 				m_source += String8(storage_buffer_uint_types)
 				                .ReplaceStr("<buffers_num>", String8::FromPrintf("%d", m_bind->storage_buffers.buffers_num));
 			}
+			if (spirv_uses_buffer_atomics64(m_code))
+			{
+				m_source += String8(storage_buffer_ulong_types)
+				                .ReplaceStr("<buffers_num>", String8::FromPrintf("%d", m_bind->storage_buffers.buffers_num));
+			}
 		}
 		if (m_bind->textures2D.textures2d_sampled_num > 0)
 		{
@@ -1878,7 +2096,7 @@ static const char* textures_loaded_types = R"(
 				                            "%ImageL = OpTypeImage %<image_scalar> <image_dimension> 0 <arrayed> 0 2 <image_format>")
 				                .ReplaceStr("<image_type>", "ImageL")
 				                .ReplaceStr("<buffers_num>", String8::FromPrintf("%d", m_bind->textures2D.textures2d_storage_num))
-				                .ReplaceStr("<image_scalar>", view.unsigned_integer ? "uint" : "float")
+				                .ReplaceStr("<image_scalar>", view.uint64 ? "ulong" : (view.unsigned_integer ? "uint" : "float"))
 				                .ReplaceStr("<image_format>", view.image_format)
 				                .ReplaceStr("<image_dimension>", volume ? "3D" : "2D")
 				                .ReplaceStr("<arrayed>", arrayed ? "1" : "0")
@@ -1888,6 +2106,10 @@ static const char* textures_loaded_types = R"(
 			if (ShaderHasImageAtomic(m_code))
 			{
 				m_source += "%_ptr_Image_uint = OpTypePointer Image %uint\n";
+			}
+			if (ShaderHasImageAtomic64(m_code))
+			{
+				m_source += "%_ptr_Image_ulong = OpTypePointer Image %ulong\n";
 			}
 		}
 		if (m_bind->samplers.samplers_num > 0)
@@ -1902,6 +2124,10 @@ static const char* textures_loaded_types = R"(
 		{
 			m_source += String8(m_bind->vsharp_uniform_buffer ? vsharp_uniform_types : vsharp_types)
 			                .ReplaceStr("<buffers_num>", String8::FromPrintf("%d", m_bind->push_constant_size / 16));
+		}
+		if (m_bind->bindless_heap.used)
+		{
+			m_source += SpirvBindlessTypes(m_code, m_bind);
 		}
 	}
 
@@ -1923,6 +2149,10 @@ void Spirv::WriteConstants()
 	for (const auto& c: m_constants)
 	{
 		m_source += String8::FromPrintf("%%%s = OpConstant %%%s %s\n", c.id.c_str(), c.type_str.c_str(), c.literal_str.c_str());
+	}
+	if (UsesGuestDeviceAddress() && m_bind != nullptr && m_bind->program_base_used && ShaderProgramWindowRequiredBytes(m_code) > 0u)
+	{
+		m_source += "%gda_pw_covers = OpSpecConstantFalse %bool\n";
 	}
 	if (SpirvUsesGen5BufferFormats(m_code))
 	{
@@ -2009,6 +2239,11 @@ void Spirv::WriteGlobalVariables()
 				vars.Add(String8::FromPrintf("%%buf_uint = OpVariable %%_ptr_StorageBuffer__arr_BufferObjectUint_uint_%d StorageBuffer",
 				                             m_bind->storage_buffers.buffers_num));
 			}
+			if (spirv_uses_buffer_atomics64(m_code))
+			{
+				vars.Add(String8::FromPrintf("%%buf_ulong = OpVariable %%_ptr_StorageBuffer__arr_BufferObjectUlong_uint_%d StorageBuffer",
+				                             m_bind->storage_buffers.buffers_num));
+			}
 		}
 		if (m_bind->textures2D.textures2d_sampled_num > 0)
 		{
@@ -2066,6 +2301,10 @@ void Spirv::WriteGlobalVariables()
 		{
 			vars.Add(m_bind->vsharp_uniform_buffer ? "%vsharp = OpVariable %_ptr_Uniform_BufferResource Uniform"
 			                                          : "%vsharp = OpVariable %_ptr_PushConstant_BufferResource PushConstant");
+		}
+		if (m_bind->bindless_heap.used)
+		{
+			SpirvBindlessAppendGlobalVars(m_code, m_bind, &vars);
 		}
 	}
 
@@ -2198,10 +2437,16 @@ void Spirv::WriteLocalVariables()
 	m_source += comment;
 	m_source += "%exec_lane_lo = OpVariable %_ptr_Function_uint Function\n"
 	            "%exec_lane_hi = OpVariable %_ptr_Function_uint Function\n";
+	if (KeepsEndedWavesAtBarriers())
+	{
+		m_source += "%wave_ended = OpVariable %_ptr_Function_uint Function %uint_0\n";
+	}
 	for (const auto& skip: ScJoinSkips(m_code))
 	{
 		m_source += String8::FromPrintf("%%join_skip_%04" PRIx32 " = OpVariable %%_ptr_Function_bool Function %%false\n", skip.branch);
 	}
+	m_source += HeapRecordVariables();
+	m_source += GuestWalkGroupVariables();
 
 	for (const auto& c: m_variables)
 	{
@@ -2244,6 +2489,10 @@ void Spirv::WriteLocalVariables()
 	{
 		m_source += "          %lds_addtid = OpVariable %_ptr_Function_lds_addtid_array Function\n";
 	}
+	if (UsesLaneScratch())
+	{
+		m_source += "          %lane_scratch = OpVariable %_ptr_Function_lane_scratch_array Function\n";
+	}
 	static const char* common_vars = R"(
              %temp_float = OpVariable %_ptr_Function_float Function
            %temp_v2float = OpVariable %_ptr_Function_v2float Function
@@ -2268,6 +2517,7 @@ void Spirv::WriteLocalVariables()
 	{
 		m_source += FragmentLocalVariables();
 	}
+	m_source += SpirvBindlessLocalVariables(m_bind);
 	if (fragment_tap)
 	{
 		for (uint32_t component = 0; component < 4u; component++)
@@ -2279,6 +2529,7 @@ void Spirv::WriteLocalVariables()
 	{
 		m_source += String8::FromPrintf("OpStore %%v%d_packed_half %%uint_0\n", reg);
 	}
+	m_source += SpirvBindlessPrologInit(m_bind, this);
 
 	if (m_code.GetType() == ShaderType::Vertex)
 	{
@@ -2478,8 +2729,8 @@ void Spirv::WriteLocalVariables()
 		{
 			for (int i = 0; i < m_bind->storage_buffers.buffers_num; ++i)
 			{
-				if (!m_bind->storage_buffers.extended[i] && m_bind->storage_buffers.start_register[i] >= 0 &&
-				    reg >= m_bind->storage_buffers.start_register[i] &&
+				if (!m_bind->storage_buffers.extended[i] && !m_bind->storage_buffers.dynamic_sload[i] &&
+				    m_bind->storage_buffers.start_register[i] >= 0 && reg >= m_bind->storage_buffers.start_register[i] &&
 				    reg < m_bind->storage_buffers.start_register[i] + 4)
 				{
 					return true;
@@ -2487,7 +2738,8 @@ void Spirv::WriteLocalVariables()
 			}
 			for (int i = 0; i < m_bind->textures2D.textures_num; ++i)
 			{
-				if (!m_bind->textures2D.desc[i].extended && reg >= m_bind->textures2D.desc[i].start_register &&
+				if (!m_bind->textures2D.desc[i].extended && !m_bind->textures2D.desc[i].dynamic_sload &&
+				    m_bind->textures2D.desc[i].start_register >= 0 && reg >= m_bind->textures2D.desc[i].start_register &&
 				    reg < m_bind->textures2D.desc[i].start_register + 8)
 				{
 					return true;
@@ -2495,7 +2747,8 @@ void Spirv::WriteLocalVariables()
 			}
 			for (int i = 0; i < m_bind->samplers.samplers_num; ++i)
 			{
-				if (!m_bind->samplers.extended[i] && !m_bind->samplers.dynamic_sload[i] && reg >= m_bind->samplers.start_register[i] &&
+				if (!m_bind->samplers.extended[i] && !m_bind->samplers.dynamic_sload[i] &&
+				    m_bind->samplers.start_register[i] >= 0 && reg >= m_bind->samplers.start_register[i] &&
 				    reg < m_bind->samplers.start_register[i] + 4)
 				{
 					return true;
@@ -2549,17 +2802,33 @@ void Spirv::WriteLocalVariables()
 	}
 	m_source += "%native_initial_exec = OpLoad %uint %exec_lane_lo\n"
 	            "%native_initial_live = OpINotEqual %bool %native_initial_exec %uint_0\n";
-	m_source += NativeMaskBallot("native_initial_live", "native_initial_ballot");
-	m_source += "%native_initial_lo = OpCompositeExtract %uint %native_initial_ballot 0\n"
-	            "%native_initial_hi = OpCompositeExtract %uint %native_initial_ballot 1\n"
-	            "OpStore %exec_lo %native_initial_lo\nOpStore %exec_hi %native_initial_hi\n";
-	// A dispatch of whole waves starts every lane live: the membership test above is always true.
+	if (UsesLanePrivateMasks())
+	{
+		const auto all_ones = GetConstantUint(0xffffffffu);
+		m_source += String8("%native_initial_mask = OpSelect %uint %native_initial_live %<all_ones> %uint_0\n"
+		                    "OpStore %exec_lo %native_initial_mask\n"
+		                    "OpStore %exec_hi %native_initial_mask\n")
+		                .ReplaceStr("<all_ones>", all_ones);
+	} else
+	{
+		m_source += NativeMaskBallot("native_initial_live", "native_initial_ballot");
+		m_source += "%native_initial_lo = OpCompositeExtract %uint %native_initial_ballot 0\n"
+		            "%native_initial_hi = OpCompositeExtract %uint %native_initial_ballot 1\n"
+		            "OpStore %exec_lo %native_initial_lo\nOpStore %exec_hi %native_initial_hi\n";
+	}
+	// Non-compute waves start with every lane live (`OpStore %exec_lane_lo %uint_1` above),
+	// and whole-wave compute dispatches have every membership bit set.
 	const bool whole_waves = UsesNativeComputeWave() && !(m_bind != nullptr && m_bind->thread_limits_used) &&
 	                         (m_cs_input_info->wave_layout.guest_local[0] * m_cs_input_info->wave_layout.guest_local[1] *
 	                          m_cs_input_info->wave_layout.guest_local[2]) %
 	                                 m_cs_input_info->wave_layout.guest_wave_size ==
 	                             0u;
-	m_source += whole_waves || HasFusedVertexLanes() ? NativeExecAllLanes() : NativeExecRefresh("initial");
+	const bool all_lanes_live = whole_waves || HasFusedVertexLanes() ||
+	                            ((m_code.GetType() == ShaderType::Pixel ||
+	                              (m_code.GetType() == ShaderType::Compute && !UsesNativeComputeWave())) &&
+	                             !UsesFragmentCompute() && !UsesGeometryCompute() &&
+	                             !(m_bind != nullptr && m_bind->thread_limits_used));
+	m_source += all_lanes_live ? NativeExecAllLanes() : NativeExecRefresh("initial");
 	if (m_vs_input_info != nullptr && m_vs_input_info->gs_prolog && !UsesGeometryCompute())
 	{
 		// One host subgroup is one guest wave (see ShaderNggFront.h): s3 counts every lane
@@ -3110,6 +3379,7 @@ void Spirv::WriteInstructions()
 	for (const auto& inst: instructions)
 	{
 		index++;
+		const uint32_t emitted_from = m_source.Size();
 		if (uses_arrayed_2d_sampled_images && IsSampledImageInstruction(inst) &&
 		                     !SupportsArrayed2dImageInstruction(inst)) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: uses_arrayed_2d_sampled_images && IsSampledImageInstruction(inst) && condition ignored (continuing)\n"); }
 		if (uses_arrayed_2d_storage_images && IsStorageImageInstruction(inst) &&
@@ -3121,9 +3391,19 @@ void Spirv::WriteInstructions()
 		if (uses_uint_images && IsImageInstruction(inst) && !SupportsArrayed2dImageInstruction(inst)) { KYTY_LOG_LIMIT(Log::Level::Warn, 8, "WARNING: uses_uint_images && IsImageInstruction(inst) && !SupportsArrayed2dImageInstruction(inst) condition ignored (continuing)\n"); }
 
 		WriteLabel(index);
+		if (HasLdsOrderBarriers())
+		{
+			const auto& barriers = m_cs_input_info->lds_order_barriers;
+			if (std::find(barriers.begin(), barriers.end(), static_cast<uint32_t>(index)) != barriers.end() &&
+			    !Recompile_SBarrier_Empty(static_cast<uint32_t>(index), m_code, &m_source, this, nullptr, SccCheck::None))
+			{
+				EXIT("host LDS-order barrier failed: pc=0x%08" PRIx32 "\n", inst.pc);
+			}
+		}
 		if (LaneReductions().IsStep(static_cast<uint32_t>(index)))
 		{
 			m_source += String8::FromPrintf("; reduction step: %s\n", ShaderCode::DbgInstructionToStr(inst).c_str());
+			AppendGuestWalkDefs(static_cast<uint32_t>(index), emitted_from);
 			continue;
 		}
 		const auto* ballot_group = SplitBallotGroup(static_cast<uint32_t>(index));
@@ -3132,10 +3412,16 @@ void Spirv::WriteInstructions()
 			// Its vote went out in the head's exchange.
 			m_source += String8::FromPrintf("; %s\n%s\n", ShaderCode::DbgInstructionToStr(inst).c_str(),
 			                                SplitBallotGroupMask(*ballot_group, static_cast<uint32_t>(index)).c_str());
+			AppendGuestWalkDefs(static_cast<uint32_t>(index), emitted_from);
 			continue;
 		}
 
-		String8 dst = MaterializeAssembledDescriptors(inst);
+		String8 restore_assembled;
+		String8 dst = MaterializeAssembledDescriptors(inst, &restore_assembled);
+		if (m_bind != nullptr && m_bind->bindless_heap.used)
+		{
+			dst += SpirvBindlessMaterializeLoad(inst, static_cast<uint32_t>(index), this);
+		}
 		String8 dst_debug;
 
 		bool ok = false;
@@ -3167,9 +3453,22 @@ void Spirv::WriteInstructions()
 		} else if (m_bind != nullptr && ShaderImageReadsZeroResource(*m_bind, inst))
 		{
 			ok = EmitZeroImageRead(inst, this, &dst);
+		} else if (m_bind != nullptr && ShaderImageWriteTargetsZeroResource(*m_bind, inst))
+		{
+			// The write is discarded; an atomic with GLC returns zero, like a read of the unbound resource.
+			ok = !ShaderIsImageAtomic(inst.type) || !inst.mimg_return_old_value || EmitZeroImageRead(inst, this, &dst);
 		} else if (m_bind != nullptr && ShaderScalarLoadIsZero(*m_bind, inst))
 		{
 			ok = EmitZeroScalarLoad(inst, this, &dst);
+		} else if (m_bind != nullptr && m_bind->bindless_heap.used &&
+		           ShaderFindBindlessHeapLoad(*m_bind, inst.pc) != nullptr &&
+		           ShaderFindBindlessHeapLoad(*m_bind, inst.pc)->skip_raw_load)
+		{
+			ok = EmitZeroScalarLoad(inst, this, &dst);
+		} else if (m_bind != nullptr && m_bind->bindless_heap.used &&
+		           ShaderFindBindlessHeapConsumer(*m_bind, inst.pc) != nullptr)
+		{
+			ok = SpirvBindlessEmitImageInstruction(m_code, static_cast<uint32_t>(index), this, &dst);
 		} else if (func != nullptr)
 		{
 			EXIT_IF(func->type != inst.type);
@@ -3179,8 +3478,9 @@ void Spirv::WriteInstructions()
 				ok = EmitImageReadHalves(func, static_cast<uint32_t>(index), &dst);
 			} else
 			{
-				ok = low_destination ? EmitSdwaPartialDestinationInstruction(func, inst, static_cast<uint32_t>(index), &dst)
-				                     : func->func(index, m_code, &dst, this, func->param, func->scc_check);
+				ok = low_destination                    ? EmitSdwaPartialDestinationInstruction(func, inst, static_cast<uint32_t>(index), &dst)
+				     : ShaderDppHasPartialWriteMask(inst) ? EmitDppMaskedDestinationInstruction(func, inst, static_cast<uint32_t>(index), &dst)
+				                                          : func->func(index, m_code, &dst, this, func->param, func->scc_check);
 			}
 		}
 
@@ -3202,10 +3502,12 @@ void Spirv::WriteInstructions()
 			     sampled_2d, sampled_array, sampled_3d, inst_text, static_cast<unsigned>(inst.sopp_opcode), inst.raw_word,
 			     m_code.GetCrc32(), (ImageBindingSummary(inst) + ExportBindingSummary(inst)).c_str());
 		}
-		if (IsImageInstruction(inst))
+		if (IsImageInstruction(inst) && (fragment_emitted || !SkipDestinationExecGuard(static_cast<uint32_t>(index))))
 		{
 			dst = GuardImageDestinationStores(dst, inst, static_cast<uint32_t>(index));
 		}
+		dst = GuardVectorLoadDestinations(dst, inst, static_cast<uint32_t>(index));
+		dst += restore_assembled;
 		if (UsesSplitComputeWave())
 		{
 			dst = SplitWaveDsOrder(static_cast<uint32_t>(index), dst);
@@ -3286,6 +3588,7 @@ void Spirv::WriteInstructions()
 		{
 			m_source += dst_debug.ReplaceStr("%packed_exec_", "%exec_") + "\n";
 		}
+		AppendGuestWalkDefs(static_cast<uint32_t>(index), emitted_from);
 	}
 }
 
@@ -3308,6 +3611,14 @@ void Spirv::WriteFunctions()
 	{
 		m_source += GuestDeviceAddressFunction();
 	}
+	if (!m_guest_walk_groups.empty())
+	{
+		m_source += GuestDeviceRangeFunction();
+	}
+	if (UsesGuestDeviceStore())
+	{
+		m_source += GuestDeviceStoreFunction() + SpirvGen5GuestStoreWords(*this);
+	}
 	m_source += SplitWaveFunctions();
 
 	if (spirv_uses_buffer_descriptor_addressing(m_code))
@@ -3315,19 +3626,19 @@ void Spirv::WriteFunctions()
 		m_source += BUFFER_RAW_ADDRESS;
 	}
 
-	if (has_storage_buffers && m_code.HasAnyOf({ShaderInstructionType::BufferLoadUbyte}))
+	if (has_storage_buffers && m_code.HasAnyOf({ShaderInstructionType::BufferLoadUbyte, ShaderInstructionType::BufferLoadSbyte}))
 	{
 		m_source += BUFFER_LOAD_UBYTE;
 	}
-
-	if (m_code.HasAnyOf({ShaderInstructionType::VSadU32}))
+	if (has_storage_buffers && m_code.HasAnyOf({ShaderInstructionType::BufferLoadUshort, ShaderInstructionType::BufferLoadSshort}))
 	{
-		m_source += FUNC_ABS_DIFF;
+		m_source += BUFFER_LOAD_USHORT;
 	}
 
-	if (m_code.HasAnyOf({ShaderInstructionType::SWqmB32, ShaderInstructionType::SWqmB64}))
+	if (m_code.HasAnyOf({ShaderInstructionType::VSadU32, ShaderInstructionType::VSadU8, ShaderInstructionType::VSadHiU8,
+	                     ShaderInstructionType::VSadU16, ShaderInstructionType::VMsadU8}))
 	{
-		m_source += FUNC_WQM;
+		m_source += FUNC_ABS_DIFF;
 	}
 
 	if (m_code.HasAnyOf({ShaderInstructionType::SAddcU32, ShaderInstructionType::VAddCoCiU32}))
@@ -3380,8 +3691,9 @@ void Spirv::WriteFunctions()
 	const bool needs_buffer_load_helpers = m_code.HasAnyOf({
 	    ShaderInstructionType::BufferLoadDword, ShaderInstructionType::BufferLoadDwordx2, ShaderInstructionType::BufferLoadDwordx3,
 	    ShaderInstructionType::BufferLoadDwordx4, ShaderInstructionType::BufferLoadFormatX, ShaderInstructionType::BufferLoadFormatXy,
-	    ShaderInstructionType::BufferLoadFormatXyz, ShaderInstructionType::BufferLoadFormatXyzw, ShaderInstructionType::TBufferLoadFormatX,
-	    ShaderInstructionType::TBufferLoadFormatXy, ShaderInstructionType::TBufferLoadFormatXyz, ShaderInstructionType::TBufferLoadFormatXyzw});
+	    ShaderInstructionType::BufferLoadFormatXyz, ShaderInstructionType::BufferLoadFormatXyzw, ShaderInstructionType::BufferLoadFormatD16X, ShaderInstructionType::BufferLoadFormatD16HiX, ShaderInstructionType::BufferLoadFormatD16Xy, ShaderInstructionType::BufferLoadFormatD16Xyz, ShaderInstructionType::BufferLoadFormatD16Xyzw,
+	    ShaderInstructionType::TBufferLoadFormatX, ShaderInstructionType::TBufferLoadFormatXy, ShaderInstructionType::TBufferLoadFormatXyz,
+	    ShaderInstructionType::TBufferLoadFormatXyzw});
 	// Gen5 BUFFER_LOAD_FORMAT and BUFFER_STORE_FORMAT go through the shared
 	// format functions; the format helpers serve typed TBUFFER loads and the
 	// legacy encoding.
@@ -3397,7 +3709,7 @@ void Spirv::WriteFunctions()
 	const bool needs_buffer_store_helpers = m_code.HasAnyOf({
 	    ShaderInstructionType::BufferStoreDword, ShaderInstructionType::BufferStoreDwordx2, ShaderInstructionType::BufferStoreDwordx3,
 	    ShaderInstructionType::BufferStoreDwordx4, ShaderInstructionType::BufferStoreFormatX, ShaderInstructionType::BufferStoreFormatXy,
-	    ShaderInstructionType::BufferStoreFormatXyzw});
+	    ShaderInstructionType::BufferStoreFormatXyzw, ShaderInstructionType::BufferStoreFormatD16X, ShaderInstructionType::BufferStoreFormatD16HiX, ShaderInstructionType::BufferStoreFormatD16Xy, ShaderInstructionType::BufferStoreFormatD16Xyz, ShaderInstructionType::BufferStoreFormatD16Xyzw});
 	const bool needs_tbuffer_store_helpers = !gen5_formats && m_code.HasAnyOf({ShaderInstructionType::BufferStoreFormatX,
 	                                                                           ShaderInstructionType::BufferStoreFormatXy,
 	                                                                           ShaderInstructionType::BufferStoreFormatXyzw});
@@ -3476,7 +3788,29 @@ void Spirv::FindConstants()
 		}
 	}
 	if (m_code.HasAnyOf({ShaderInstructionType::VCvtPkU16U32}) || spirv_uses_i16(m_code)) { AddConstantUint(0xffffu); }
-	if (m_code.HasAnyOf({ShaderInstructionType::VAlignbitB32, ShaderInstructionType::VPermB32, ShaderInstructionType::VMadI32I24,
+	if (m_code.HasAnyOf({ShaderInstructionType::BufferLoadUshort, ShaderInstructionType::BufferLoadSshort}))
+	{
+		for (const uint32_t value: {0u, 2u, 3u, 4u, 8u, 16u, 24u, 0xffffu}) { AddConstantUint(value); }
+		AddConstantInt(1);
+		AddConstantInt(4);
+	}
+	// Byte loads through guest device addressing (emit_guest_buffer_load_ubyte).
+	if (UsesGuestDeviceAddress() && m_code.HasAnyOf({ShaderInstructionType::BufferLoadUbyte, ShaderInstructionType::BufferLoadSbyte}))
+	{
+		for (const uint32_t value: {0u, 1u, 3u, 8u, 0xffu}) { AddConstantUint(value); }
+	}
+	if (spirv_uses_buffer_atomics64(m_code)) { AddConstantUint(3u); }
+	if (ShaderHasImageAtomic64(m_code)) { AddConstantUint(32u); }
+	if (m_code.HasAnyOf({ShaderInstructionType::BufferLoadSbyte}))
+	{
+		for (const uint32_t value: {0u, 8u}) { AddConstantUint(value); }
+	}
+	if (m_code.HasAnyOf({ShaderInstructionType::VSadU8, ShaderInstructionType::VSadHiU8, ShaderInstructionType::VSadU16,
+	                     ShaderInstructionType::VMsadU8}))
+	{
+		for (const uint32_t value: {0u, 8u, 16u, 24u}) { AddConstantUint(value); }
+	}
+	if (m_code.HasAnyOf({ShaderInstructionType::VAlignbitB32, ShaderInstructionType::VAlignbyteB32, ShaderInstructionType::VPermB32, ShaderInstructionType::VMadI32I24,
 	                     ShaderInstructionType::VMadU32U16, ShaderInstructionType::VMadI32I16, ShaderInstructionType::VLerpU8}))
 	{
 		for (uint32_t value: {0u, 1u, 2u, 3u, 4u, 8u, 12u, 15u, 16u, 24u, 31u, 32u, 255u, 0xffffu})
@@ -3512,6 +3846,20 @@ void Spirv::FindConstants()
 	{
 		AddConstantUint(8u);
 		AddConstantUint(16u);
+	}
+	if (m_code.HasAnyOf({ShaderInstructionType::BufferStoreFormatD16X, ShaderInstructionType::BufferStoreFormatD16HiX, ShaderInstructionType::BufferStoreFormatD16Xy, ShaderInstructionType::BufferStoreFormatD16Xyz, ShaderInstructionType::BufferStoreFormatD16Xyzw, ShaderInstructionType::BufferLoadFormatD16X, ShaderInstructionType::BufferLoadFormatD16HiX, ShaderInstructionType::BufferLoadFormatD16Xy, ShaderInstructionType::BufferLoadFormatD16Xyz, ShaderInstructionType::BufferLoadFormatD16Xyzw}))
+	{
+		for (uint32_t value: {0u, 16u, static_cast<uint32_t>(ShaderBufferNumber::Uint), static_cast<uint32_t>(ShaderBufferNumber::Sint)})
+		{
+			AddConstantUint(value);
+		}
+	}
+	if (m_code.HasAnyOf({ShaderInstructionType::VLshlrevB64, ShaderInstructionType::VLshrrevB64, ShaderInstructionType::VAshrrevI64}))
+	{
+		for (uint32_t value: {0u, 31u, 32u})
+		{
+			AddConstantUint(value);
+		}
 	}
 	if (m_code.HasAnyOf({ShaderInstructionType::VFfbhU32, ShaderInstructionType::VFfbhI32, ShaderInstructionType::SFlbitI32B32,
 	                     ShaderInstructionType::SFlbitI32B64})) { AddConstantUint(31u); }
@@ -3564,8 +3912,9 @@ void Spirv::FindConstants()
 	}
 	if (m_bind != nullptr && m_bind->storage_address_used)
 	{
-		// Loads by device address: address mask and shift, dword alignment and access sizes.
-		for (uint32_t value: {0xffffu, 0xfffffffcu, 32u})
+		// Loads by device address: address mask and shift, dword alignment, scalar stride extent, partial-OOB loop and
+		// access sizes.
+		for (uint32_t value: {0u, 1u, 2u, 0xffffu, 0xfffffffcu, 32u, 16u, 0x3fffu, 0xffffffffu})
 		{
 			AddConstantUint(value);
 		}
@@ -3606,7 +3955,8 @@ void Spirv::FindConstants()
 			}
 		}
 	}
-	if (SpirvUsesGen5BufferFormats(m_code))
+	// Guest stores write through the format helpers' word store.
+	if (SpirvUsesGen5BufferFormats(m_code) || UsesGuestDeviceStore())
 	{
 		SpirvAddGen5BufferFormatConstants(this);
 	}
@@ -3623,6 +3973,7 @@ void Spirv::FindConstants()
 	AddConstantFloat(4.0f);
 	AddConstantFloat(5.0f);
 	AddConstantFloat(0.0625f);
+	AddConstantFloat(0.125f);
 	AddConstantUint(0x1fffffffu);
 	AddConstantUint(0x20000000u);
 	AddConstantUint(0x40000000u);
@@ -3642,9 +3993,17 @@ void Spirv::FindConstants()
 		// Numeric MBCNT constructs a prefix even in metadata-free fixtures.
 		AddConstantUint(0xffffffffu);
 	}
+	if (m_code.HasAnyOf({ShaderInstructionType::SQuadmaskB32, ShaderInstructionType::SQuadmaskB64}))
+	{
+		for (uint32_t value: {0u, 1u, 2u, 3u, 6u, 8u, 12u, 0xffu, 0x11111111u, 0x03030303u, 0x000f000fu}) { AddConstantUint(value); }
+	}
+	if (m_code.HasAnyOf({ShaderInstructionType::SBitreplicateB64B32}))
+	{
+		for (uint32_t value: {0u, 1u, 2u, 4u, 8u, 16u, 0xffffu, 0x00ff00ffu, 0x0f0f0f0fu, 0x33333333u, 0x55555555u}) { AddConstantUint(value); }
+	}
 	if (m_code.HasAnyOf({ShaderInstructionType::SWqmB32, ShaderInstructionType::SWqmB64}))
 	{
-		for (uint32_t shift = 0; shift < 32u; shift += 4u) { AddConstantUint(15u << shift); }
+		for (uint32_t value: {1u, 2u, 0x55555555u, 0xaaaaaaaau, 0x33333333u, 0xccccccccu}) { AddConstantUint(value); }
 	}
 	// A runtime-M0 relative move lowers to select chains whose comparisons
 	// name every register-file offset the chain covers.
@@ -3672,6 +4031,10 @@ void Spirv::FindConstants()
 		AddConstantUint(16u);
 		AddConstantUint(0xffffu);
 		AddConstantUint(static_cast<uint32_t>(kGraphicsGdsDwords));
+	}
+	if (UsesLaneScratch())
+	{
+		AddLaneScratchConstants();
 	}
 	if (UsesDsAddtid())
 	{
@@ -3720,14 +4083,18 @@ void Spirv::FindConstants()
 		// and the per-source dpp registration below.
 		AddConstantUint(0xfffffff0u);
 	}
-	if (UsesGraphicsProbeStorage() || spirv_uses_buffer_atomics(m_code))
+	if (UsesGraphicsProbeStorage() || spirv_uses_buffer_atomics(m_code) || spirv_uses_buffer_atomics64(m_code))
 	{
 		AddConstantUint(SPIRV_DEVICE_MEMORY_ACQ_REL);
 	}
 	// The compute barrier emitter picks this value with the same predicate, so both must agree.
-	if (m_code.HasAnyOf({ShaderInstructionType::SBarrier}) && ShaderCodeWritesStorage(m_code))
+	if ((m_code.HasAnyOf({ShaderInstructionType::SBarrier}) || HasLdsOrderBarriers()) && ShaderCodeWritesStorage(m_code))
 	{
 		AddConstantUint(SPIRV_WORKGROUP_STORE_BARRIER_MEMORY);
+	}
+	if (HasLdsOrderBarriers())
+	{
+		AddConstantUint(SPIRV_WORKGROUP_MEMORY_ACQ_REL);
 	}
 	if (UsesVertexLayerExport())
 	{
@@ -3749,6 +4116,78 @@ void Spirv::FindConstants()
 		{
 			AddConstantInt(static_cast<int>(i));
 			AddConstantUint(i);
+		}
+		for (int i = 33; i < m_bind->textures2D.textures2d_storage_num; ++i)
+		{
+			AddConstantUint(static_cast<uint32_t>(i));
+		}
+		bool has_explicit_lod_gather = false;
+		for (const auto& inst: m_code.GetInstructions())
+		{
+			if (inst.type == ShaderInstructionType::ImageGather4 && inst.mimg_explicit_lod)
+			{
+				has_explicit_lod_gather = true;
+				break;
+			}
+		}
+		if (has_explicit_lod_gather)
+		{
+			for (int i = 0; i < m_bind->samplers.samplers_num; ++i)
+			{
+				const auto& s         = m_bind->samplers.samplers[i];
+				const auto  lod_range = State::ResolveSamplerLodRange(s.MinLod(), s.MaxLod(), s.LodBias(), s.MipFilter());
+				AddConstantFloat(lod_range.min_lod);
+				AddConstantFloat(lod_range.max_lod);
+			}
+		}
+		if (m_bind->bindless_heap.used)
+		{
+			for (const int value: {0, 1, 2, 3, 6, 8})
+			{
+				AddConstantInt(value);
+			}
+			for (const uint32_t value: {0u, 1u, 2u, 3u, 4u, 5u, 15u, 16u, 31u, 36u, 16383u, 0x7fffffffu, 0x80000000u, 0xffffffffu,
+			                            SPIRV_DEVICE_MEMORY_ACQ_REL})
+			{
+				AddConstantUint(value);
+			}
+			AddConstantFloat(0.0f);
+			AddConstantFloat(1.0f);
+			for (const auto& inst: m_code.GetInstructions())
+			{
+				const auto* load = ShaderFindBindlessHeapLoad(*m_bind, inst.pc);
+				if (load == nullptr || inst.src_num < 2)
+				{
+					continue;
+				}
+				if (operand_is_constant(inst.src[1]))
+				{
+					AddConstantUint(inst.src[1].constant.u + static_cast<uint32_t>(inst.smem_imm_offset));
+				} else if (inst.smem_imm_offset != 0)
+				{
+					AddConstantUint(static_cast<uint32_t>(inst.smem_imm_offset));
+				}
+			}
+		}
+	}
+	if (UsesGuestDeviceAddress() && m_bind != nullptr && m_bind->program_base_used)
+	{
+		// Offsets and extents of the loads that read through the program window.
+		for (uint32_t index = 0; index < m_code.GetInstructions().Size(); index++)
+		{
+			ProgramRelativeScalarDescriptor descriptor;
+			if (!ShaderProgramRelativeScalarDescriptor(m_code, index, &descriptor))
+			{
+				continue;
+			}
+			const auto words = static_cast<uint32_t>(m_code.GetInstructions().At(index).dst.size);
+			AddConstantUint(descriptor.offset);
+			AddConstantUint(descriptor.offset + 4u * words);
+			AddConstantUint(descriptor.records);
+			for (uint32_t word = 0; word < words && 4u * word < descriptor.records; word++)
+			{
+				AddConstantUint(descriptor.records - 4u * word);
+			}
 		}
 	}
 	for (const auto& inst: m_code.GetInstructions())
@@ -3773,20 +4212,41 @@ void Spirv::FindConstants()
 		{
 			AddConstantInt(inst.mtbuf_format);
 		}
+		if (SpirvGen5TBufferLoadDecodes(inst))
+		{
+			// emit_tbuffer_format_load names the format, its element size and identity DST_SEL.
+			AddConstantUint(inst.mtbuf_format);
+			AddConstantUint(ShaderGen5BufferFormat(inst.mtbuf_format)->bytes);
+			AddConstantUint(kSpirvIdentityDstSel);
+		}
 		switch (inst.type)
 		{
-			case ShaderInstructionType::SBarrier:
 			case ShaderInstructionType::DsAddRtnU32:
+			case ShaderInstructionType::DsWrxchgRtnB32:
+			{
+				AddConstantUint(SPIRV_WORKGROUP_MEMORY_ACQ_REL);
+				AddConstantUint(1u);
+				const uint32_t lanes =
+				    UsesSplitComputeWave()
+				        ? SplitWavePartLanes()
+				        : (m_cs_input_info != nullptr && m_cs_input_info->wave_layout.guest_wave_size != 0u
+				               ? m_cs_input_info->wave_layout.guest_wave_size
+				               : 64u);
+				AddConstantUint(lanes);
+				break;
+			}
+			case ShaderInstructionType::SBarrier:
 			case ShaderInstructionType::DsAddU32:
 			case ShaderInstructionType::DsSubU32:
 			case ShaderInstructionType::DsMinI32:
 			case ShaderInstructionType::DsMaxI32:
 			case ShaderInstructionType::DsMinU32:
 			case ShaderInstructionType::DsMaxU32:
+			case ShaderInstructionType::DsMinF32:
+			case ShaderInstructionType::DsMaxF32:
 			case ShaderInstructionType::DsAndB32:
 			case ShaderInstructionType::DsOrB32:
 			case ShaderInstructionType::DsXorB32:
-			case ShaderInstructionType::DsWrxchgRtnB32:
 			case ShaderInstructionType::DsCmpstB32:
 			case ShaderInstructionType::DsCmpstRtnB32:
 				// Atomics also require AcquireRelease|WorkgroupMemory (0x108)
@@ -3804,11 +4264,21 @@ void Spirv::FindConstants()
 				AddConstantUint(inst.src[i].dpp_ctrl & 15u);
 				AddConstantUint(inst.src[i].dpp_row_mask);
 				AddConstantUint(inst.src[i].dpp_bank_mask);
+				// EmitDppMaskedDestinationInstruction's row and bank arithmetic.
+				for (uint32_t value: {0u, 1u, 2u, 3u, 4u})
+				{
+					AddConstantUint(value);
+				}
 			}
 			if (inst.src[i].size == 2 && (inst.src[i].absolute || inst.src[i].negate))
 			{
 				AddConstantUint(0x7fffffffu);
 				AddConstantUint(0x80000000u);
+			}
+			if (inst.src[i].type == ShaderOperandType::MemoryAperture)
+			{
+				AddConstantUint(ShaderApertureBaseDword(inst.src[i], 0));
+				AddConstantUint(ShaderApertureBaseDword(inst.src[i], 1));
 			}
 			if (operand_is_constant(inst.src[i]))
 			{
@@ -3881,6 +4351,15 @@ void Spirv::FindConstants()
 				AddConstantUint(value);
 			}
 		}
+		if (UsesGuestDeviceStore())
+		{
+			// The report block, raw store sizes and the V# format field.
+			AddConstantInt(static_cast<int>(m_bind->device_address_offset_dw / 4u) + 1);
+			for (const uint32_t value: {0u, 1u, 2u, 12u, 127u})
+			{
+				AddConstantUint(value);
+			}
+		}
 		if (m_cs_input_info != nullptr && m_bind != nullptr && m_bind->thread_limits_used)
 		{
 			for (int axis = 0; axis < 3; axis++)
@@ -3918,6 +4397,32 @@ void Spirv::FindConstants()
 		if (inst.type == ShaderInstructionType::SBitcmp0B64 || inst.type == ShaderInstructionType::SBitcmp1B64)
 		{
 			AddConstantUint(63u);
+		}
+		// V_DIV_SCALE/FMAS/FIXUP_F32 test float fields on their bits and scale by 2^+-64.
+		if (inst.type == ShaderInstructionType::VDivScaleF32 || inst.type == ShaderInstructionType::VDivFmasF32 ||
+		    inst.type == ShaderInstructionType::VDivFixupF32)
+		{
+			for (uint32_t value: {127u, 0x007fffffu, 0x00800000u, 0x00400000u, 0x7e800000u, 0x7f800000u, 0x7fc00000u, 0x7fffffffu,
+			                      0x80000000u, 0xffc00000u})
+			{
+				AddConstantUint(value);
+			}
+			for (int value: {64, -64, 96, -126, -150})
+			{
+				AddConstantInt(value);
+			}
+		}
+		// 8/16-bit DS reads/writes: field masks and the LDS atomic semantics (small values are always declared).
+		if (inst.type == ShaderInstructionType::DsReadI8 || inst.type == ShaderInstructionType::DsReadU8 ||
+		    inst.type == ShaderInstructionType::DsReadI16 || inst.type == ShaderInstructionType::DsReadU16 ||
+		    inst.type == ShaderInstructionType::DsReadU16D16 || inst.type == ShaderInstructionType::DsReadU16D16Hi ||
+		    inst.type == ShaderInstructionType::DsWriteB8 || inst.type == ShaderInstructionType::DsWriteB16 ||
+		    inst.type == ShaderInstructionType::DsWriteB16D16Hi)
+		{
+			for (uint32_t value: {16u, 0xffu, 0xffffu, 0xffff0000u, 0x108u})
+			{
+				AddConstantUint(value);
+			}
 		}
 		// Multi-dword DS reads/writes index consecutive words 0..3.
 		if (inst.type == ShaderInstructionType::DsReadB32 || inst.type == ShaderInstructionType::DsWriteB32)
@@ -4005,6 +4510,11 @@ void Spirv::FindConstants()
 		AddConstantUint(1);
 		AddConstantUint(3);
 		AddConstantUint(31);
+		// Buffer bounds: access sizes and the OOB_SELECT shift.
+		for (uint32_t value: {2u, 4u, 8u, 12u, 16u, 28u})
+		{
+			AddConstantUint(value);
+		}
 		AddConstantUint(32);
 		AddConstantUint(63);
 		AddConstantUint(64);
@@ -4023,6 +4533,12 @@ void Spirv::FindConstants()
 		AddConstantUint(0x00007c00);
 		AddConstantUint(0x00007bff);
 		AddConstantUint(0x0000ffff);
+		// Buffer addressing keeps V# word 1's fields without its address bits unless the V# is a bound slot.
+		AddConstantUint(0xffff0000);
+		if (m_bind != nullptr)
+		{
+			AddConstantUint(static_cast<uint32_t>(m_bind->storage_buffers.buffers_num));
+		}
 		AddConstantUint(0x3fff);
 		AddConstantUint(0xffffff);
 		AddConstantUint(0xffffffff);
@@ -4099,9 +4615,9 @@ void Spirv::FindVariables()
 	AddVariable(ShaderOperandType::ExecLo, 0, 2);
 	AddVariable(ShaderOperandType::ExecZ, 0, 1);
 	AddVariable(ShaderOperandType::Scc, 0, 1);
-	if (m_code.HasAnyOf({ShaderInstructionType::SCbranchVccz, ShaderInstructionType::SCbranchVccnz}))
+	if (m_code.HasAnyOf({ShaderInstructionType::SCbranchVccz, ShaderInstructionType::SCbranchVccnz, ShaderInstructionType::VDivFmasF32}))
 	{
-		// VCC branches name the architectural pair implicitly.
+		// VCC branches and V_DIV_FMAS_F32 name the architectural pair implicitly.
 		AddVariable(ShaderOperandType::VccLo, 0, 2);
 	}
 
